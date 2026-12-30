@@ -2,6 +2,7 @@ import SwiftUI
 
 struct DetailView: View {
     @Environment(Deck.self) private var deck
+    @Environment(\.accent) private var accent
     @State private var details: Details?
     @State private var failed = false
     @State private var driveRequest: Selection?
@@ -24,59 +25,36 @@ struct DetailView: View {
     }
     private var active: Season? { seasons.first { $0.n == season } }
     private var extra: String {
-        let rating = film.rating.map { $0.formatted(.number.precision(.fractionLength(1))) + " / 10" }
-        return [details?.contentRating, details?.duration, rating]
-            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "   •   ")
+        [details?.contentRating, details?.duration]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " \u{00B7} ")
     }
+    private var drive: DriveItem? { deck.library.driveItem(for: selected) }
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 20) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Art(url: Site.image(details?.background) ?? film.backdrop, fallback: film.artwork(width: 720))
-                        .aspectRatio(16 / 9, contentMode: .fit)
-                        .overlay(LinearGradient(colors: [.clear, Palette.canvas], startPoint: .center, endPoint: .bottom))
-                        .padding(.bottom, -28)
-                    Text(film.title)
-                        .font(.largeTitle.weight(.black)).tracking(-0.8)
-                        .padding(.horizontal, Palette.gutter)
-                        .accessibilityIdentifier("detail-title")
-                    if !film.meta.isEmpty {
-                        Text(film.meta).font(.subheadline.weight(.medium)).padding(.horizontal, Palette.gutter)
-                    }
-                    if !extra.isEmpty {
-                        Text(extra).font(.footnote).foregroundStyle(.secondary).padding(.horizontal, Palette.gutter)
-                    }
+            LazyVStack(alignment: .leading, spacing: 22) {
+                masthead
+                actions
+                if failed { RetryNotice(text: "Could not load full details.") { retry += 1 } }
+                if film.isSeries { episodes }
+                if details == nil && !failed {
+                    ProgressView().tint(Palette.dim).frame(maxWidth: .infinity, minHeight: 44)
                 }
-                HStack(spacing: 12) {
-                    PlayButton(item: selected)
-                    SaveButton(item: selected)
-                    Button { driveRequest = selected } label: {
-                        Image(systemName: "arrow.down.to.line")
-                            .font(.title3.weight(.semibold))
-                            .frame(width: 48, height: 48).background(.thinMaterial, in: Circle())
-                    }
-                    .accessibilityLabel("Download to Drive")
-                    .accessibilityIdentifier("download")
-                }
-                .padding(.horizontal, Palette.gutter)
-                if let warning = deck.library.warning {
-                    Text(warning).font(.footnote).foregroundStyle(.secondary).padding(.horizontal, Palette.gutter)
-                }
-                if failed { RetryNotice(text: "Couldn’t load full details.") { retry += 1 } }
-                if film.isSeries { episodePicker }
-                if details == nil && !failed { ProgressView().frame(maxWidth: .infinity) }
                 if let synopsis = details?.description ?? film.description, !synopsis.isEmpty {
-                    Text(synopsis).font(.body).lineSpacing(3).padding(.horizontal, Palette.gutter)
+                    Text(synopsis)
+                        .font(.deckBody)
+                        .foregroundStyle(Palette.dim)
+                        .lineSpacing(4)
+                        .padding(.horizontal, Palette.gutter)
                 }
                 if let cast = details?.actor, !cast.isEmpty { credit("Starring", cast) }
                 if let by = details?.director ?? details?.creator, !by.isEmpty {
                     credit(details?.director == nil ? "Created by" : "Directed by", by)
                 }
                 let similar = related
-                if !similar.isEmpty { ShelfView(title: "More Like This", items: similar.map(deck.library.resume)) }
+                if !similar.isEmpty { ShelfView(title: "More Like This", films: similar) }
             }
-            .padding(.bottom, 28)
+            .padding(.bottom, 32)
         }
         .background(Palette.canvas)
         .navigationBarTitleDisplayMode(.inline)
@@ -88,15 +66,121 @@ struct DetailView: View {
         .alert("Save to FilmDeck Drive?", isPresented: Binding(
             get: { driveRequest != nil }, set: { if !$0 { driveRequest = nil } }
         ), presenting: driveRequest) { selection in
-            Button("Save to Drive") { deck.destination = .download(selection) }
+            Button("Save to Drive") { Task { await save(selection) } }
             Button("Cancel", role: .cancel) {}
         } message: { selection in
-            Text(selection.film.title + (selection.film.isSeries ? " • " + selection.label : ""))
+            Text(selection.heading)
         }
         .task(id: retry) {
             failed = false
             do { details = try await Site.info(film) }
             catch { failed = !Task.isCancelled }
+        }
+        .task(id: drive?.active ?? false) {
+            // A request in progress is checked again until it settles.
+            while !Task.isCancelled, drive?.active == true {
+                do { try await Task.sleep(for: .seconds(8)) } catch { return }
+                await deck.library.fetchImports()
+            }
+        }
+    }
+
+    private var masthead: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Art(url: Site.image(details?.background) ?? film.backdrop, fallback: film.artwork(width: 720))
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .overlay(LinearGradient(colors: [.clear, Palette.canvas], startPoint: .center, endPoint: .bottom))
+                .padding(.bottom, -40)
+            LogoArt(film: film, height: 84, size: 30)
+                .padding(.horizontal, Palette.gutter)
+                .accessibilityIdentifier("detail-title")
+            if !film.meta.isEmpty {
+                Text(film.meta)
+                    .font(.deck(14, .medium, relativeTo: .subheadline))
+                    .foregroundStyle(Palette.dim)
+                    .padding(.horizontal, Palette.gutter)
+            }
+            if !extra.isEmpty {
+                Text(extra)
+                    .font(.deck(13, .medium, relativeTo: .footnote))
+                    .foregroundStyle(Palette.mute)
+                    .padding(.horizontal, Palette.gutter)
+            }
+        }
+    }
+
+    private var actions: some View {
+        VStack(spacing: 12) {
+            PlayButton(item: selected)
+            HStack(spacing: 12) {
+                SaveButton(item: selected)
+                driveButton
+            }
+            if let drive, !drive.ready {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(drive.stateLabel)
+                            .font(.deck(14, .semibold, relativeTo: .subheadline))
+                            .foregroundStyle(drive.failed ? Palette.live : Palette.text)
+                        if let fraction = drive.fraction {
+                            DeckProgress(value: fraction).clipShape(Capsule())
+                        }
+                    }
+                    Spacer(minLength: 8)
+                    DriveActions(item: drive, selection: selected)
+                }
+                .padding(.leading, 14).padding(.trailing, 6).padding(.vertical, 6)
+                .frame(minHeight: 56)
+                .background(Palette.panel, in: .rect(cornerRadius: Palette.corner))
+                .accessibilityIdentifier("drive-status")
+            }
+        }
+        .padding(.horizontal, Palette.gutter)
+    }
+
+    private var driveButton: some View {
+        let current = drive
+        let busy = selected.importKey.map { deck.library.busyImports.contains($0) } ?? false
+        let title: String
+        let symbol: String
+        if let current {
+            if current.ready {
+                title = "In Drive"
+                symbol = "checkmark"
+            } else if current.failed {
+                title = "Try Drive again"
+                symbol = "arrow.clockwise"
+            } else {
+                title = "Requested"
+                symbol = "clock"
+            }
+        } else {
+            title = "Save to Drive"
+            symbol = "arrow.down.to.line"
+        }
+        let blocked = busy || current?.ready == true || current?.active == true || selected.importKey == nil
+        return Button { driveRequest = selected } label: {
+            if busy {
+                ProgressView().tint(Palette.text)
+            } else {
+                Label(title, systemImage: symbol).lineLimit(1).minimumScaleFactor(0.8)
+            }
+        }
+        .buttonStyle(QuietButtonStyle())
+        .disabled(blocked)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier("download")
+    }
+
+    private func save(_ selection: Selection) async {
+        let library = deck.library
+        switch await library.requestImport(selection) {
+        case .queued:
+            library.notice = Notice(text: "Saving \(selection.heading) to Drive.")
+        case .ready:
+            library.notice = Notice(text: "\(selection.heading) is ready in Drive.")
+        case .unavailable(let text), .failed(let text):
+            library.notice = Notice(text: text, error: true)
         }
     }
 
@@ -111,16 +195,16 @@ struct DetailView: View {
 
     private func credit(_ heading: String, _ names: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(heading).font(.headline)
-            Text(names).font(.subheadline).foregroundStyle(.secondary)
+            Text(heading).font(.deck(14, .semibold, relativeTo: .subheadline)).foregroundStyle(Palette.text)
+            Text(names).font(.deck(14, relativeTo: .subheadline)).foregroundStyle(Palette.dim)
         }
         .padding(.horizontal, Palette.gutter)
     }
 
-    @ViewBuilder private var episodePicker: some View {
+    @ViewBuilder private var episodes: some View {
         HStack {
-            Text("Episodes").font(.title2.bold())
-            Spacer()
+            SectionTitle(text: "Episodes")
+            Spacer(minLength: 8)
             if !seasons.isEmpty {
                 Menu {
                     ForEach(seasons) { choice in
@@ -130,124 +214,76 @@ struct DetailView: View {
                         }
                     }
                 } label: {
-                    Label(active?.label ?? "Season \(season)", systemImage: "chevron.down")
-                        .font(.headline).frame(minHeight: 44)
+                    HStack(spacing: 6) {
+                        Text(active?.label ?? "Season \(season)")
+                        Image(systemName: "chevron.down").font(.system(size: 12, weight: .bold))
+                    }
+                    .font(.deck(14, .semibold, relativeTo: .subheadline))
+                    .foregroundStyle(Palette.text)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 44)
+                    .background(Palette.raised, in: Capsule())
                 }
                 .accessibilityIdentifier("season-menu")
             }
         }
         .padding(.horizontal, Palette.gutter)
         ForEach(active?.entries ?? []) { row in
-            let choice = Selection(film, season: season, episode: row.n)
+            episodeRow(row)
+        }
+        if seasons.isEmpty && (details != nil || failed) {
+            VStack(spacing: 8) {
+                Stepper("Season \(season)", value: $season, in: 1...999)
+                Stepper("Episode \(episode)", value: $episode, in: 1...9999)
+            }
+            .font(.deckBody)
+            .foregroundStyle(Palette.text)
+            .padding(14)
+            .background(Palette.panel, in: .rect(cornerRadius: Palette.corner))
+            .padding(.horizontal, Palette.gutter)
+        }
+    }
+
+    private func episodeRow(_ row: Episode) -> some View {
+        let choice = Selection(film, season: season, episode: row.n)
+        let name = row.title ?? "Episode \(row.n)"
+        let facts = [choice.label, row.runtime, row.released.map { String($0.prefix(10)) }]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " \u{00B7} ")
+        let percent = deck.library.progress(choice) ?? 0
+        return HStack(alignment: .top, spacing: 0) {
             Button {
                 episode = row.n
                 deck.destination = .play(choice)
             } label: {
                 HStack(alignment: .top, spacing: 12) {
                     Art(url: Site.image(row.thumbnail), fallback: film.backdrop)
-                        .frame(width: 114, height: 68)
-                        .overlay { Image(systemName: "play.circle.fill").font(.title).shadow(radius: 3) }
-                        .clipShape(.rect(cornerRadius: Palette.corner))
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(row.title ?? "Episode \(row.n)").font(.headline).lineLimit(2)
-                        Text([choice.label, row.runtime, row.released.map { String($0.prefix(10)) }]
-                            .compactMap { $0 }.joined(separator: " • "))
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(episode == row.n ? Palette.accent : Color.secondary)
-                        if let overview = row.overview {
-                            Text(overview).font(.footnote).lineLimit(2).foregroundStyle(.secondary)
+                        .frame(width: 124, height: 70)
+                        .overlay {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(Palette.text)
+                                .frame(width: 32, height: 32)
+                                .background(Palette.scrim, in: Circle())
                         }
-                        if let percent = deck.library.progress(choice) { ProgressView(value: percent).tint(Palette.action) }
-                    }
-                    Spacer(minLength: 0)
-                }.contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("episode-\(season)-\(row.n)")
-            .contextMenu {
-                Button("Select \(choice.label)") { episode = row.n }
-                Button("Save to Drive", systemImage: "arrow.down.to.line") { driveRequest = choice }
-            }
-            .padding(.horizontal, Palette.gutter)
-        }
-        DisclosureGroup("Jump to episode") {
-            Stepper("Season \(season)", value: $season, in: 0...999)
-            Stepper("Episode \(episode)", value: $episode, in: 0...9999)
-            PlayButton(item: selected)
-        }
-        .font(.subheadline).padding(.horizontal, Palette.gutter)
-    }
-}
-
-struct LibraryView: View {
-    enum Mode: String, CaseIterable { case saved = "Saved", watching = "Continue", history = "History", drive = "Drive" }
-    @Environment(Deck.self) private var deck
-    @State private var mode = Mode.saved
-    private var library: Library { deck.library }
-    private var records: [Record] {
-        switch mode {
-        case .saved: return library.data.watchLater
-        case .watching: return library.data.continueWatching
-        case .history: return library.data.history
-        case .drive: return library.downloads
-        }
-    }
-    private var empty: String {
-        switch mode {
-        case .saved: return "No saved titles"
-        case .watching: return "Nothing to resume"
-        case .history: return "No watch history"
-        case .drive: return "No Drive downloads"
-        }
-    }
-    var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 20) {
-                Picker("Library", selection: $mode) {
-                    ForEach(Mode.allCases, id: \.self) { choice in Text(choice.rawValue).tag(choice) }
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, Palette.gutter)
-                if let warning = library.warning {
-                    RetryNotice(text: warning) { Task { await library.refresh() } }
-                }
-                if mode == .drive && library.downloadError {
-                    RetryNotice(text: "Drive unavailable.") { Task { await library.fetchDownloads() } }
-                } else if records.isEmpty {
-                    ContentUnavailableView(empty, systemImage: mode == .drive ? "externaldrive" : "film.stack")
-                        .padding(.top, 48)
-                }
-                ForEach(records) { record in
-                    row(record).padding(.horizontal, Palette.gutter)
-                }
-            }
-        }
-        .background(Palette.canvas)
-        .navigationTitle("Library")
-        .navigationSubtitle(library.account?.username ?? "On this iPhone")
-        .refreshable { await library.refresh() }
-        .task(id: mode) {
-            await library.refresh()
-            while !Task.isCancelled && mode == .drive && records.contains(where: { ["queued", "working"].contains($0.status ?? "") }) {
-                do { try await Task.sleep(for: .seconds(8)) } catch { return }
-                await library.fetchDownloads()
-            }
-        }
-    }
-
-    private func row(_ record: Record) -> some View {
-        let item = deck.selection(record)
-        return HStack(spacing: 12) {
-            NavigationLink(value: item) {
-                HStack(spacing: 14) {
-                    Art(url: item.film.artwork(width: 220), fallback: item.film.alternatePoster, label: item.film.title)
-                        .frame(width: 72, height: 108).clipShape(.rect(cornerRadius: Palette.corner))
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(item.film.title).font(.headline)
-                        Text([record.year, item.label, record.statusLabel].compactMap { $0 }
-                            .filter { !$0.isEmpty }.joined(separator: " • ")).font(.footnote).foregroundStyle(.secondary)
-                        if mode == .watching, let progress = record.progress {
-                            ProgressView(value: progress).tint(Palette.action).padding(.top, 6)
+                        .overlay(alignment: .bottom) {
+                            if percent > 0 { DeckProgress(value: percent) }
+                        }
+                        .clipShape(.rect(cornerRadius: Palette.small))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(name)
+                            .font(.deck(15, .semibold, relativeTo: .subheadline))
+                            .foregroundStyle(Palette.text)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        Text(facts)
+                            .font(.deck(12, .medium, relativeTo: .caption))
+                            .foregroundStyle(episode == row.n ? accent : Palette.mute)
+                        if let overview = row.overview, !overview.isEmpty {
+                            Text(overview)
+                                .font(.deck(13, relativeTo: .footnote))
+                                .foregroundStyle(Palette.dim)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
                         }
                     }
                     Spacer(minLength: 0)
@@ -255,14 +291,26 @@ struct LibraryView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityIdentifier("library-" + item.film.id)
-            if mode == .saved {
-                SaveButton(item: item)
-            } else if mode != .drive || record.ready {
-                Button { deck.destination = .play(item) } label: {
-                    Image(systemName: "play.circle.fill").font(.largeTitle).frame(width: 48, height: 48)
-                }.accessibilityLabel("Play \(item.film.title) \(item.label)")
+            .accessibilityLabel("Play \(choice.label), \(name)")
+            .accessibilityIdentifier("episode-\(season)-\(row.n)")
+            Menu {
+                Button("Play", systemImage: "play.fill") {
+                    episode = row.n
+                    deck.destination = .play(choice)
+                }
+                Button("Save to Drive", systemImage: "arrow.down.to.line") { driveRequest = choice }
+                Button("Select \(choice.label)", systemImage: "checkmark.circle") { episode = row.n }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(Palette.dim)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
+            .accessibilityLabel("More for \(choice.label)")
+            .accessibilityIdentifier("episode-more-\(season)-\(row.n)")
         }
+        .padding(.leading, Palette.gutter)
+        .padding(.trailing, 8)
     }
 }

@@ -1,68 +1,96 @@
 import SwiftUI
 
+enum HomeSection: String, CaseIterable, Identifiable {
+    case movies, documentaries, tv, anime, live
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .movies: return "Movies"
+        case .documentaries: return "Docs"
+        case .tv: return "Shows"
+        case .anime: return "Anime"
+        case .live: return "Live"
+        }
+    }
+    var kind: SectionKind? { SectionKind(rawValue: rawValue) }
+}
+
 struct HomeView: View {
     @Environment(Deck.self) private var deck
-    @State private var group: SectionKind = .movies
+    @State private var section = HomeSection.movies
     @State private var fresh: [Film] = []
-    private var rows: [Shelf] { deck.catalog.rows.filter { $0.group == group.rawValue } }
-    private var featured: [Film] {
+
+    var body: some View {
+        VStack(spacing: 0) {
+            DeckHeader()
+            CategoryBar(section: $section)
+            if let kind = section.kind {
+                shelves(kind)
+            } else {
+                LiveView()
+            }
+        }
+        .background(Palette.canvas)
+        .toolbar(.hidden, for: .navigationBar)
+        .task { await refreshFresh() }
+    }
+
+    private func rows(_ kind: SectionKind) -> [Shelf] {
+        deck.catalog.rows.filter { $0.group == kind.rawValue }
+    }
+
+    private func featured(_ kind: SectionKind) -> [Film] {
         let picks: [String]
-        switch group {
+        switch kind {
         case .movies: picks = ["tt1375666", "tt1160419", "tt0816692", "tt1877830", "tt1745960"]
         case .tv: picks = ["tt0903747", "tt0944947"]
         case .anime: picks = ["tt0245429", "tt5311514"]
         case .documentaries: picks = ["tt9253866"]
         }
-        let all = rows.flatMap(\.movies)
+        let all = rows(kind).flatMap(\.movies)
         let curated = picks.compactMap { id in all.first { $0.id == id } }
         return Array(deck.catalog.unique(curated + all).prefix(6))
     }
 
-    var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 24) {
-                VStack(spacing: 8) {
-                    Picker("Browse", selection: $group) {
-                        ForEach(SectionKind.allCases) { kind in Text(kind.label).tag(kind) }
-                    }
-                    .pickerStyle(.segmented)
-                    .padding(.horizontal, Palette.gutter)
-                    if !featured.isEmpty { Spotlight(films: featured).id(group) }
-                }
-                if !deck.library.data.continueWatching.isEmpty {
-                    ShelfView(title: "Continue Watching", items: deck.library.data.continueWatching.map(deck.selection), progress: true)
-                }
+    private func shelves(_ kind: SectionKind) -> some View {
+        let lead = featured(kind)
+        let watching = deck.library.data.continueWatching
+        return ScrollView {
+            LazyVStack(alignment: .leading, spacing: Palette.section) {
+                if !lead.isEmpty { Spotlight(films: lead).id(kind) }
+                if !watching.isEmpty { continueRail(watching) }
                 if deck.catalog.rows.isEmpty {
-                    Text("The bundled catalog could not load.").foregroundStyle(.secondary).padding(.horizontal, Palette.gutter)
+                    StateNotice(title: "The catalog could not load", detail: "Reinstall FilmDeck to restore it.",
+                                symbol: "exclamationmark.triangle")
                 }
-                if group == .movies && !fresh.isEmpty {
-                    ShelfView(title: "Just Added", items: fresh.map(deck.library.resume))
+                if kind == .movies && !fresh.isEmpty {
+                    ShelfView(title: "Just Added", films: fresh)
                 }
-                ForEach(rows) { row in
-                    ShelfView(title: row.title, items: row.movies.map(deck.library.resume))
+                ForEach(rows(kind)) { row in
+                    ShelfView(title: row.title, films: deck.catalog.unique(row.movies))
                 }
-                DiscoverView(group: group).id(group)
             }
-            .padding(.bottom, 24)
+            .padding(.bottom, 32)
         }
-        .background(Palette.canvas)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                HStack(spacing: 6) {
-                    Image(systemName: "play.rectangle.fill").foregroundStyle(Palette.action)
-                    (Text("Film") + Text("Deck").foregroundColor(Palette.accent))
-                        .font(.title2.weight(.black)).tracking(-0.7)
+        .refreshable {
+            await refreshFresh()
+            await deck.library.refresh()
+        }
+    }
+
+    private func continueRail(_ records: [Record]) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SectionTitle(text: "Continue Watching").padding(.horizontal, Palette.gutter)
+            ScrollView(.horizontal) {
+                LazyHStack(alignment: .top, spacing: Palette.gap) {
+                    ForEach(records) { record in
+                        ContinueCard(record: record).frame(width: 272)
+                    }
                 }
-                .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-                .fixedSize()
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("FilmDeck")
-                .accessibilityIdentifier("wordmark")
+                .padding(.horizontal, Palette.gutter)
             }
+            .scrollIndicators(.hidden)
         }
-        .task { await refreshFresh() }
-        .refreshable { await refreshFresh(); await deck.library.refresh() }
     }
 
     private func refreshFresh() async {
@@ -73,80 +101,168 @@ struct HomeView: View {
     }
 }
 
+private struct CategoryBar: View {
+    @Binding var section: HomeSection
+    @Environment(\.accent) private var accent
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 24) {
+                ForEach(HomeSection.allCases) { choice in
+                    let active = section == choice
+                    Button { section = choice } label: {
+                        Text(choice.label)
+                            .font(.deck(16, active ? .bold : .medium))
+                            .foregroundStyle(active ? Palette.text : Palette.dim)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .overlay(alignment: .bottom) {
+                                Capsule().fill(active ? accent : Color.clear).frame(height: 3)
+                            }
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(active ? .isSelected : [])
+                    .accessibilityIdentifier("category-" + choice.rawValue)
+                }
+            }
+            .padding(.horizontal, Palette.gutter)
+        }
+        .scrollIndicators(.hidden)
+        .background(Palette.canvas)
+    }
+}
+
+// A title's logo art, with its name as the fallback.
+struct LogoArt: View {
+    let film: Film
+    var height: CGFloat = 96
+    var size: CGFloat = 34
+
+    var body: some View {
+        AsyncImage(url: film.logo) { phase in
+            switch phase {
+            case .success(let image):
+                image.resizable().scaledToFit()
+                    .frame(maxWidth: 280, maxHeight: height, alignment: .bottomLeading)
+            case .failure:
+                name
+            default:
+                if film.logo == nil { name } else { Color.clear.frame(height: height * 0.6) }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(film.title)
+        .accessibilityAddTraits(.isHeader)
+    }
+
+    private var name: some View {
+        Text(film.title)
+            .font(.deck(size, .heavy, relativeTo: .largeTitle))
+            .foregroundStyle(Palette.text)
+            .lineLimit(2)
+            .minimumScaleFactor(0.7)
+            .multilineTextAlignment(.leading)
+    }
+}
+
 private struct Spotlight: View {
     @Environment(Deck.self) private var deck
     @Environment(\.verticalSizeClass) private var vertical
-    @Environment(\.dynamicTypeSize) private var textSize
     let films: [Film]
     @State private var index = 0
 
     var body: some View {
-        VStack(spacing: 0) {
-            TabView(selection: $index) {
-                ForEach(Array(films.enumerated()), id: \.element.id) { offset, film in
-                    let item = deck.library.resume(film)
-                    VStack(spacing: 6) {
-                        NavigationLink(value: item) {
-                            VStack(spacing: 8) {
-                                Text(film.title)
-                                    .font(.largeTitle.weight(.black))
-                                    .tracking(-1)
-                                    .lineLimit(2)
-                                    .minimumScaleFactor(0.72)
-                                Text(film.meta).font(.subheadline.weight(.medium)).foregroundStyle(.white.opacity(0.9))
-                            }
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, Palette.gutter)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("feature-" + film.id)
-                        HStack(spacing: 12) {
-                            NavigationLink(value: item) {
-                                Image(systemName: "info.circle").font(.title2)
-                                    .frame(width: 48, height: 48).background(.thinMaterial, in: Circle())
-                            }.accessibilityLabel("Details for " + film.title)
-                            PlayButton(item: item)
-                            SaveButton(item: item)
-                        }
-                        .padding(.horizontal, 28)
-                        .padding(.top, 10)
-                        .padding(.bottom, 4)
-                    }
-                    .background {
-                        Art(url: film.backdrop, fallback: film.artwork(width: 720))
-                            .overlay {
-                                LinearGradient(stops: [
-                                    .init(color: Palette.canvas.opacity(0.18), location: 0),
-                                    .init(color: .clear, location: 0.27),
-                                    .init(color: Palette.canvas.opacity(0.8), location: 0.72),
-                                    .init(color: Palette.canvas, location: 0.98)
-                                ], startPoint: .top, endPoint: .bottom)
-                            }
-                    }
-                    .tag(offset)
-                }
-            }
-            .tabViewStyle(.page(indexDisplayMode: .never))
-            .frame(height: textSize.isAccessibilitySize ? 520 : (vertical == .compact ? 264 : 368))
-            HStack(spacing: 6) {
-                ForEach(films.indices, id: \.self) { offset in
-                    Capsule().fill(offset == index ? Palette.accent : Color.white.opacity(0.32))
-                        .frame(width: offset == index ? 18 : 5, height: 5)
-                }
-            }
-            .padding(.top, 12)
-            .accessibilityElement()
-            .accessibilityLabel("Featured title \(index + 1) of \(films.count)")
-            .accessibilityAdjustableAction { direction in
-                index = min(films.count - 1, max(0, index + (direction == .increment ? 1 : -1)))
+        TabView(selection: $index) {
+            ForEach(Array(films.enumerated()), id: \.element.id) { offset, film in
+                page(film).tag(offset)
             }
         }
+        .tabViewStyle(.page(indexDisplayMode: .never))
+        .frame(height: vertical == .compact ? 300 : 480)
+        .overlay(alignment: .topTrailing) {
+            Text("\(index + 1) / \(films.count)")
+                .font(.deck(12, .semibold, relativeTo: .caption).monospacedDigit())
+                .foregroundStyle(Palette.text)
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(Palette.scrim, in: Capsule())
+                .padding(.top, 12).padding(.trailing, Palette.gutter)
+                .accessibilityLabel("Featured title \(index + 1) of \(films.count)")
+                .accessibilityIdentifier("feature-pager")
+        }
+    }
+
+    private func page(_ film: Film) -> some View {
+        let item = deck.library.resume(film)
+        return VStack(alignment: .leading, spacing: 14) {
+            Spacer(minLength: 0)
+            NavigationLink(value: item) {
+                VStack(alignment: .leading, spacing: 10) {
+                    LogoArt(film: film)
+                    if !film.meta.isEmpty {
+                        Text(film.meta)
+                            .font(.deck(14, .medium, relativeTo: .subheadline))
+                            .foregroundStyle(Palette.dim)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(film.title + ", " + film.meta)
+            .accessibilityIdentifier("feature-" + film.id)
+            HStack(spacing: 12) {
+                PlayButton(item: item, id: "feature-play")
+                NavigationLink(value: item) {
+                    Label("More info", systemImage: "info.circle")
+                }
+                .buttonStyle(QuietButtonStyle())
+                .accessibilityIdentifier("feature-info")
+            }
+        }
+        .padding(.horizontal, Palette.gutter)
+        .padding(.bottom, 8)
+        .background {
+            Art(url: film.backdrop, fallback: film.artwork(width: 720))
+                .overlay {
+                    LinearGradient(stops: [
+                        .init(color: Palette.canvas.opacity(0.35), location: 0),
+                        .init(color: Palette.canvas.opacity(0.05), location: 0.3),
+                        .init(color: Palette.canvas.opacity(0.82), location: 0.7),
+                        .init(color: Palette.canvas, location: 1)
+                    ], startPoint: .top, endPoint: .bottom)
+                }
+        }
+        .clipped()
     }
 }
 
-private struct DiscoverView: View {
+struct BrowseView: View {
+    @State private var group = SectionKind.movies
+
+    var body: some View {
+        VStack(spacing: 0) {
+            DeckHeader(title: "Browse")
+            ScrollView(.horizontal) {
+                HStack(spacing: 8) {
+                    ForEach(SectionKind.allCases) { kind in
+                        Chip(title: kind.label, selected: group == kind) { group = kind }
+                            .accessibilityIdentifier("group-" + kind.rawValue)
+                    }
+                }
+                .padding(.horizontal, Palette.gutter)
+                .padding(.bottom, 8)
+            }
+            .scrollIndicators(.hidden)
+            DiscoverGrid(group: group).id(group)
+        }
+        .background(Palette.canvas)
+        .toolbar(.hidden, for: .navigationBar)
+    }
+}
+
+private struct DiscoverGrid: View {
     @Environment(Deck.self) private var deck
     let group: SectionKind
     @State private var page = 1
@@ -156,33 +272,51 @@ private struct DiscoverView: View {
     @State private var end = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Explore \(group.label)").font(.title2.bold()).padding(.horizontal, Palette.gutter)
-            FilmGrid(films: films)
-            if failed {
-                RetryNotice(text: "Couldn’t load more titles.") { Task { await load() } }
-            } else if loading {
-                ProgressView().frame(maxWidth: .infinity)
-            } else if !end {
-                Button("Show more") { Task { await load() } }
-                    .font(.headline).frame(maxWidth: .infinity, minHeight: 44)
+        ScrollView {
+            LazyVStack(spacing: 20) {
+                FilmGrid(films: films)
+                if failed && films.isEmpty {
+                    StateNotice(title: "Browse is unavailable", detail: "Check your connection and try again.",
+                                symbol: "wifi.slash", actionTitle: "Try again") { Task { await load() } }
+                } else if failed {
+                    RetryNotice(text: "Could not load more titles.") { Task { await load() } }
+                } else if end && films.isEmpty {
+                    StateNotice(title: "Nothing here yet", symbol: "square.grid.2x2")
+                } else if !end {
+                    ProgressView()
+                        .tint(Palette.dim)
+                        .frame(maxWidth: .infinity, minHeight: 72)
+                        .task(id: page) { await load() }
+                }
             }
+            .padding(.top, 8)
+            .padding(.bottom, 32)
         }
-        .task { if page == 1 { await load() } }
+        .refreshable { await reload() }
+    }
+
+    private func reload() async {
+        page = 1
+        end = false
+        failed = false
+        films = []
+        await load()
     }
 
     private func load() async {
         struct Feed: Decodable { let items: [Film]; let end: Bool }
-        guard !loading else { return }
+        guard !loading, !end else { return }
         failed = false
         loading = true
         defer { loading = false }
         do {
             let result: Feed = try await Site.get("/discover?group=\(group.rawValue)&page=\(page)")
             films = deck.catalog.unique(films + result.items)
+            end = result.end || result.items.isEmpty
             page += 1
-            end = result.end
-        } catch { failed = !Task.isCancelled }
+        } catch {
+            failed = !Task.isCancelled
+        }
     }
 }
 
@@ -193,47 +327,99 @@ struct SearchView: View {
     @State private var searching = false
     @State private var failed = false
     @State private var retry = 0
+    @FocusState private var focused: Bool
     private var input: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
-        ScrollView {
-            if input.isEmpty {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Popular Picks").font(.title2.bold()).padding(.horizontal, Palette.gutter)
-                    FilmGrid(films: deck.catalog.unique(deck.catalog.rows.filter {
-                        ["popular", "tv-trending", "anime-modern-films"].contains($0.id)
-                    }.flatMap { $0.movies.prefix(6) }))
+        VStack(spacing: 0) {
+            DeckHeader(title: "Search")
+            field
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 16) {
+                    if input.isEmpty {
+                        SectionTitle(text: "Popular Picks").padding(.horizontal, Palette.gutter)
+                        FilmGrid(films: picks)
+                    } else {
+                        results
+                    }
                 }
-            } else {
-                let results = deck.catalog.results(for: input, including: matches)
-                if failed { RetryNotice(text: "Online search unavailable.") { retry += 1 } }
-                if results.isEmpty && !searching {
-                    ContentUnavailableView.search(text: input)
-                } else {
-                    FilmGrid(films: results)
-                }
-                if searching { ProgressView().padding() }
+                .padding(.top, 8)
+                .padding(.bottom, 32)
             }
+            .scrollDismissesKeyboard(.immediately)
         }
         .background(Palette.canvas)
-        .navigationTitle("Search")
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Movies, shows and anime")
-        .scrollDismissesKeyboard(.immediately)
-        .task(id: "\(input)#\(retry)") {
-            matches = []
-            failed = false
-            searching = input.count >= 2
-            guard searching else { return }
-            do {
-                try await Task.sleep(for: .milliseconds(300))
-                let found = try await Site.search(input)
-                try Task.checkCancellation()
-                matches = found
-            } catch {
-                if Task.isCancelled { return }
-                failed = true
+        .toolbar(.hidden, for: .navigationBar)
+        .task(id: "\(input)#\(retry)") { await search() }
+    }
+
+    private var picks: [Film] {
+        deck.catalog.unique(deck.catalog.rows.filter {
+            ["popular", "tv-trending", "anime-modern-films"].contains($0.id)
+        }.flatMap { $0.movies.prefix(6) })
+    }
+
+    private var field: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass").foregroundStyle(Palette.mute).accessibilityHidden(true)
+            TextField("Search", text: $query, prompt: Text("Movies, shows and anime").foregroundStyle(Palette.mute))
+                .font(.deckBody)
+                .foregroundStyle(Palette.text)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+                .focused($focused)
+                .accessibilityIdentifier("search-field")
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(Palette.mute)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+                .accessibilityIdentifier("search-clear")
             }
-            searching = false
         }
+        .padding(.leading, 14)
+        .padding(.trailing, query.isEmpty ? 14 : 2)
+        .frame(minHeight: 48)
+        .background(Palette.raised, in: .rect(cornerRadius: Palette.corner))
+        .overlay(RoundedRectangle(cornerRadius: Palette.corner).strokeBorder(focused ? Palette.strongLine : Palette.line))
+        .padding(.horizontal, Palette.gutter)
+        .padding(.bottom, 8)
+    }
+
+    @ViewBuilder private var results: some View {
+        let found = deck.catalog.results(for: input, including: matches)
+        if failed {
+            RetryNotice(text: "Online search is unavailable.") { retry += 1 }
+        }
+        if found.isEmpty && searching {
+            ProgressView().tint(Palette.dim).frame(maxWidth: .infinity, minHeight: 120)
+        } else if found.isEmpty {
+            StateNotice(title: "No results for \"\(input)\"", detail: "Check the spelling or try another title.",
+                        symbol: "magnifyingglass")
+        } else {
+            FilmGrid(films: found)
+        }
+    }
+
+    private func search() async {
+        matches = []
+        failed = false
+        searching = input.count >= 2
+        guard searching else { return }
+        do {
+            try await Task.sleep(for: .milliseconds(300))
+            let found = try await Site.search(input)
+            try Task.checkCancellation()
+            matches = found
+        } catch {
+            if Task.isCancelled { return }
+            failed = true
+        }
+        searching = false
     }
 }

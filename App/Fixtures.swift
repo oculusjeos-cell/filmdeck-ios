@@ -1,0 +1,375 @@
+#if DEBUG
+import Foundation
+
+// Test data for --ui-test runs. Nothing here is compiled into a release build.
+enum Fixtures {
+    static func film(_ id: String, in catalog: Catalog) -> Film? {
+        for row in catalog.rows {
+            if let match = row.movies.first(where: { $0.id == id }) { return match }
+        }
+        return nil
+    }
+
+    private static func record(_ catalog: Catalog, _ id: String, season: Int = 1, episode: Int = 1,
+                               progress: Double? = nil, length: Double = 0, daysAgo: Double) -> Record? {
+        guard let film = film(id, in: catalog) else { return nil }
+        var entry = Record(Selection(film, season: season, episode: episode))
+        let stamp = floor(Date().timeIntervalSince1970 * 1000) - daysAgo * 86_400_000
+        entry.ts = stamp
+        if let progress {
+            entry.progress = progress
+            entry.durationSec = length
+            entry.elapsedSec = floor(length * progress)
+            entry.posAt = stamp
+        }
+        return entry
+    }
+
+    // What a guest has on the phone before signing in.
+    static func guestLibrary(_ catalog: Catalog) -> LibraryData {
+        var data = LibraryData()
+        data.watchLater = [
+            record(catalog, "tt1160419", daysAgo: 1),
+            record(catalog, "tt0245429", daysAgo: 3)
+        ].compactMap { $0 }
+        data.continueWatching = [
+            record(catalog, "tt1375666", progress: 0.35, length: 8_880, daysAgo: 0),
+            record(catalog, "tt0903747", season: 2, episode: 3, progress: 0.62, length: 2_820, daysAgo: 1)
+        ].compactMap { $0 }
+        data.history = [
+            record(catalog, "tt1375666", progress: 0.35, length: 8_880, daysAgo: 0),
+            record(catalog, "tt0903747", season: 2, episode: 3, progress: 0.62, length: 2_820, daysAgo: 1),
+            record(catalog, "tt0816692", progress: 1, length: 10_140, daysAgo: 6)
+        ].compactMap { $0 }
+        return data
+    }
+
+    // What the fixture account already holds on the service.
+    static func accountLibrary(_ catalog: Catalog) -> LibraryData {
+        var data = LibraryData()
+        data.watchLater = [
+            record(catalog, "tt0816692", daysAgo: 2),
+            record(catalog, "tt0944947", daysAgo: 9)
+        ].compactMap { $0 }
+        data.continueWatching = [
+            record(catalog, "tt1877830", progress: 0.2, length: 10_560, daysAgo: 0)
+        ].compactMap { $0 }
+        data.history = [
+            record(catalog, "tt1877830", progress: 0.2, length: 10_560, daysAgo: 0),
+            record(catalog, "tt15398776", progress: 1, length: 10_800, daysAgo: 4)
+        ].compactMap { $0 }
+        return data
+    }
+}
+
+// Answers every FilmDeck request from test data, so screens, account states
+// and failures can be shown without the service.
+final class FixtureTransport: Transport, @unchecked Sendable {
+    private struct Patch: Decodable {
+        struct Change: Decodable {
+            let collection: Stack
+            let key: String
+            let entry: Record?
+        }
+        let changes: [Change]
+    }
+
+    private static let guide = #"""
+    {"categories":[{"id":"sports","label":"Sports"},{"id":"news","label":"News"},{"id":"movies","label":"Movies"}],
+     "channels":[
+      {"id":"court-one","name":"Court One","category":"sports","country":"US","quality":"HD","now":{"title":"Championship Replay"}},
+      {"id":"world-desk","name":"World Desk","category":"news","country":"UK","quality":"HD","now":{"title":"Evening Report"}},
+      {"id":"cinema-classics","name":"Cinema Classics","category":"movies","country":"US","quality":"SD"},
+      {"id":"pitch-side","name":"Pitch Side","category":"sports","country":"UK","quality":"HD","now":{"title":"Matchday Live"}}
+     ]}
+    """#
+    private static let scores = #"""
+    {"stale":false,"games":[
+      {"id":"g1","league":"cup","detail":"Q3 4:12","state":"in","start":1766000000000,
+       "home":{"short":"Harbor","score":"78"},"away":{"short":"Rivers","score":"74"}},
+      {"id":"g2","league":"league","detail":"Final","state":"post","start":1765990000000,
+       "home":{"short":"North","score":"27","winner":true},"away":{"short":"South","score":"24","winner":false}}
+    ]}
+    """#
+    private static let cookie = "__Host-filmdeck-session=fixture-session; Path=/; Secure; HttpOnly; SameSite=Lax"
+    private let lock = NSLock()
+    private let films: [String: Film]
+    private let catalog: Catalog
+    private let offline: Bool
+    private let accountsDown: Bool
+    private let driveDown: Bool
+    private let expireSession: Bool
+    private var library: LibraryData
+    private var revision = 7
+    private var imports: [DriveItem] = []
+    private var user: [String: Any] = ["id": "u_fixture", "username": "mara"]
+    private var stamp = 1_766_000_000_000
+
+    init(arguments: [String], catalog: Catalog) {
+        self.catalog = catalog
+        films = Dictionary(catalog.rows.flatMap(\.movies).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        offline = arguments.contains("--offline")
+        accountsDown = arguments.contains("--accounts-down")
+        driveDown = arguments.contains("--drive-down")
+        expireSession = arguments.contains("--expire-session")
+        library = Fixtures.accountLibrary(catalog)
+        if arguments.contains("--drive") {
+            imports = [
+                DriveItem(imdb: "tt1160419", mediaKey: "tt1160419", title: "Dune", year: 2021,
+                          updatedAt: stamp + 1, generation: stamp + 1, status: "queued"),
+                DriveItem(imdb: "tt0816692", mediaKey: "tt0816692", title: "Interstellar", year: 2014,
+                          updatedAt: stamp + 2, generation: stamp + 2, status: "working", attempt: 1,
+                          progress: DriveItem.Amount(phase: "download", loaded: 42, total: 100)),
+                DriveItem(imdb: "tt15398776", mediaKey: "tt15398776", title: "Oppenheimer", year: 2023,
+                          updatedAt: stamp + 3, generation: stamp + 3, status: "failed", attempt: 3,
+                          reason: "sources-exhausted"),
+                DriveItem(imdb: "tt1375666", mediaKey: "tt1375666", title: "Inception", year: 2010,
+                          updatedAt: stamp + 4, generation: stamp + 4, status: "ready"),
+                // An older listing with no generation: it cannot be cancelled.
+                DriveItem(imdb: "tt0903747", kind: "tv", season: 2, episode: 3, mediaKey: "tt0903747:2:3",
+                          title: "Breaking Bad", year: 2008, updatedAt: stamp + 5, status: "queued")
+            ]
+            stamp += 10
+        }
+    }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        if offline { throw URLError(.notConnectedToInternet) }
+        try? await Task.sleep(for: .milliseconds(150))
+        return try lock.withLock { try answer(request) }
+    }
+
+    private func plain<T: Encodable>(_ value: T) -> Any {
+        guard let data = try? JSONEncoder().encode(value),
+              let object = try? JSONSerialization.jsonObject(with: data) else { return [String: Any]() }
+        return object
+    }
+
+    private func listing(_ item: DriveItem) -> [String: Any] {
+        var out: [String: Any] = [
+            "imdb": item.imdb, "kind": item.kind ?? "movie", "mediaKey": item.mediaKey, "title": item.title,
+            "year": item.year ?? 0, "poster": "", "status": item.status
+        ]
+        if let value = item.season { out["season"] = value }
+        if let value = item.episode { out["episode"] = value }
+        if let value = item.updatedAt { out["updatedAt"] = value }
+        if let value = item.generation { out["generation"] = value }
+        if let value = item.attempt { out["attempt"] = value }
+        if let value = item.waitingFor { out["waitingFor"] = value }
+        if let value = item.reason { out["reason"] = value }
+        if let amount = item.progress {
+            let progress: [String: Any] = [
+                "phase": amount.phase ?? "", "loaded": amount.loaded ?? 0, "total": amount.total ?? 0
+            ]
+            out["progress"] = progress
+        }
+        return out
+    }
+
+    private func seasons(_ film: Film) -> [[String: Any]] {
+        let named = ["Seven Thirty-Seven", "Grilled", "Bit by a Dead Bee", "Down", "Breakage", "Peekaboo",
+                     "Negro y Azul", "Better Call Saul", "4 Days Out", "Over", "Mandala", "Phoenix", "ABQ"]
+        let source = film.seasons ?? [Season(n: 1, eps: 8), Season(n: 2, eps: 8)]
+        return source.map { season -> [String: Any] in
+            if film.id == "tt0903747" && season.n == 2 {
+                let episodes: [[String: Any]] = named.enumerated().map { offset, title -> [String: Any] in
+                    ["n": offset + 1, "title": title, "runtime": "47 min"]
+                }
+                return ["n": 2, "episodes": episodes]
+            }
+            return ["n": season.n, "eps": season.eps ?? season.entries.count]
+        }
+    }
+
+    private func answer(_ request: URLRequest) throws -> (Data, HTTPURLResponse) {
+        guard let url = request.url else { throw URLError(.badURL) }
+        let path = url.path
+        let method = request.httpMethod ?? "GET"
+        let body = (request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? [:]
+        let signedIn = request.value(forHTTPHeaderField: "Cookie")?.contains("fixture-session") == true
+
+        func raw(_ status: Int, _ data: Data, headers: [String: String] = [:]) throws -> (Data, HTTPURLResponse) {
+            var fields = headers
+            fields["Content-Type"] = "application/json"
+            guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: fields)
+            else { throw URLError(.badServerResponse) }
+            return (data, response)
+        }
+        func reply(_ status: Int, _ object: [String: Any],
+                   headers: [String: String] = [:]) throws -> (Data, HTTPURLResponse) {
+            try raw(status, try JSONSerialization.data(withJSONObject: object), headers: headers)
+        }
+        func fail(_ status: Int, _ code: String, _ message: String,
+                  headers: [String: String] = [:]) throws -> (Data, HTTPURLResponse) {
+            try reply(status, ["ok": false, "error": ["code": code, "message": message]], headers: headers)
+        }
+        func session(_ status: Int = 200) throws -> (Data, HTTPURLResponse) {
+            try reply(status, ["ok": true, "user": user, "expiresAt": 1_900_000_000_000],
+                      headers: ["Set-Cookie": Self.cookie])
+        }
+        func signIn() throws -> (Data, HTTPURLResponse) {
+            try fail(401, "sign_in_required", "Sign in to continue.")
+        }
+
+        switch (method, path) {
+        case ("GET", "/api/v1/status"):
+            return try reply(200, ["ok": true, "accounts": ["available": !accountsDown, "emailDelivery": true]])
+        case ("GET", "/api/v1/auth/me"):
+            guard signedIn else { return try signIn() }
+            return try reply(200, ["ok": true, "user": user, "expiresAt": 1_900_000_000_000])
+        case ("POST", "/api/v1/auth/login"):
+            let name = body["username"] as? String ?? ""
+            if name == "limited" {
+                return try fail(429, "rate_limited", "Too many tries.", headers: ["Retry-After": "30"])
+            }
+            if name.isEmpty || (body["password"] as? String) == "wrong" {
+                return try fail(401, "invalid_login", "That username or password is not right.")
+            }
+            user = ["id": "u_fixture", "username": name]
+            return try session()
+        case ("POST", "/api/v1/auth/register"):
+            let name = body["username"] as? String ?? ""
+            if name == "taken" { return try fail(409, "account_exists", "That username is taken.") }
+            user = ["id": "u_fixture", "username": name]
+            if let email = body["email"] as? String, !email.isEmpty { user["email"] = email }
+            library = LibraryData()
+            return try session(201)
+        case ("POST", "/api/v1/auth/reset-request"):
+            return try reply(200, ["ok": true, "message": "If that account has an email, a reset link is on its way."])
+        case ("POST", "/api/v1/auth/logout"):
+            return try reply(200, ["ok": true])
+        case ("PATCH", "/api/v1/auth/email"):
+            guard signedIn else { return try signIn() }
+            let email = (body["email"] as? String) ?? ""
+            if email.isEmpty { user["email"] = nil } else { user["email"] = email }
+            return try reply(200, ["ok": true, "user": user])
+        case ("POST", "/api/v1/auth/password"):
+            guard signedIn else { return try signIn() }
+            return try session()
+        case ("POST", "/api/v1/auth/delete"):
+            guard signedIn else { return try signIn() }
+            if (body["password"] as? String) == "wrong" {
+                return try fail(403, "wrong_password", "That password is not right.")
+            }
+            return try reply(200, ["ok": true, "deleted": true])
+        case ("GET", "/api/v1/library"):
+            guard signedIn else { return try signIn() }
+            return try reply(200, ["ok": true, "revision": revision, "library": plain(library)])
+        case ("PATCH", "/api/v1/library"):
+            guard signedIn, !expireSession else { return try signIn() }
+            guard request.value(forHTTPHeaderField: "If-Match") == "\"\(revision)\"" else {
+                return try fail(412, "revision_conflict", "The library changed on another device.")
+            }
+            guard let bytes = request.httpBody, let patch = try? JSONDecoder().decode(Patch.self, from: bytes) else {
+                return try fail(400, "invalid_changes", "Those changes could not be read.")
+            }
+            for change in patch.changes {
+                library.apply(LibraryChange(collection: change.collection, key: change.key, entry: change.entry))
+            }
+            revision += 1
+            return try reply(200, ["ok": true, "revision": revision, "library": plain(library)])
+        case ("GET", "/api/v1/my-imports"):
+            if driveDown { return try fail(503, "service_unavailable", "Drive is unavailable right now.") }
+            return try reply(200, ["ok": true, "imports": imports.map(listing)])
+        case ("POST", "/api/v1/my-imports/link"):
+            return try reply(200, ["ok": true])
+        case ("POST", "/api/v1/my-imports/cancel"):
+            let key = body["imdb"] as? String
+            let generation = (body["generation"] as? NSNumber)?.intValue
+            let before = imports.count
+            imports.removeAll { $0.mediaKey == key && $0.active && $0.generation != nil && $0.generation == generation }
+            return try reply(200, ["ok": true, "cancelled": imports.count < before])
+        case ("POST", "/api/v1/my-imports/ack"):
+            let key = body["imdb"] as? String
+            let generation = (body["generation"] as? NSNumber)?.intValue
+            let failedAt = (body["failedAt"] as? NSNumber)?.intValue
+            let before = imports.count
+            imports.removeAll {
+                $0.mediaKey == key && $0.failed && $0.generation == generation && $0.updatedAt == failedAt
+            }
+            return try reply(200, ["ok": true, "acknowledged": imports.count < before])
+        case ("GET", "/fresh"):
+            let row = catalog.rows.first { $0.group == "movies" }
+            return try reply(200, ["items": plain(Array((row?.movies ?? []).prefix(10)))])
+        case ("GET", "/discover"):
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let group = query.first { $0.name == "group" }?.value ?? "movies"
+            let page = max(Int(query.first { $0.name == "page" }?.value ?? "1") ?? 1, 1)
+            let all = catalog.unique(catalog.rows.filter { $0.group == group }.flatMap(\.movies))
+            let start = min((page - 1) * 18, all.count)
+            let end = min(start + 18, all.count)
+            return try reply(200, ["items": plain(Array(all[start..<end])), "end": page >= 3 || end >= all.count])
+        case ("GET", "/live-guide"):
+            return try raw(200, Data(Self.guide.utf8))
+        case ("GET", "/sports"):
+            return try raw(200, Data(Self.scores.utf8))
+        default:
+            break
+        }
+
+        if path.hasPrefix("/api/v1/import-queue/") {
+            let key = String(path.dropFirst("/api/v1/import-queue/".count))
+            let imdb = String(key.split(separator: ":").first ?? "")
+            guard let film = films[imdb] else { return try fail(404, "not_found", "That title was not found.") }
+            let existing = imports.first { $0.mediaKey == key }
+            if method == "GET" {
+                return try reply(200, ["ok": true, "eligible": true, "job": ["status": existing?.status ?? "none"]])
+            }
+            if existing?.ready == true { return try reply(200, ["ok": true, "job": ["status": "ready"]]) }
+            imports.removeAll { $0.mediaKey == key }
+            stamp += 1
+            let parts = key.split(separator: ":").compactMap { Int($0) }
+            imports.insert(DriveItem(imdb: imdb, kind: film.isSeries ? "tv" : "movie",
+                                     season: parts.count == 2 ? parts[0] : nil, episode: parts.count == 2 ? parts[1] : nil,
+                                     mediaKey: key, title: film.title, year: film.year, updatedAt: stamp,
+                                     generation: stamp, status: "queued"), at: 0)
+            return try reply(200, ["ok": true, "job": ["status": "queued"]])
+        }
+        if path.hasPrefix("/info/") {
+            let id = String(path.dropFirst("/info/".count))
+            guard let film = films[id] else { return try fail(404, "not_found", "That title was not found.") }
+            var out: [String: Any] = [
+                "imdb": id,
+                "description": film.description ?? "",
+                "duration": film.isSeries ? "47 min" : "2h 28m",
+                "contentRating": film.isSeries ? "TV-MA" : "PG-13",
+                "genre": film.genres ?? []
+            ]
+            if id == "tt1375666" {
+                out["actor"] = "Leonardo DiCaprio, Joseph Gordon-Levitt, Elliot Page"
+                out["director"] = "Christopher Nolan"
+                out["description"] = "A thief who steals secrets through dreams is offered one last job: planting an idea."
+            }
+            if id == "tt0903747" {
+                out["actor"] = "Bryan Cranston, Aaron Paul, Anna Gunn"
+                out["creator"] = "Vince Gilligan"
+                out["description"] = "A chemistry teacher with a diagnosis turns to making drugs to provide for his family."
+            }
+            if film.isSeries { out["seasons"] = seasons(film) }
+            return try reply(200, out)
+        }
+        if path.hasPrefix("/suggest/") {
+            let term = String(path.dropFirst("/suggest/".count)).lowercased()
+            if term == "fail" { return try fail(503, "service_unavailable", "Search is unavailable right now.") }
+            let found = catalog.unique(catalog.rows.flatMap(\.movies)).filter { $0.title.lowercased().contains(term) }
+            let matches: [[String: Any]] = found.prefix(8).map { film in
+                var match: [String: Any] = ["id": film.id, "l": film.title, "qid": film.isSeries ? "tvSeries" : "movie"]
+                if let year = film.year { match["y"] = year }
+                if let poster = film.poster { match["i"] = ["imageUrl": poster] }
+                return match
+            }
+            return try reply(200, ["d": matches])
+        }
+        if path.hasPrefix("/subtitles/") {
+            return try reply(200, ["tracks": [["code": "eng", "label": "English", "tag": "en"]]])
+        }
+        if path.hasPrefix("/live/") {
+            return try fail(503, "service_unavailable", "This channel is not available in test runs.")
+        }
+        if path.hasPrefix("/p/direct/") {
+            return try fail(424, "no_direct_copy", "No direct copy.", headers: ["X-FilmDeck-Direct-Failure": "fixture"])
+        }
+        return try fail(404, "not_found", "This endpoint does not exist.")
+    }
+}
+#endif

@@ -1,48 +1,96 @@
 import SwiftUI
 import AVFAudio
-
-enum Palette {
-    static let canvas = Color(white: 12 / 255)
-    static let panel = Color(white: 0.105)
-    static let action = Color(red: 229 / 255, green: 9 / 255, blue: 20 / 255)
-    static let accent = Color(red: 1, green: 0.32, blue: 0.34)
-    static let gutter: CGFloat = 20
-    static let corner: CGFloat = 8
-}
+import WebKit
 
 enum Destination: Identifiable {
-    case play(Selection), download(Selection), account, live(Channel)
+    case play(Selection), live(Channel)
     var id: String {
         switch self {
         case .play(let item): return "play-" + item.id
-        case .download(let item): return "drive-" + item.id
-        case .account: return "account"
         case .live(let channel): return "live-" + channel.id
         }
     }
 }
 
+enum Panel: String, Identifiable {
+    case account, settings
+    var id: String { rawValue }
+}
+
+struct ShelfRoute: Hashable {
+    let title: String
+    let films: [Film]
+}
+
 @MainActor @Observable
 final class Deck {
+    // Fixture runs answer every request from bundled test data. Live runs use
+    // the real service as a guest, keep nothing, and cannot change anything.
+    enum Mode { case normal, fixture, live }
+
+    let mode: Mode
     let catalog: Catalog
     let titles: [String: Film]
     let library: Library
+    let store: WKWebsiteDataStore
     var destination: Destination?
-    let testing: Bool
+    var panel: Panel?
+    private(set) var accent: Accent
+    private let preferences: UserDefaults?
 
     init() {
+        var chosen = Mode.normal
         #if DEBUG
-        testing = ProcessInfo.processInfo.arguments.contains("--ui-test")
-        #else
-        testing = false
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("--ui-test") {
+            chosen = .fixture
+        } else if arguments.contains("--ui-live") {
+            chosen = .live
+        }
         #endif
+        mode = chosen
         let loaded = (try? Catalog.bundled()) ?? Catalog(excluded: [], rows: [])
         catalog = loaded
         titles = Dictionary(loaded.rows.flatMap(\.movies).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        library = Library(defaults: testing ? nil : .standard)
+        let persistent = chosen == .normal
+        let data: WKWebsiteDataStore = persistent ? .default() : .nonPersistent()
+        store = data
+        preferences = persistent ? UserDefaults.standard : nil
+        var transport: any Transport = NetworkTransport()
+        #if DEBUG
+        if chosen == .fixture { transport = FixtureTransport(arguments: arguments, catalog: loaded) }
+        #endif
+        Site.transport = transport
+        let api = API(transport: transport, jar: WebCookieJar(store: data))
+        api.readOnly = chosen == .live
+        let shelf = Library(defaults: persistent ? UserDefaults.standard : nil, api: api)
+        library = shelf
+        accent = Accent.named(persistent ? UserDefaults.standard.string(forKey: "accent") : nil)
+        #if DEBUG
+        if chosen == .fixture, arguments.contains("--seed-library") { shelf.storeGuest(Fixtures.guestLibrary(loaded)) }
+        #endif
     }
+
+    func choose(_ accent: Accent) {
+        self.accent = accent
+        preferences?.set(accent.id, forKey: "accent")
+    }
+
     func selection(_ record: Record) -> Selection {
         Selection(titles[record.imdb] ?? record.film, season: record.season ?? 1, episode: record.episode ?? 1)
+    }
+
+    func film(_ film: Film) -> Film { titles[film.id] ?? film }
+
+    // Restores the saved session. Fixture runs can start signed in instead.
+    func prepare() async {
+        #if DEBUG
+        if mode == .fixture, ProcessInfo.processInfo.arguments.contains("--signed-in") {
+            try? await library.signIn(username: "mara", password: "fixture")
+            return
+        }
+        #endif
+        await library.refresh()
     }
 }
 
@@ -54,22 +102,27 @@ struct ContentView: View {
         @Bindable var state = deck
         TabView {
             Tab("Home", systemImage: "house.fill") { Root { HomeView() } }
-            Tab("Live", systemImage: "tv") { Root { LiveView() } }
-            Tab("Library", systemImage: "bookmark.fill") { Root { LibraryView() } }
+            Tab("Browse", systemImage: "square.grid.2x2.fill") { Root { BrowseView() } }
+            Tab("My Stuff", systemImage: "bookmark.fill") { Root { LibraryView() } }
             Tab("Search", systemImage: "magnifyingglass") { Root { SearchView() } }
         }
-        .tint(Palette.accent)
-        .fullScreenCover(item: $state.destination, onDismiss: { Task { await deck.library.refresh() } }) { destination in
+        .overlay(alignment: .bottom) { NoticeBar().padding(.bottom, 62) }
+        .fullScreenCover(item: $state.destination, onDismiss: { Task { await deck.library.refreshLibrary() } }) { destination in
             switch destination {
+            case .play(let item): PlayerView(item: item)
             case .live(let channel): LivePlayer(channel: channel)
-            default: WebSurface(destination: destination)
             }
         }
+        .sheet(item: $state.panel) { panel in
+            PanelView(start: panel)
+        }
         .environment(deck)
+        .environment(\.accent, deck.accent.color)
+        .tint(deck.accent.color)
         .preferredColorScheme(.dark)
         .task {
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-            await deck.library.refresh()
+            await deck.prepare()
         }
         .onChange(of: phase) { _, new in
             if new == .active && deck.destination == nil { Task { await deck.library.refresh() } }
@@ -77,8 +130,7 @@ struct ContentView: View {
     }
 }
 
-private struct Root<Content: View>: View {
-    @Environment(Deck.self) private var deck
+struct Root<Content: View>: View {
     @ViewBuilder var content: () -> Content
     var body: some View {
         NavigationStack {
@@ -86,19 +138,121 @@ private struct Root<Content: View>: View {
                 .navigationDestination(for: Selection.self) { selection in
                     DetailView(item: selection).id(selection.id)
                 }
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            deck.destination = .account
-                        } label: {
-                            Image(systemName: deck.library.account == nil ? "person.crop.circle" : "person.crop.circle.fill")
-                        }
-                        .accessibilityLabel(deck.library.account?.username ?? "Sign in")
-                        .accessibilityIdentifier("account")
-                    }
+                .navigationDestination(for: ShelfRoute.self) { route in
+                    ShelfPage(route: route)
                 }
         }
-        .tint(.white)
+        .tint(Palette.text)
+    }
+}
+
+// The top of every main page: the wordmark or a page name, the account
+// control and Settings. The account control opens a native sheet at once.
+struct DeckHeader: View {
+    @Environment(Deck.self) private var deck
+    var title: String?
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if let title {
+                Text(title).font(.deck(28, .bold, relativeTo: .title)).foregroundStyle(Palette.text)
+                    .accessibilityAddTraits(.isHeader)
+            } else {
+                Text("FilmDeck")
+                    .font(.deck(22, .bold, relativeTo: .title2))
+                    .foregroundStyle(Palette.text)
+                    .fixedSize()
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("wordmark")
+            }
+            Spacer(minLength: 8)
+            Button { deck.panel = .account } label: {
+                HStack(spacing: 6) {
+                    if deck.library.account != nil {
+                        Image(systemName: "person.crop.circle.fill").foregroundStyle(.tint)
+                    }
+                    Text(deck.library.account?.username ?? "Sign in")
+                        .font(.deck(14, .semibold, relativeTo: .subheadline))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(Palette.text)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 36)
+                .frame(maxWidth: 170)
+                .fixedSize(horizontal: true, vertical: false)
+                .background(Color.white.opacity(0.1), in: Capsule())
+                .overlay(Capsule().strokeBorder(Palette.strongLine))
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(deck.library.account.map { "Account, " + $0.username } ?? "Sign in")
+            .accessibilityIdentifier("account")
+            Button { deck.panel = .settings } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 19, weight: .medium))
+                    .foregroundStyle(Palette.text)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Settings")
+            .accessibilityIdentifier("settings")
+        }
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+        .padding(.horizontal, Palette.gutter)
+        .frame(minHeight: 52)
+        .background(Palette.canvas.opacity(0.94))
+    }
+}
+
+// Short confirmations and errors, with Undo after a removal.
+struct NoticeBar: View {
+    @Environment(Deck.self) private var deck
+    var body: some View {
+        let library = deck.library
+        VStack(spacing: 8) {
+            if let undo = library.undo {
+                HStack(spacing: 12) {
+                    Text(undo.label).font(.deck(14, .medium, relativeTo: .subheadline)).lineLimit(1)
+                    Spacer(minLength: 8)
+                    Button("Undo") { Task { await library.undoRemoval() } }
+                        .font(.deck(15, .bold, relativeTo: .subheadline))
+                        .foregroundStyle(.tint)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .accessibilityIdentifier("undo")
+                }
+                .padding(.leading, 16).padding(.trailing, 8)
+                .background(Palette.lifted, in: .rect(cornerRadius: Palette.corner))
+                .task(id: undo.label) {
+                    try? await Task.sleep(for: .seconds(7))
+                    if !Task.isCancelled { library.dismissUndo() }
+                }
+            }
+            if let notice = library.notice {
+                HStack(spacing: 10) {
+                    Image(systemName: notice.error ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(notice.error ? AnyShapeStyle(Palette.live) : AnyShapeStyle(.tint))
+                        .accessibilityHidden(true)
+                    Text(notice.text).font(.deck(14, .medium, relativeTo: .subheadline))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 16).padding(.vertical, 13)
+                .background(Palette.lifted, in: .rect(cornerRadius: Palette.corner))
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("notice")
+                .onTapGesture { library.notice = nil }
+                .task(id: notice.text) {
+                    try? await Task.sleep(for: .seconds(notice.error ? 6 : 4))
+                    if !Task.isCancelled, library.notice == notice { library.notice = nil }
+                }
+            }
+        }
+        .foregroundStyle(Palette.text)
+        .padding(.horizontal, 12)
+        .animation(.easeOut(duration: 0.22), value: library.notice)
+        .animation(.easeOut(duration: 0.22), value: library.undo)
     }
 }
 
@@ -122,7 +276,7 @@ struct Art: View {
                             placeholder
                         }
                     default:
-                        if url == nil && fallback == nil { placeholder } else { ProgressView().tint(.secondary) }
+                        if url == nil && fallback == nil { placeholder } else { Palette.panel }
                     }
                 }
             }
@@ -133,10 +287,12 @@ struct Art: View {
     }
     private var placeholder: some View {
         VStack(spacing: 8) {
-            Image(systemName: "film")
-            if !label.isEmpty { Text(label).font(.footnote.bold()).multilineTextAlignment(.center).lineLimit(3) }
+            Image(systemName: "film").foregroundStyle(Palette.mute)
+            if !label.isEmpty {
+                Text(label).font(.deck(12, .semibold, relativeTo: .caption)).multilineTextAlignment(.center).lineLimit(3)
+                    .foregroundStyle(Palette.dim)
+            }
         }
-        .foregroundStyle(.secondary)
         .padding(8)
     }
 }
@@ -144,64 +300,79 @@ struct Art: View {
 struct SaveButton: View {
     @Environment(Deck.self) private var deck
     let item: Selection
+    var compact = false
     var body: some View {
         let saved = deck.library.saved(item.film)
-        Button {
-            Task { await deck.library.toggle(item) }
-        } label: {
-            Image(systemName: saved ? "bookmark.fill" : "bookmark")
-                .font(.title3.weight(.semibold))
-                .frame(width: 48, height: 48)
-                .background(.thinMaterial, in: Circle())
+        Group {
+            if compact {
+                Button(action: toggle) {
+                    Image(systemName: saved ? "checkmark" : "plus")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(saved ? AnyShapeStyle(.tint) : AnyShapeStyle(Palette.text))
+                        .frame(width: 52, height: 52)
+                        .background(Color.white.opacity(0.12), in: .rect(cornerRadius: Palette.corner))
+                        .overlay(RoundedRectangle(cornerRadius: Palette.corner).strokeBorder(Palette.strongLine))
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button(action: toggle) {
+                    Label {
+                        Text(saved ? "Saved" : "Save")
+                    } icon: {
+                        Image(systemName: saved ? "checkmark" : "plus")
+                            .foregroundStyle(saved ? AnyShapeStyle(.tint) : AnyShapeStyle(Palette.text))
+                    }
+                }
+                .buttonStyle(QuietButtonStyle())
+            }
         }
-        .foregroundStyle(.white)
-        .disabled(deck.library.busy)
         .accessibilityLabel(saved ? "Remove from Saved" : "Save")
         .accessibilityIdentifier("save")
+    }
+
+    private func toggle() {
+        Task { await deck.library.toggle(item) }
     }
 }
 
 struct PlayButton: View {
     @Environment(Deck.self) private var deck
     let item: Selection
+    var id = "play"
     var body: some View {
         let progress = deck.library.progress(item) ?? 0
         let label = (progress > 0 ? "Resume" : "Play") + (item.film.isSeries ? " " + item.label : "")
         Button { deck.destination = .play(item) } label: {
             Label(label, systemImage: "play.fill")
-                .font(.headline)
-                .frame(maxWidth: .infinity, minHeight: 48)
-                .foregroundStyle(.white)
-                .background(Palette.action, in: Capsule())
         }
-        .accessibilityIdentifier("play")
+        .buttonStyle(LampButtonStyle())
+        .accessibilityIdentifier(id)
     }
 }
 
 struct Poster: View {
     let item: Selection
-    var progress: Double?
     var subtitle: String?
     var body: some View {
         NavigationLink(value: item) {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 4) {
                 Art(url: item.film.artwork(width: 360), fallback: item.film.alternatePoster, label: item.film.title)
                     .aspectRatio(2 / 3, contentMode: .fit)
-                    .overlay(alignment: .bottom) {
-                        if let progress {
-                            ProgressView(value: min(max(progress, 0), 1))
-                                .tint(Palette.action).background(.black.opacity(0.6))
-                        }
-                    }
                     .clipShape(.rect(cornerRadius: Palette.corner))
-                Text(item.film.title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
+                    .overlay(RoundedRectangle(cornerRadius: Palette.corner).strokeBorder(Palette.line))
+                    .padding(.bottom, 4)
+                Text(item.film.title)
+                    .font(.deck(14, .semibold, relativeTo: .subheadline))
+                    .foregroundStyle(Palette.text)
+                    .lineLimit(1)
+                Text(subtitle ?? item.film.caption)
+                    .font(.deck(12, .medium, relativeTo: .caption))
+                    .foregroundStyle(Palette.mute)
+                    .lineLimit(1)
             }
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(item.film.title + (subtitle.map { ", " + $0 } ?? ""))
+        .accessibilityLabel(item.film.title + ", " + (subtitle ?? item.film.caption))
         .accessibilityIdentifier("poster-" + item.film.id)
     }
 }
@@ -210,9 +381,9 @@ struct FilmGrid: View {
     @Environment(Deck.self) private var deck
     let films: [Film]
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 100, maximum: 172), spacing: 12)],
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 104, maximum: 172), spacing: Palette.gap)],
                   alignment: .leading, spacing: 20) {
-            ForEach(films) { film in Poster(item: deck.library.resume(film), subtitle: film.year.map(String.init)) }
+            ForEach(films) { film in Poster(item: deck.library.resume(film)) }
         }
         .padding(.horizontal, Palette.gutter)
     }
@@ -221,17 +392,29 @@ struct FilmGrid: View {
 struct ShelfView: View {
     @Environment(Deck.self) private var deck
     let title: String
-    let items: [Selection]
-    var progress = false
+    let films: [Film]
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(title).font(.title2.bold()).padding(.horizontal, Palette.gutter)
+            HStack(alignment: .firstTextBaseline) {
+                SectionTitle(text: title)
+                Spacer(minLength: 8)
+                if films.count > 3 {
+                    NavigationLink(value: ShelfRoute(title: title, films: films)) {
+                        Text("See all")
+                            .font(.deck(14, .semibold, relativeTo: .subheadline))
+                            .foregroundStyle(Palette.dim)
+                            .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("See all \(title)")
+                }
+            }
+            .padding(.horizontal, Palette.gutter)
             ScrollView(.horizontal) {
-                LazyHStack(alignment: .top, spacing: 12) {
-                    ForEach(items) { item in
-                        Poster(item: item, progress: progress ? deck.library.progress(item) : nil,
-                               subtitle: progress ? item.label : nil)
-                            .frame(width: 126)
+                LazyHStack(alignment: .top, spacing: Palette.gap) {
+                    ForEach(films.prefix(24)) { film in
+                        Poster(item: deck.library.resume(film)).frame(width: 152)
                     }
                 }
                 .padding(.horizontal, Palette.gutter)
@@ -241,15 +424,59 @@ struct ShelfView: View {
     }
 }
 
-struct RetryNotice: View {
-    let text: String
-    let retry: () -> Void
+struct ShelfPage: View {
+    let route: ShelfRoute
     var body: some View {
-        HStack {
-            Text(text).font(.subheadline).foregroundStyle(.secondary)
-            Spacer()
-            Button("Retry", action: retry).font(.headline).frame(minHeight: 44)
+        ScrollView {
+            FilmGrid(films: route.films).padding(.vertical, 16)
         }
-        .padding(.horizontal, Palette.gutter)
+        .background(Palette.canvas)
+        .navigationTitle(route.title)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// A wide card with a progress line, for titles in progress.
+struct ContinueCard: View {
+    @Environment(Deck.self) private var deck
+    let record: Record
+    var body: some View {
+        let item = deck.selection(record)
+        Button { deck.destination = .play(item) } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                Art(url: item.film.backdrop, fallback: item.film.artwork(width: 720), label: item.film.title)
+                    .aspectRatio(16 / 9, contentMode: .fit)
+                    .overlay {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundStyle(Palette.text)
+                            .frame(width: 48, height: 48)
+                            .background(Palette.scrim, in: Circle())
+                    }
+                    .overlay(alignment: .bottom) { DeckProgress(value: record.progress ?? 0) }
+                    .clipShape(.rect(cornerRadius: Palette.corner))
+                Text(item.film.title)
+                    .font(.deck(14, .semibold, relativeTo: .subheadline))
+                    .foregroundStyle(Palette.text).lineLimit(1)
+                Text(Self.caption(record, label: item.label))
+                    .font(.deck(12, .medium, relativeTo: .caption))
+                    .foregroundStyle(Palette.mute).lineLimit(1)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Resume \(item.heading)")
+        .accessibilityIdentifier("continue-" + item.film.id)
+    }
+
+    static func caption(_ record: Record, label: String) -> String {
+        var parts: [String] = []
+        if !label.isEmpty { parts.append(label) }
+        if let total = record.durationSec, let seen = record.elapsedSec, total > seen {
+            let minutes = max(Int((total - seen) / 60), 1)
+            parts.append(minutes >= 60 ? "\(minutes / 60)h \(minutes % 60)m left" : "\(minutes)m left")
+        } else if let progress = record.progress {
+            parts.append("\(Int((progress * 100).rounded()))% watched")
+        }
+        return parts.joined(separator: " \u{00B7} ")
     }
 }

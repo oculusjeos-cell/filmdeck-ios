@@ -1,0 +1,769 @@
+import SwiftUI
+
+// Account and Settings open as a native sheet. Nothing here loads a web page.
+struct PanelView: View {
+    @Environment(\.dismiss) private var dismiss
+    let start: Panel
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                switch start {
+                case .account: AccountView()
+                case .settings: SettingsView()
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .font(.deck(16, .semibold))
+                        .accessibilityIdentifier("panel-done")
+                }
+            }
+        }
+        .tint(Palette.text)
+        .overlay(alignment: .bottom) { NoticeBar().padding(.bottom, 12) }
+        .presentationBackground(Palette.canvas)
+        .presentationDragIndicator(.visible)
+    }
+}
+
+enum AccountWords {
+    static let unavailable = "Accounts are being connected. You can keep watching as a guest."
+
+    static func text(_ error: Error) -> String {
+        if let failure = error as? APIError {
+            switch failure.code {
+            case "invalid_login":
+                return failure.message.isEmpty ? "That username or password is not right." : failure.message
+            case "account_exists":
+                return failure.message.isEmpty ? "That username is taken." : failure.message
+            case "wrong_password":
+                return failure.message.isEmpty ? "That password is not right." : failure.message
+            case "accounts_unavailable":
+                return unavailable
+            default:
+                if failure.sessionEnded { return "Your session ended. Sign in again." }
+                return failure.summary
+            }
+        }
+        if error is URLError { return "Check your connection and try again." }
+        return "Something went wrong. Try again."
+    }
+
+    static func usernameProblem(_ name: String) -> String? {
+        name.range(of: #"^[A-Za-z0-9_.-]{1,32}\z"#, options: .regularExpression) == nil
+            ? "Usernames use 1 to 32 letters, numbers, dots, dashes or underscores." : nil
+    }
+
+    static func passwordProblem(_ password: String) -> String? {
+        (4...128).contains(password.utf16.count) ? nil : "Passwords need 4 to 128 characters."
+    }
+
+    static func emailProblem(_ email: String) -> String? {
+        let address = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        if address.isEmpty { return nil }
+        let valid = address.range(of: #"^[^@\s]+@[^@\s]+\.[^@\s]+\z"#, options: .regularExpression) != nil
+        return valid && address.count <= 254 ? nil : "Enter a valid email, or leave it empty."
+    }
+}
+
+private struct FieldBox<Content: View>: View {
+    let focused: Bool
+    @ViewBuilder var content: () -> Content
+    @Environment(\.accent) private var accent
+
+    var body: some View {
+        content()
+            .font(.deckBody)
+            .foregroundStyle(Palette.text)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 52)
+            .background(Palette.raised, in: .rect(cornerRadius: Palette.corner))
+            .overlay(RoundedRectangle(cornerRadius: Palette.corner)
+                .strokeBorder(focused ? accent : Palette.strongLine, lineWidth: focused ? 1.5 : 1))
+    }
+}
+
+private struct Problem: View {
+    let text: String
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "exclamationmark.circle.fill").accessibilityHidden(true)
+            Text(text).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.deck(14, .medium, relativeTo: .subheadline))
+        .foregroundStyle(Palette.live)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct Confirmation: View {
+    let text: String
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(.tint).accessibilityHidden(true)
+            Text(text).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.deck(14, .medium, relativeTo: .subheadline))
+        .foregroundStyle(Palette.text)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private func hint(_ text: String) -> Text {
+    Text(text).foregroundStyle(Palette.mute)
+}
+
+struct AccountView: View {
+    @Environment(Deck.self) private var deck
+
+    var body: some View {
+        Group {
+            if let account = deck.library.account {
+                SignedInView(account: account)
+            } else {
+                AuthForm()
+            }
+        }
+        .background(Palette.canvas)
+        .navigationTitle("Account")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(Palette.canvas, for: .navigationBar)
+    }
+}
+
+private struct AuthForm: View {
+    enum Mode { case signIn, register, reset }
+    enum Field: Hashable { case username, password, email, identifier }
+
+    @Environment(Deck.self) private var deck
+    @Environment(\.dismiss) private var dismiss
+    @State private var mode = Mode.signIn
+    @State private var username = ""
+    @State private var password = ""
+    @State private var email = ""
+    @State private var identifier = ""
+    @State private var busy = false
+    @State private var problem: String?
+    @State private var sent: String?
+    @FocusState private var focus: Field?
+
+    private var available: Bool { deck.library.accountsAvailable }
+    private var heading: String {
+        switch mode {
+        case .signIn: return "Your films, on every device"
+        case .register: return "Make an account"
+        case .reset: return "Reset your password"
+        }
+    }
+    private var detail: String {
+        switch mode {
+        case .signIn: return "Sign in to sync your list, watch history and progress."
+        case .register: return "Save your list and pick up where you left off."
+        case .reset: return "Enter your username or email. If your account has an email, we will send a reset link."
+        }
+    }
+    private var action: String {
+        switch mode {
+        case .signIn: return "Sign in"
+        case .register: return "Create account"
+        case .reset: return "Send reset link"
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(heading)
+                    .font(.deck(28, .bold, relativeTo: .title))
+                    .foregroundStyle(Palette.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("auth-heading")
+                Text(detail)
+                    .font(.deck(15, relativeTo: .subheadline))
+                    .foregroundStyle(Palette.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, 6)
+                if !available {
+                    Text(AccountWords.unavailable)
+                        .font(.deck(14, .medium, relativeTo: .subheadline))
+                        .foregroundStyle(Palette.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Palette.panel, in: .rect(cornerRadius: Palette.corner))
+                        .accessibilityIdentifier("auth-unavailable")
+                }
+                fields
+                if let problem { Problem(text: problem).accessibilityIdentifier("auth-error") }
+                if let sent { Confirmation(text: sent).accessibilityIdentifier("auth-sent") }
+                Button(action: submit) {
+                    if busy { ProgressView().tint(Palette.onLamp) } else { Text(action) }
+                }
+                .buttonStyle(LampButtonStyle())
+                .disabled(busy || !available)
+                .padding(.top, 4)
+                .accessibilityLabel(action)
+                .accessibilityIdentifier("auth-submit")
+                links
+            }
+            .padding(.horizontal, Palette.gutter)
+            .padding(.top, 12)
+            .padding(.bottom, 40)
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    @ViewBuilder private var fields: some View {
+        if mode == .reset {
+            FieldBox(focused: focus == .identifier) {
+                TextField("Username or email", text: $identifier, prompt: hint("Username or email"))
+                    .textContentType(.username)
+                    .keyboardType(.emailAddress)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.send)
+                    .focused($focus, equals: .identifier)
+                    .onSubmit { submit() }
+                    .accessibilityIdentifier("auth-identifier")
+            }
+        } else {
+            FieldBox(focused: focus == .username) {
+                TextField("Username", text: $username, prompt: hint("Username"))
+                    .textContentType(.username)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.next)
+                    .focused($focus, equals: .username)
+                    .onSubmit { focus = .password }
+                    .accessibilityIdentifier("auth-username")
+            }
+            FieldBox(focused: focus == .password) {
+                SecureField("Password", text: $password, prompt: hint("Password"))
+                    .textContentType(mode == .register ? .newPassword : .password)
+                    .submitLabel(mode == .register ? .next : .go)
+                    .focused($focus, equals: .password)
+                    .onSubmit {
+                        if mode == .register { focus = .email } else { submit() }
+                    }
+                    .accessibilityIdentifier("auth-password")
+            }
+            if mode == .register {
+                FieldBox(focused: focus == .email) {
+                    TextField("Email", text: $email, prompt: hint("Email, optional, for password resets"))
+                        .textContentType(.emailAddress)
+                        .keyboardType(.emailAddress)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.go)
+                        .focused($focus, equals: .email)
+                        .onSubmit { submit() }
+                        .accessibilityIdentifier("auth-email")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var links: some View {
+        VStack(spacing: 0) {
+            switch mode {
+            case .signIn:
+                link("Create an account", id: "auth-register") { change(.register) }
+                if deck.library.emailDelivery {
+                    link("Forgot password?", id: "auth-forgot") { change(.reset) }
+                }
+            case .register:
+                link("I already have an account", id: "auth-signin") { change(.signIn) }
+            case .reset:
+                link("Back to sign in", id: "auth-signin") { change(.signIn) }
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func link(_ title: String, id: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.deck(15, .semibold, relativeTo: .subheadline))
+                .foregroundStyle(Palette.text)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(busy)
+        .accessibilityIdentifier(id)
+    }
+
+    private func change(_ next: Mode) {
+        if next == .reset && identifier.isEmpty { identifier = username }
+        mode = next
+        problem = nil
+        sent = nil
+        password = ""
+    }
+
+    private func check() -> String? {
+        let name = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch mode {
+        case .signIn:
+            return name.isEmpty || password.isEmpty ? "Enter your username and password." : nil
+        case .register:
+            return AccountWords.usernameProblem(name) ?? AccountWords.passwordProblem(password)
+                ?? AccountWords.emailProblem(email)
+        case .reset:
+            return identifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "Enter your username or email." : nil
+        }
+    }
+
+    private func submit() {
+        guard !busy, available else { return }
+        problem = nil
+        sent = nil
+        if let issue = check() {
+            problem = issue
+            return
+        }
+        busy = true
+        focus = nil
+        let library = deck.library
+        let current = mode
+        Task {
+            do {
+                switch current {
+                case .signIn:
+                    try await library.signIn(username: username, password: password)
+                    finish()
+                case .register:
+                    try await library.register(username: username, password: password, email: email)
+                    finish()
+                case .reset:
+                    sent = try await library.requestReset(identifier)
+                }
+            } catch {
+                problem = AccountWords.text(error)
+            }
+            busy = false
+        }
+    }
+
+    // With nothing left to decide, the sheet steps away and the app shows who is signed in.
+    private func finish() {
+        password = ""
+        let library = deck.library
+        guard !library.guestOffer, let name = library.account?.username else { return }
+        library.notice = Notice(text: "Signed in as \(name).")
+        dismiss()
+    }
+}
+
+private struct SignedInView: View {
+    @Environment(Deck.self) private var deck
+    let account: Account
+    @State private var leaving = false
+
+    var body: some View {
+        let library = deck.library
+        let working = library.syncing || library.restoring
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 14) {
+                    Text(String(account.username.prefix(1)).uppercased())
+                        .font(.deck(22, .bold, relativeTo: .title2))
+                        .foregroundStyle(Palette.onLamp)
+                        .frame(width: 56, height: 56)
+                        .background(Circle().fill(.tint))
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(account.username)
+                            .font(.deck(20, .bold, relativeTo: .title3))
+                            .foregroundStyle(Palette.text)
+                            .lineLimit(1)
+                            .accessibilityIdentifier("account-name")
+                        Text(account.email ?? "No email added")
+                            .font(.deck(14, relativeTo: .subheadline))
+                            .foregroundStyle(Palette.dim)
+                            .lineLimit(1)
+                            .accessibilityIdentifier("account-email")
+                    }
+                }
+                HStack(spacing: 10) {
+                    if working {
+                        ProgressView().tint(Palette.dim)
+                    } else {
+                        Image(systemName: "checkmark.icloud").foregroundStyle(.tint).accessibilityHidden(true)
+                    }
+                    Text(working ? "Opening your library" : "Your library is synced.")
+                        .font(.deck(14, .medium, relativeTo: .subheadline))
+                        .foregroundStyle(Palette.text)
+                        .accessibilityIdentifier("account-sync")
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 14)
+                .frame(minHeight: 52)
+                .background(Palette.panel, in: .rect(cornerRadius: Palette.corner))
+                if library.guestOffer { GuestOfferCard() }
+                VStack(spacing: 0) {
+                    NavigationLink { EmailForm(current: account.email ?? "") } label: {
+                        SettingRow(symbol: "envelope", title: "Email", value: account.email == nil ? "Add" : "Change")
+                    }
+                    .accessibilityIdentifier("account-edit-email")
+                    Rectangle().fill(Palette.line).frame(height: 1).padding(.leading, 50)
+                    NavigationLink { PasswordForm() } label: {
+                        SettingRow(symbol: "key", title: "Change password", value: nil)
+                    }
+                    .accessibilityIdentifier("account-edit-password")
+                }
+                .buttonStyle(.plain)
+                .background(Palette.panel, in: .rect(cornerRadius: Palette.corner))
+                Button {
+                    leaving = true
+                    Task {
+                        await library.signOut()
+                        leaving = false
+                    }
+                } label: {
+                    if leaving { ProgressView().tint(Palette.text) } else { Text("Sign out") }
+                }
+                .buttonStyle(QuietButtonStyle())
+                .disabled(leaving)
+                .accessibilityLabel("Sign out")
+                .accessibilityIdentifier("account-signout")
+                NavigationLink { DeleteForm() } label: {
+                    Text("Delete account")
+                        .font(.deck(15, .semibold, relativeTo: .subheadline))
+                        .foregroundStyle(Palette.live)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("account-delete")
+            }
+            .padding(.horizontal, Palette.gutter)
+            .padding(.top, 16)
+            .padding(.bottom, 40)
+        }
+    }
+}
+
+struct SettingRow: View {
+    let symbol: String
+    let title: String
+    var value: String?
+    var chevron = true
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: symbol)
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(Palette.dim)
+                .frame(width: 24)
+                .accessibilityHidden(true)
+            Text(title).font(.deckBody).foregroundStyle(Palette.text).lineLimit(1)
+            Spacer(minLength: 8)
+            if let value {
+                Text(value).font(.deck(15, relativeTo: .subheadline)).foregroundStyle(Palette.mute).lineLimit(1)
+            }
+            if chevron {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Palette.mute)
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(minHeight: 52)
+        .contentShape(Rectangle())
+    }
+}
+
+private struct EmailForm: View {
+    @Environment(Deck.self) private var deck
+    @State private var email: String
+    @State private var busy = false
+    @State private var problem: String?
+    @State private var saved = false
+    @FocusState private var focused: Bool
+
+    init(current: String) { _email = State(initialValue: current) }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                FieldBox(focused: focused) {
+                    TextField("Email", text: $email, prompt: hint("Email, optional, for password resets"))
+                        .textContentType(.emailAddress)
+                        .keyboardType(.emailAddress)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.done)
+                        .focused($focused)
+                        .onSubmit { save() }
+                        .accessibilityIdentifier("email-field")
+                }
+                if let problem { Problem(text: problem).accessibilityIdentifier("email-error") }
+                if saved { Confirmation(text: "Email saved.").accessibilityIdentifier("email-saved") }
+                Button(action: save) {
+                    if busy { ProgressView().tint(Palette.onLamp) } else { Text("Save email") }
+                }
+                .buttonStyle(LampButtonStyle())
+                .disabled(busy)
+                .accessibilityLabel("Save email")
+                .accessibilityIdentifier("email-save")
+            }
+            .padding(.horizontal, Palette.gutter)
+            .padding(.top, 16)
+        }
+        .background(Palette.canvas)
+        .navigationTitle("Email")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func save() {
+        guard !busy else { return }
+        saved = false
+        problem = AccountWords.emailProblem(email)
+        guard problem == nil else { return }
+        busy = true
+        focused = false
+        let library = deck.library
+        Task {
+            do {
+                try await library.updateEmail(email)
+                saved = true
+            } catch {
+                problem = AccountWords.text(error)
+            }
+            busy = false
+        }
+    }
+}
+
+private struct PasswordForm: View {
+    enum Field: Hashable { case first, second }
+    @Environment(Deck.self) private var deck
+    @State private var password = ""
+    @State private var again = ""
+    @State private var busy = false
+    @State private var problem: String?
+    @State private var saved = false
+    @FocusState private var focus: Field?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                FieldBox(focused: focus == .first) {
+                    SecureField("New password", text: $password, prompt: hint("New password"))
+                        .textContentType(.newPassword)
+                        .submitLabel(.next)
+                        .focused($focus, equals: .first)
+                        .onSubmit { focus = .second }
+                        .accessibilityIdentifier("password-new")
+                }
+                FieldBox(focused: focus == .second) {
+                    SecureField("Repeat new password", text: $again, prompt: hint("Repeat new password"))
+                        .textContentType(.newPassword)
+                        .submitLabel(.done)
+                        .focused($focus, equals: .second)
+                        .onSubmit { save() }
+                        .accessibilityIdentifier("password-again")
+                }
+                if let problem { Problem(text: problem).accessibilityIdentifier("password-error") }
+                if saved {
+                    Confirmation(text: "Password changed. Other devices were signed out.")
+                        .accessibilityIdentifier("password-saved")
+                }
+                Button(action: save) {
+                    if busy { ProgressView().tint(Palette.onLamp) } else { Text("Change password") }
+                }
+                .buttonStyle(LampButtonStyle())
+                .disabled(busy)
+                .accessibilityLabel("Change password")
+                .accessibilityIdentifier("password-save")
+            }
+            .padding(.horizontal, Palette.gutter)
+            .padding(.top, 16)
+        }
+        .background(Palette.canvas)
+        .navigationTitle("Password")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func save() {
+        guard !busy else { return }
+        saved = false
+        problem = AccountWords.passwordProblem(password) ?? (password == again ? nil : "The passwords do not match.")
+        guard problem == nil else { return }
+        busy = true
+        focus = nil
+        let library = deck.library
+        Task {
+            do {
+                try await library.changePassword(password)
+                saved = true
+                password = ""
+                again = ""
+            } catch {
+                problem = AccountWords.text(error)
+            }
+            busy = false
+        }
+    }
+}
+
+private struct DeleteForm: View {
+    @Environment(Deck.self) private var deck
+    @Environment(\.dismiss) private var dismiss
+    @State private var password = ""
+    @State private var busy = false
+    @State private var problem: String?
+    @State private var confirming = false
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("This deletes your account with its list, history and progress. It cannot be undone.")
+                    .font(.deck(15, relativeTo: .subheadline))
+                    .foregroundStyle(Palette.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+                FieldBox(focused: focused) {
+                    SecureField("Current password", text: $password, prompt: hint("Current password"))
+                        .textContentType(.password)
+                        .submitLabel(.done)
+                        .focused($focused)
+                        .accessibilityIdentifier("delete-password")
+                }
+                if let problem { Problem(text: problem).accessibilityIdentifier("delete-error") }
+                Button {
+                    problem = password.isEmpty ? "Enter your current password." : nil
+                    if problem == nil {
+                        focused = false
+                        confirming = true
+                    }
+                } label: {
+                    if busy { ProgressView().tint(Palette.text) } else { Text("Delete account").foregroundStyle(Palette.live) }
+                }
+                .buttonStyle(QuietButtonStyle())
+                .disabled(busy)
+                .accessibilityLabel("Delete account")
+                .accessibilityIdentifier("delete-submit")
+            }
+            .padding(.horizontal, Palette.gutter)
+            .padding(.top, 16)
+        }
+        .background(Palette.canvas)
+        .navigationTitle("Delete account")
+        .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("Delete your account?", isPresented: $confirming, titleVisibility: .visible) {
+            Button("Delete account", role: .destructive, action: remove)
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    private func remove() {
+        guard !busy else { return }
+        busy = true
+        let library = deck.library
+        Task {
+            do {
+                try await library.deleteAccount(password: password)
+                busy = false
+                if library.account == nil { dismiss() }
+            } catch {
+                problem = AccountWords.text(error)
+                busy = false
+            }
+        }
+    }
+}
+
+struct SettingsView: View {
+    @Environment(Deck.self) private var deck
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 28) {
+                group("Account") {
+                    NavigationLink { AccountView() } label: {
+                        SettingRow(symbol: "person.crop.circle",
+                                   title: deck.library.account?.username ?? "Sign in",
+                                   value: deck.library.account == nil ? nil : "Signed in")
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("settings-account")
+                }
+                VStack(alignment: .leading, spacing: 12) {
+                    label("Accent color")
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 5), spacing: 14) {
+                        ForEach(Accent.all) { choice in
+                            swatch(choice)
+                        }
+                    }
+                    .padding(14)
+                    .background(Palette.panel, in: .rect(cornerRadius: Palette.corner))
+                }
+                group("About") {
+                    SettingRow(symbol: "info.circle", title: "Version", value: Self.version, chevron: false)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityIdentifier("settings-version")
+                }
+            }
+            .padding(.horizontal, Palette.gutter)
+            .padding(.top, 16)
+            .padding(.bottom, 40)
+        }
+        .background(Palette.canvas)
+        .navigationTitle("Settings")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(Palette.canvas, for: .navigationBar)
+    }
+
+    private static var version: String {
+        let info = Bundle.main.infoDictionary
+        let short = info?["CFBundleShortVersionString"] as? String ?? "1.0"
+        let build = info?["CFBundleVersion"] as? String ?? ""
+        return build.isEmpty ? short : "\(short) (\(build))"
+    }
+
+    private func label(_ text: String) -> some View {
+        Text(text)
+            .font(.deck(13, .semibold, relativeTo: .footnote))
+            .foregroundStyle(Palette.mute)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func group<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            label(title)
+            VStack(spacing: 0) { content() }
+                .background(Palette.panel, in: .rect(cornerRadius: Palette.corner))
+        }
+    }
+
+    private func swatch(_ choice: Accent) -> some View {
+        let selected = deck.accent == choice
+        return Button { deck.choose(choice) } label: {
+            Circle()
+                .fill(choice.color)
+                .frame(width: 40, height: 40)
+                .overlay {
+                    if selected {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 15, weight: .heavy))
+                            .foregroundStyle(Palette.onLamp)
+                    }
+                }
+                .padding(4)
+                .overlay(Circle().strokeBorder(selected ? Palette.text : Color.clear, lineWidth: 2))
+                .frame(minWidth: 48, minHeight: 48)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(choice.name)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("accent-" + choice.id)
+    }
+}

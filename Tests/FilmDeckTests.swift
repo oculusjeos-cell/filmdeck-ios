@@ -1,8 +1,175 @@
 import XCTest
 @testable import FilmDeck
 
+// Records every request and answers from a closure. Nothing reaches the network.
+private final class StubTransport: Transport, @unchecked Sendable {
+    struct Call {
+        let method: String
+        let path: String
+        let headers: [String: String]
+        let body: Data?
+        // Header names compare without case, as they do on the wire.
+        func header(_ name: String) -> String? { headers[name.lowercased()] }
+        var json: [String: Any] {
+            (body.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? [:]
+        }
+    }
+    struct Answer {
+        var status = 200
+        var json: String
+        var headers: [String: String] = [:]
+    }
+
+    private let lock = NSLock()
+    private var calls: [Call] = []
+    private let handler: (Call) -> Answer?
+
+    init(_ handler: @escaping (Call) -> Answer?) { self.handler = handler }
+
+    var log: [Call] { lock.withLock { calls } }
+    func sent(_ method: String, _ path: String) -> [Call] { log.filter { $0.method == method && $0.path == path } }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        guard let url = request.url else { throw URLError(.badURL) }
+        var fields: [String: String] = [:]
+        for (name, value) in request.allHTTPHeaderFields ?? [:] { fields[name.lowercased()] = value }
+        let call = Call(method: request.httpMethod ?? "GET", path: url.path, headers: fields, body: request.httpBody)
+        let answer: Answer? = lock.withLock {
+            calls.append(call)
+            return handler(call)
+        }
+        guard let answer else { throw URLError(.notConnectedToInternet) }
+        guard let response = HTTPURLResponse(url: url, statusCode: answer.status, httpVersion: "HTTP/1.1",
+                                             headerFields: answer.headers) else { throw URLError(.badServerResponse) }
+        return (Data(answer.json.utf8), response)
+    }
+}
+
+// A small stand-in for the account service, with switches for each denial.
+private final class FakeService: @unchecked Sendable {
+    typealias Answer = StubTransport.Answer
+    static let cookie = "__Host-filmdeck-session=secret-session; Path=/; Secure; HttpOnly; SameSite=Lax"
+    var revision = 3
+    var library = LibraryData()
+    var conflicts = 0
+    var loginStatus = 200
+    var patchStatus = 200
+    var logoutFails = false
+    var cancelled = true
+    var acknowledged = true
+    var imports = "[]"
+    var email: String?
+
+    private func user() -> String {
+        let mail = email.map { #","email":"\#($0)""# } ?? ""
+        return #"{"ok":true,"user":{"id":"u1","username":"mara"\#(mail)},"expiresAt":1900000000000}"#
+    }
+    private func denial(_ status: Int, _ code: String, _ message: String,
+                        headers: [String: String] = [:]) -> Answer {
+        Answer(status: status, json: #"{"ok":false,"error":{"code":"\#(code)","message":"\#(message)"}}"#,
+                             headers: headers)
+    }
+    private func snapshot() -> String {
+        let body = (try? JSONEncoder().encode(library)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+        return #"{"ok":true,"revision":\#(revision),"library":\#(body)}"#
+    }
+    private func apply(_ call: StubTransport.Call) {
+        for change in call.json["changes"] as? [[String: Any]] ?? [] {
+            guard let stack = (change["collection"] as? String).flatMap(Stack.init(rawValue:)),
+                  let key = change["key"] as? String else { continue }
+            var entry: Record?
+            if let fields = change["entry"] as? [String: Any],
+               let bytes = try? JSONSerialization.data(withJSONObject: fields) {
+                entry = try? JSONDecoder().decode(Record.self, from: bytes)
+            }
+            library.apply(LibraryChange(collection: stack, key: key, entry: entry))
+        }
+    }
+
+    func answer(_ call: StubTransport.Call) -> Answer? {
+        let signedIn = call.header("Cookie")?.contains("secret-session") == true
+        if call.method == "GET", call.path.hasPrefix("/api/v1/import-queue/") {
+            return Answer(json: #"{"ok":true,"eligible":true}"#)
+        }
+        switch (call.method, call.path) {
+        case ("GET", "/api/v1/status"):
+            return Answer(json: #"{"ok":true,"accounts":{"available":true,"emailDelivery":true}}"#)
+        case ("POST", "/api/v1/auth/login"), ("POST", "/api/v1/auth/register"):
+            switch loginStatus {
+            case 200:
+                return Answer(status: call.path.hasSuffix("register") ? 201 : 200, json: user(),
+                             headers: ["Set-Cookie": Self.cookie])
+            case 401: return denial(401, "invalid_login", "That username or password is not right.")
+            case 409: return denial(409, "account_exists", "That username is taken.")
+            case 429: return denial(429, "rate_limited", "Slow down.", headers: ["Retry-After": "30"])
+            default: return denial(503, "accounts_unavailable", "Accounts are unavailable.")
+            }
+        case ("GET", "/api/v1/auth/me"):
+            return signedIn ? Answer(json: user()) : denial(401, "sign_in_required", "Sign in to continue.")
+        case ("POST", "/api/v1/auth/logout"):
+            return logoutFails ? nil : Answer(json: #"{"ok":true}"#)
+        case ("POST", "/api/v1/auth/reset-request"):
+            return Answer(json: #"{"ok":true,"message":"If that account has an email, a reset link is on its way."}"#)
+        case ("PATCH", "/api/v1/auth/email"):
+            email = call.json["email"] as? String
+            if email?.isEmpty == true { email = nil }
+            return Answer(json: user())
+        case ("POST", "/api/v1/auth/password"):
+            return Answer(json: user(), headers: ["Set-Cookie": Self.cookie])
+        case ("POST", "/api/v1/auth/delete"):
+            if call.json["password"] as? String != "right-password" {
+                return denial(403, "wrong_password", "That password is not right.")
+            }
+            return Answer(json: #"{"ok":true,"deleted":true}"#)
+        case ("GET", "/api/v1/library"):
+            return signedIn ? Answer(json: snapshot()) : denial(401, "sign_in_required", "Sign in to continue.")
+        case ("PATCH", "/api/v1/library"):
+            if patchStatus == 401 { return denial(401, "sign_in_required", "Sign in to continue.") }
+            if patchStatus != 200 { return denial(patchStatus, "service_unavailable", "Unavailable.") }
+            if conflicts > 0 {
+                conflicts -= 1
+                revision += 1
+                return denial(412, "revision_conflict", "The library changed.")
+            }
+            guard call.header("If-Match") == "\"\(revision)\"" else {
+                return denial(412, "revision_conflict", "The library changed.")
+            }
+            apply(call)
+            revision += 1
+            return Answer(json: snapshot())
+        case ("GET", "/api/v1/my-imports"):
+            return Answer(json: #"{"ok":true,"imports":\#(imports)}"#)
+        case ("POST", "/api/v1/my-imports/cancel"):
+            return Answer(json: #"{"ok":true,"cancelled":\#(cancelled)}"#)
+        case ("POST", "/api/v1/my-imports/ack"):
+            return Answer(json: #"{"ok":true,"acknowledged":\#(acknowledged)}"#)
+        case ("POST", "/api/v1/my-imports/link"):
+            return Answer(json: #"{"ok":true}"#)
+        default:
+            return denial(404, "not_found", "Not found.")
+        }
+    }
+}
+
 final class FilmDeckTests: XCTestCase {
     private let series = Film(imdb: "tt0903747", title: "Breaking Bad", year: 2008, kind: "tv")
+    private let inception = Film(imdb: "tt1375666", title: "Inception", year: 2010, kind: "movie")
+    private let dune = Film(imdb: "tt1160419", title: "Dune", year: 2021, kind: "movie")
+    private let batman = Film(imdb: "tt1877830", title: "The Batman", year: 2022, kind: "movie")
+
+    private func storage() throws -> (UserDefaults, String) {
+        let suite = "FilmDeckTests." + UUID().uuidString
+        return (try XCTUnwrap(UserDefaults(suiteName: suite)), suite)
+    }
+
+    @MainActor
+    private func account(_ service: FakeService, defaults: UserDefaults? = nil) -> (Library, MemoryJar, StubTransport) {
+        let stub = StubTransport { service.answer($0) }
+        let jar = MemoryJar()
+        return (Library(defaults: defaults, api: API(transport: stub, jar: jar)), jar, stub)
+    }
+
+    // MARK: Catalog and identity
 
     func testBundledCatalogMatchesFilmDeck() throws {
         let catalog = try Catalog.bundled()
@@ -26,12 +193,16 @@ final class FilmDeckTests: XCTestCase {
         let item = Selection(series, season: 0, episode: 0)
         XCTAssertEqual(item.id, "tt0903747|tv|S0E0")
         XCTAssertEqual(item.url?.absoluteString, Site.base + "/t/tt0903747?s=0&e=0")
+        XCTAssertNil(item.importKey)
         XCTAssertNil(Selection(series, season: -1, episode: 1).url)
         XCTAssertNil(Selection(series, season: 2, episode: 10000).url)
         XCTAssertNil(Selection(Film(imdb: "tt123456?extra", title: "Invalid")).url)
         let movie = Selection(Film(imdb: "tt1375666", title: "Inception"), season: 7, episode: 2)
         XCTAssertEqual(movie.id, "tt1375666|movie")
         XCTAssertEqual(movie.url?.absoluteString, Site.base + "/t/tt1375666")
+        XCTAssertEqual(movie.importKey, "tt1375666")
+        XCTAssertEqual(Selection(series, season: 2, episode: 3).importKey, "tt0903747:2:3")
+        XCTAssertEqual(Selection(series, season: 2, episode: 3).heading, "Breaking Bad \u{00B7} S2 E3")
     }
 
     func testRemoteResultsHonorTVClassification() throws {
@@ -56,44 +227,101 @@ final class FilmDeckTests: XCTestCase {
         XCTAssertTrue(Season(n: 1, eps: 0).entries.isEmpty)
     }
 
-    @MainActor
-    func testGuestSaveLoadResumeAndRemoval() async throws {
-        let suite = "FilmDeckTests." + UUID().uuidString
-        let storage = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { storage.removePersistentDomain(forName: suite) }
-        let library = Library(defaults: storage)
-        let data = Data(#"""
-        {"watchLater":[],"history":[],"continueWatching":[
-            {"imdb":"tt0903747","title":"Breaking Bad","year":2008,"kind":"tv","season":2,"episode":3,"progress":0.25},
-            {"imdb":"tt0903747","title":"Breaking Bad","year":"2008","kind":"tv","season":0,"episode":0,"progress":0}
-        ]}
-        """#.utf8)
-        library.storeGuest(try JSONDecoder().decode(LibraryData.self, from: data))
-        let choice = library.resume(series)
-        XCTAssertEqual(choice.label, "S2 E3")
-        XCTAssertEqual(library.progress(choice), 0.25)
-        XCTAssertEqual(library.progress(Selection(series, season: 0, episode: 0)), 0)
-        await library.toggle(choice)
-        let restored = Library(defaults: storage)
-        XCTAssertTrue(restored.saved(series))
-        XCTAssertEqual(restored.data.watchLater.first?.id, choice.id)
-        await restored.toggle(choice)
-        XCTAssertFalse(restored.saved(series))
-        XCTAssertEqual(restored.data.continueWatching.count, 2)
+    func testFactsLineMatchesFilmDeck() {
+        let film = Film(imdb: "tt1375666", title: "Inception", year: 2010, kind: "movie",
+                        genres: ["Action", "Sci-Fi", "Thriller"], rating: 8.8)
+        XCTAssertEqual(film.meta, "2010 \u{00B7} \u{2605} 8.8 \u{00B7} Action \u{00B7} Sci-Fi")
+        XCTAssertEqual(film.caption, "2010 \u{00B7} Movie")
+        XCTAssertEqual(series.caption, "2008 \u{00B7} Series")
+        XCTAssertEqual(film.logo?.absoluteString, "https://images.metahub.space/logo/medium/tt1375666/img")
     }
 
-    func testRemovalSendsExplicitNull() throws {
-        let patch = SavedChange(key: series.id, entry: nil)
-        let payload = try JSONSerialization.jsonObject(with: JSONEncoder().encode(patch)) as? [String: Any]
-        XCTAssertEqual(payload?["key"] as? String, series.id)
-        XCTAssertEqual(payload?["collection"] as? String, "watchLater")
-        XCTAssertTrue(payload?["entry"] is NSNull)
+    // MARK: Playback
+
+    func testPlaybackAddressesNameExactTitleAndToken() throws {
+        let movie = Selection(inception)
+        let episode = Selection(series, season: 2, episode: 3)
+        XCTAssertEqual(Playback.direct(movie, token: "tok")?.absoluteString,
+                       "https://movies.navideck.xyz/p/direct/tt1375666?fd-session=1&fd-load=tok")
+        XCTAssertEqual(Playback.direct(episode, token: "tok")?.absoluteString,
+                       "https://movies.navideck.xyz/p/direct/tt0903747?fd-session=1&fd-load=tok&kind=tv&s=2&e=3")
+        XCTAssertEqual(Playback.shell(episode, token: "tok")?.absoluteString,
+                       "https://movies.navideck.xyz/p/cinesrc/tt0903747?fd-load=tok&kind=tv&s=2&e=3")
+        XCTAssertEqual(
+            Playback.shell(movie, token: "tok", resume: 3108.7, server: .aurora, caption: "en", muted: true)?.absoluteString,
+            "https://movies.navideck.xyz/p/cinesrc/tt1375666?fd-load=tok&resume=3108&fd-cinesrc-server=aurora&fd-caption=en&fd-muted=1")
+        XCTAssertEqual(Playback.shell(movie, token: "tok", resume: 3)?.absoluteString,
+                       "https://movies.navideck.xyz/p/cinesrc/tt1375666?fd-load=tok")
+        XCTAssertNil(Playback.shell(Selection(series, season: 0, episode: 1), token: "tok"))
+        XCTAssertNil(Playback.shell(movie, token: "bad token"))
+        XCTAssertNil(Playback.direct(movie, token: ""))
+        XCTAssertNil(Playback.direct(Selection(Film(imdb: "tt1?x", title: "Bad")), token: "tok"))
+        XCTAssertTrue(Playback.validToken(Playback.token()))
+        XCTAssertNotEqual(Playback.token(), Playback.token())
+
+        let config = PlayConfig(imdb: "tt1375666", playbackUrls: ["//evil.example/x", "https://evil.example/x",
+                                                                  "/api/v1/shared-media/tt1375666?v=1"],
+                                mediaKey: "tt1375666|movie", loadToken: "tok")
+        XCTAssertEqual(Playback.media(config, for: movie, token: "tok")?.absoluteString,
+                       "https://movies.navideck.xyz/api/v1/shared-media/tt1375666?v=1")
+        XCTAssertNil(Playback.media(config, for: movie, token: "other"))
+        XCTAssertNil(Playback.media(config, for: episode, token: "tok"))
+        var wrong = config
+        wrong.mediaKey = "tt1375666|tv|S1E1"
+        XCTAssertNil(Playback.media(wrong, for: movie, token: "tok"))
+        wrong = config
+        wrong.playbackUrls = ["https://evil.example/x"]
+        XCTAssertNil(Playback.media(wrong, for: movie, token: "tok"))
+
+        XCTAssertEqual(Playback.subtitles(episode, language: nil), "/subtitles/tt0903747?list=1&kind=tv&s=2&e=3")
+        XCTAssertEqual(Playback.subtitles(movie, language: "spa"), "/subtitles/tt1375666?lang=spa")
+        XCTAssertNil(Playback.subtitles(movie, language: "en&x=1"))
+        XCTAssertEqual(Playback.clock(3725), "1:02:05")
+        XCTAssertEqual(Playback.clock(65), "1:05")
+        XCTAssertEqual(WebServer.wave.next, .auto)
+    }
+
+    func testShellEventsNeedMatchingIdentity() {
+        let key = "tt0903747|tv|S2E3"
+        func event(_ fields: [String: Any], token: String = "tok", media: String? = nil) -> ShellEvent? {
+            var body = fields
+            body["loadToken"] = token
+            body["mediaKey"] = media ?? key
+            return ShellEvent.parse(body, token: "tok", mediaKey: key)
+        }
+        XCTAssertEqual(event(["type": "filmdeck-source-good"]), .good)
+        XCTAssertEqual(event(["type": "filmdeck-source-waiting"]), .waiting)
+        XCTAssertNil(event(["type": "filmdeck-source-good"], token: "stale"))
+        XCTAssertNil(event(["type": "filmdeck-source-good"], media: "tt0903747|tv|S2E4"))
+        XCTAssertNil(event(["type": "something-else"]))
+        XCTAssertEqual(event(["type": "filmdeck-source-failed", "reason": "source-down"]), .failed("source-down"))
+        XCTAssertEqual(event(["type": "filmdeck-source-failed", "reason": "<script>"]), .failed("unknown"))
+        XCTAssertEqual(event(["type": "fd-progress", "currentTime": 12.5, "duration": 2820, "ended": false]),
+                       .progress(time: 12.5, duration: 2820, ended: false))
+        XCTAssertEqual(event(["type": "fd-progress", "currentTime": -4, "duration": "x"]),
+                       .progress(time: 0, duration: 0, ended: false))
+        XCTAssertEqual(event(["type": "filmdeck-outside-state", "currentTime": 30, "duration": 2820,
+                              "paused": true, "muted": true]),
+                       .state(time: 30, duration: 2820, paused: true, muted: true))
+        XCTAssertEqual(event(["type": "filmdeck-playback-state", "paused": true]), .playback(paused: true))
+        XCTAssertEqual(ShellEvent.words(for: "source-down"), "This title is not available right now.")
+    }
+
+    func testCaptionsParseWebVTT() {
+        let cues = Captions.parse("WEBVTT\r\n\r\n1\r\n00:00:01.000 --> 00:00:03.500 align:center\r\n<i>Hello</i> there\r\n\r\n"
+            + "01:00:00,250 --> 01:00:02,000\nSecond line\nwrapped\n\nNOTE skipped\n\n00:05.000 --> 00:04.000\nBackwards\n")
+        XCTAssertEqual(cues, [Cue(start: 1, end: 3.5, text: "Hello there"),
+                              Cue(start: 3600.25, end: 3602, text: "Second line\nwrapped")])
+        XCTAssertEqual(Captions.text(at: 2, in: cues), "Hello there")
+        XCTAssertNil(Captions.text(at: 3.5, in: cues))
+        XCTAssertNil(Captions.seconds("abc"))
     }
 
     func testNavigationRejectsPopupsAndForeignDocuments() throws {
-        let initial = try XCTUnwrap(Selection(series).url)
+        let initial = try XCTUnwrap(Playback.shell(Selection(series, season: 2, episode: 3), token: "tok"))
         XCTAssertTrue(FramePolicy.allows(initial, top: true, initial: initial, firstLoad: true))
         XCTAssertFalse(FramePolicy.allows(initial, top: true, initial: initial, firstLoad: false))
+        XCTAssertFalse(FramePolicy.allows(Site.home, top: true, initial: initial, firstLoad: true))
         let provider = try XCTUnwrap(URL(string: "https://cinesrc.st/embed/tv/1/1/1"))
         XCTAssertFalse(FramePolicy.allows(provider, top: true, initial: initial, firstLoad: false))
         XCTAssertTrue(FramePolicy.allows(provider, top: false, initial: initial, firstLoad: false))
@@ -113,5 +341,389 @@ final class FilmDeckTests: XCTestCase {
         XCTAssertEqual(LiveStream(id: channel.id, url: url, live: true, streamFormat: "hls").verified(for: channel), url)
         XCTAssertNil(LiveStream(id: "other", url: url, live: true, streamFormat: "hls").verified(for: channel))
         XCTAssertNil(LiveStream(id: channel.id, url: Site.home, live: true, streamFormat: "hls").verified(for: channel))
+    }
+
+    // MARK: Guest library
+
+    @MainActor
+    func testGuestSaveLoadResumeAndRemoval() async throws {
+        let (store, suite) = try storage()
+        defer { store.removePersistentDomain(forName: suite) }
+        let offline = StubTransport { _ in nil }
+        let library = Library(defaults: store, api: API(transport: offline, jar: MemoryJar()))
+        let data = Data(#"""
+        {"watchLater":[],"history":[],"continueWatching":[
+            {"imdb":"tt0903747","title":"Breaking Bad","year":2008,"kind":"tv","season":2,"episode":3,"progress":0.25},
+            {"imdb":"tt0903747","title":"Breaking Bad","year":"2008","kind":"tv","season":0,"episode":0,"progress":0},
+            {"imdb":"not-a-title","title":"Broken"}
+        ]}
+        """#.utf8)
+        let decoded = try JSONDecoder().decode(LibraryData.self, from: data)
+        XCTAssertEqual(decoded.rejected, 1)
+        library.storeGuest(decoded)
+        let choice = library.resume(series)
+        XCTAssertEqual(choice.label, "S2 E3")
+        XCTAssertEqual(library.progress(choice), 0.25)
+        XCTAssertEqual(library.progress(Selection(series, season: 0, episode: 0)), 0)
+        await library.toggle(choice)
+        let restored = Library(defaults: store, api: API(transport: offline, jar: MemoryJar()))
+        XCTAssertTrue(restored.saved(series))
+        XCTAssertEqual(restored.data.watchLater.first?.id, choice.id)
+        await restored.toggle(choice)
+        XCTAssertFalse(restored.saved(series))
+        XCTAssertEqual(restored.data.continueWatching.count, 2)
+        XCTAssertTrue(offline.log.isEmpty)
+    }
+
+    func testRemovalSendsExplicitNull() throws {
+        let patch = LibraryChange(collection: .watchLater, key: series.id, entry: nil, index: 4)
+        let payload = try JSONSerialization.jsonObject(with: JSONEncoder().encode(patch)) as? [String: Any]
+        XCTAssertEqual(payload?["key"] as? String, series.id)
+        XCTAssertEqual(payload?["collection"] as? String, "watchLater")
+        XCTAssertTrue(payload?["entry"] is NSNull)
+        XCTAssertNil(payload?["index"])
+    }
+
+    @MainActor
+    func testProgressResumeAndFinish() async {
+        let library = Library(defaults: nil, api: API(transport: StubTransport { _ in nil }, jar: MemoryJar()))
+        let item = Selection(inception)
+        await library.record(item, elapsed: 3, duration: 6000)
+        XCTAssertTrue(library.data.continueWatching.isEmpty)
+        await library.record(item, elapsed: 1200, duration: 6000)
+        XCTAssertEqual(library.progress(item), 0.2)
+        XCTAssertEqual(library.position(item), 1200)
+        XCTAssertEqual(library.data.history.count, 1)
+        let episode = Selection(series, season: 2, episode: 3)
+        await library.record(episode, elapsed: 600, duration: 2820)
+        XCTAssertEqual(library.resume(series).label, "S2 E3")
+        XCTAssertNil(library.position(Selection(series, season: 2, episode: 4)))
+        await library.record(item, elapsed: 5990, duration: 6000)
+        XCTAssertNil(library.position(item))
+        XCTAssertFalse(library.data.continueWatching.contains { $0.imdb == inception.id })
+        XCTAssertEqual(library.data.history.count, 2)
+        await library.record(episode, elapsed: 10, duration: 2820, ended: true)
+        XCTAssertTrue(library.data.continueWatching.isEmpty)
+        XCTAssertEqual(library.data.history.first { $0.imdb == series.id }?.progress, 1)
+    }
+
+    @MainActor
+    func testRemoveClearAndUndo() async {
+        let library = Library(defaults: nil, api: API(transport: StubTransport { _ in nil }, jar: MemoryJar()))
+        var data = LibraryData()
+        data.history = [Record(Selection(inception)), Record(Selection(dune)), Record(Selection(batman))]
+        library.storeGuest(data)
+        await library.remove(data.history[1], from: .history)
+        XCTAssertEqual(library.data.history.map(\.imdb), [inception.id, batman.id])
+        XCTAssertEqual(library.undo?.label, "Removed Dune")
+        await library.undoRemoval()
+        XCTAssertNil(library.undo)
+        XCTAssertEqual(library.data.history.map(\.imdb), [inception.id, dune.id, batman.id])
+        await library.clear(.history)
+        XCTAssertTrue(library.data.history.isEmpty)
+        XCTAssertEqual(library.undo?.label, "Removed 3 titles")
+        await library.undoRemoval()
+        XCTAssertEqual(library.data.history.map(\.imdb), [inception.id, dune.id, batman.id])
+        await library.clear(.watchLater)
+        XCTAssertNil(library.undo)
+    }
+
+    // MARK: Account
+
+    @MainActor
+    func testSignInKeepsSessionOutOfStorage() async throws {
+        let (store, suite) = try storage()
+        defer { store.removePersistentDomain(forName: suite) }
+        let service = FakeService()
+        service.library.watchLater = [Record(Selection(batman))]
+        let (library, jar, stub) = account(service, defaults: store)
+        try await library.signIn(username: "  mara ", password: " hunter2 ")
+        XCTAssertEqual(library.account?.username, "mara")
+        XCTAssertEqual(jar.cookie?.value, "secret-session")
+        XCTAssertTrue(library.saved(batman))
+        XCTAssertFalse(library.guestOffer)
+
+        let login = try XCTUnwrap(stub.sent("POST", "/api/v1/auth/login").first)
+        XCTAssertEqual(login.json["username"] as? String, "mara")
+        XCTAssertEqual(login.json["password"] as? String, " hunter2 ")
+        XCTAssertEqual(login.header("X-FilmDeck-Client"), "web-v1")
+        XCTAssertEqual(login.header("Origin"), "https://movies.navideck.xyz")
+        XCTAssertEqual(login.header("Content-Type"), "application/json")
+        XCTAssertNil(login.header("Cookie"))
+        let read = try XCTUnwrap(stub.sent("GET", "/api/v1/library").first)
+        XCTAssertEqual(read.header("Cookie"), "__Host-filmdeck-session=secret-session")
+        XCTAssertEqual(read.header("X-FilmDeck-Account"), "u1")
+        XCTAssertNil(read.header("Origin"))
+
+        await library.toggle(Selection(dune))
+        XCTAssertTrue(library.saved(dune))
+        let kept = String(describing: store.persistentDomain(forName: suite) ?? [:])
+        XCTAssertFalse(kept.contains("hunter2"))
+        XCTAssertFalse(kept.contains("secret-session"))
+        XCTAssertFalse(kept.contains("Dune"))
+    }
+
+    @MainActor
+    func testDeniedSignInSaysWhy() async {
+        let service = FakeService()
+        let (library, jar, _) = account(service)
+        func attempt(register: Bool = false) async -> Error? {
+            do {
+                if register {
+                    try await library.register(username: "mara", password: "pass1234", email: "")
+                } else {
+                    try await library.signIn(username: "mara", password: "pass1234")
+                }
+                return nil
+            } catch { return error }
+        }
+        service.loginStatus = 401
+        var failure = await attempt()
+        XCTAssertEqual((failure as? APIError)?.code, "invalid_login")
+        XCTAssertEqual(failure.map(AccountWords.text), "That username or password is not right.")
+        service.loginStatus = 409
+        failure = await attempt(register: true)
+        XCTAssertEqual(failure.map(AccountWords.text), "That username is taken.")
+        service.loginStatus = 429
+        failure = await attempt()
+        XCTAssertEqual((failure as? APIError)?.retryAfter, 30)
+        XCTAssertEqual(failure.map(AccountWords.text), "Too many tries. Wait 30 seconds and try again.")
+        service.loginStatus = 503
+        failure = await attempt()
+        XCTAssertEqual(failure.map(AccountWords.text), AccountWords.unavailable)
+        XCTAssertEqual(AccountWords.text(URLError(.notConnectedToInternet)), "Check your connection and try again.")
+        XCTAssertNil(library.account)
+        XCTAssertNil(jar.cookie)
+    }
+
+    func testAccountFormRules() {
+        XCTAssertNil(AccountWords.usernameProblem("mara_k.2-x"))
+        XCTAssertNotNil(AccountWords.usernameProblem("mara k"))
+        XCTAssertNotNil(AccountWords.usernameProblem(""))
+        XCTAssertNotNil(AccountWords.usernameProblem(String(repeating: "a", count: 33)))
+        XCTAssertNil(AccountWords.passwordProblem("abcd"))
+        XCTAssertNotNil(AccountWords.passwordProblem("abc"))
+        XCTAssertNotNil(AccountWords.passwordProblem(String(repeating: "a", count: 129)))
+        XCTAssertNil(AccountWords.emailProblem("  "))
+        XCTAssertNil(AccountWords.emailProblem("mara@example.com"))
+        XCTAssertNotNil(AccountWords.emailProblem("mara@example"))
+    }
+
+    @MainActor
+    func testSignOutAlwaysClearsThisPhoneAndKeepsGuestData() async throws {
+        let (store, suite) = try storage()
+        defer { store.removePersistentDomain(forName: suite) }
+        let service = FakeService()
+        service.library.watchLater = [Record(Selection(batman))]
+        let (library, jar, _) = account(service, defaults: store)
+        var guest = LibraryData()
+        guest.watchLater = [Record(Selection(dune))]
+        library.storeGuest(guest)
+        try await library.signIn(username: "mara", password: "pass1234")
+        XCTAssertTrue(library.guestOffer)
+        XCTAssertEqual(library.data.watchLater.map(\.imdb), [batman.id])
+        service.logoutFails = true
+        await library.signOut()
+        XCTAssertNil(library.account)
+        XCTAssertNil(jar.cookie)
+        XCTAssertFalse(library.guestOffer)
+        XCTAssertEqual(library.data.watchLater.map(\.imdb), [dune.id])
+        XCTAssertEqual(library.notice?.error, false)
+    }
+
+    @MainActor
+    func testEndedSessionReturnsToGuestWithoutLosingAnything() async throws {
+        let service = FakeService()
+        let (library, jar, _) = account(service)
+        try await library.signIn(username: "mara", password: "pass1234")
+        service.patchStatus = 401
+        await library.toggle(Selection(dune))
+        XCTAssertNil(library.account)
+        XCTAssertNil(jar.cookie)
+        XCTAssertEqual(library.notice, Notice(text: "Your session ended. Sign in to sync again.", error: true))
+        XCTAssertFalse(library.saved(dune))
+        XCTAssertTrue(service.library.watchLater.isEmpty)
+    }
+
+    @MainActor
+    func testConflictReadsAgainAndFailureRollsBack() async throws {
+        let service = FakeService()
+        let (library, _, stub) = account(service)
+        try await library.signIn(username: "mara", password: "pass1234")
+        service.conflicts = 1
+        await library.toggle(Selection(dune))
+        XCTAssertTrue(library.saved(dune))
+        XCTAssertEqual(service.library.watchLater.map(\.imdb), [dune.id])
+        let patches = stub.sent("PATCH", "/api/v1/library")
+        XCTAssertEqual(patches.map { $0.header("If-Match") }, ["\"3\"", "\"4\""])
+
+        service.patchStatus = 503
+        await library.toggle(Selection(batman))
+        XCTAssertFalse(library.saved(batman))
+        XCTAssertTrue(library.saved(dune))
+        XCTAssertEqual(library.notice?.error, true)
+        XCTAssertNotNil(library.account)
+    }
+
+    @MainActor
+    func testGuestHistoryJoinsOnlyWhenAskedAndNeverReplaces() async throws {
+        let (store, suite) = try storage()
+        defer { store.removePersistentDomain(forName: suite) }
+        let service = FakeService()
+        service.library.watchLater = [Record(Selection(inception))]
+        let (library, _, stub) = account(service, defaults: store)
+        var guest = LibraryData()
+        guest.watchLater = [Record(Selection(dune)), Record(Selection(inception))]
+        library.storeGuest(guest)
+        try await library.signIn(username: "mara", password: "pass1234")
+        XCTAssertTrue(library.guestOffer)
+        XCTAssertTrue(stub.sent("PATCH", "/api/v1/library").isEmpty)
+        XCTAssertEqual(library.data.watchLater.map(\.imdb), [inception.id])
+
+        await library.addGuestToAccount()
+        XCTAssertFalse(library.guestOffer)
+        let changes = try XCTUnwrap(stub.sent("PATCH", "/api/v1/library").last?.json["changes"] as? [[String: Any]])
+        XCTAssertEqual(changes.compactMap { $0["key"] as? String }, [dune.id])
+        XCTAssertEqual(Set(library.data.watchLater.map(\.imdb)), [dune.id, inception.id])
+        XCTAssertEqual(library.guestData.watchLater.count, 2)
+
+        // The answer is remembered for this account and this guest library.
+        await library.signOut()
+        try await library.signIn(username: "mara", password: "pass1234")
+        XCTAssertFalse(library.guestOffer)
+    }
+
+    @MainActor
+    func testKeepSeparateLeavesBothLibrariesAlone() async throws {
+        let (store, suite) = try storage()
+        defer { store.removePersistentDomain(forName: suite) }
+        let service = FakeService()
+        let (library, _, stub) = account(service, defaults: store)
+        var guest = LibraryData()
+        guest.history = [Record(Selection(dune))]
+        library.storeGuest(guest)
+        try await library.signIn(username: "mara", password: "pass1234")
+        XCTAssertTrue(library.guestOffer)
+        library.keepGuestSeparate()
+        XCTAssertFalse(library.guestOffer)
+        XCTAssertTrue(stub.sent("PATCH", "/api/v1/library").isEmpty)
+        XCTAssertTrue(library.data.history.isEmpty)
+        XCTAssertEqual(library.guestData.history.count, 1)
+    }
+
+    @MainActor
+    func testEmailPasswordAndDeletion() async throws {
+        let service = FakeService()
+        let (library, jar, stub) = account(service)
+        try await library.signIn(username: "mara", password: "pass1234")
+        try await library.updateEmail(" mara@example.com ")
+        XCTAssertEqual(library.account?.email, "mara@example.com")
+        XCTAssertEqual(stub.sent("PATCH", "/api/v1/auth/email").first?.json["email"] as? String, "mara@example.com")
+        try await library.changePassword("new-pass")
+        XCTAssertEqual(stub.sent("POST", "/api/v1/auth/password").first?.json["password"] as? String, "new-pass")
+        XCTAssertNotNil(jar.cookie)
+        do {
+            try await library.deleteAccount(password: "guess")
+            XCTFail("A wrong password must not delete the account.")
+        } catch {
+            XCTAssertEqual(AccountWords.text(error), "That password is not right.")
+        }
+        XCTAssertNotNil(library.account)
+        try await library.deleteAccount(password: "right-password")
+        XCTAssertNil(library.account)
+        XCTAssertNil(jar.cookie)
+    }
+
+    @MainActor
+    func testReadOnlyRunsRefuseEveryChange() async {
+        let service = FakeService()
+        let (library, _, stub) = account(service)
+        library.api.readOnly = true
+        do {
+            try await library.signIn(username: "mara", password: "pass1234")
+            XCTFail("A read-only run must not sign in.")
+        } catch {
+            XCTAssertEqual((error as? APIError)?.code, "read_only")
+        }
+        let outcome = await library.requestImport(Selection(inception))
+        XCTAssertEqual(outcome, .failed("Changes are turned off in this run."))
+        XCTAssertTrue(stub.log.allSatisfy { $0.method == "GET" })
+    }
+
+    // MARK: Drive
+
+    func testDriveItemStates() throws {
+        let data = Data(#"""
+        [{"imdb":"tt1160419","kind":"movie","mediaKey":"tt1160419","title":"Dune","year":2021,"updatedAt":10,"generation":7,"status":"queued"},
+         {"imdb":"tt0903747","kind":"tv","season":2,"episode":3,"mediaKey":"tt0903747:2:3","title":"Breaking Bad","year":0,"status":"working","progress":{"phase":"download","loaded":42,"total":100}},
+         {"imdb":"tt1877830","mediaKey":"tt1877830","title":"The Batman","updatedAt":12,"generation":9,"status":"failed","reason":"sources-exhausted"},
+         {"imdb":"tt1375666","mediaKey":"tt1375666","title":"Inception","status":"ready","generation":"7"}]
+        """#.utf8)
+        let items = try JSONDecoder().decode([DriveItem].self, from: data)
+        XCTAssertEqual(items.map(\.stateLabel), ["Queued", "Saving 42%", "No source found", "Ready to play"])
+        XCTAssertEqual(items.map(\.canCancel), [true, false, false, false])
+        XCTAssertEqual(items.map(\.canDismiss), [false, false, true, false])
+        XCTAssertNil(items[1].year)
+        XCTAssertNil(items[3].generation)
+        XCTAssertEqual(items[1].selection(known: [:]).id, "tt0903747|tv|S2E3")
+        XCTAssertEqual(items[1].selection(known: [:]).importKey, items[1].mediaKey)
+        XCTAssertThrowsError(try JSONDecoder().decode(DriveItem.self, from: Data(
+            #"{"imdb":"tt1160419","mediaKey":"tt9999999","title":"Mismatch","status":"queued"}"#.utf8)))
+    }
+
+    @MainActor
+    func testCancelAndDismissNameTheExactRequest() async throws {
+        let (store, suite) = try storage()
+        defer { store.removePersistentDomain(forName: suite) }
+        store.set("0B2F6C1E-58A1-4B8E-9A55-2C0E5D0F7A11", forKey: "importDevice")
+        let service = FakeService()
+        service.imports = #"""
+        [{"imdb":"tt1160419","kind":"movie","mediaKey":"tt1160419","title":"Dune","updatedAt":10,"generation":7,"status":"queued"},
+         {"imdb":"tt0903747","kind":"tv","season":2,"episode":3,"mediaKey":"tt0903747:2:3","title":"Breaking Bad","updatedAt":11,"status":"queued"},
+         {"imdb":"tt1877830","kind":"movie","mediaKey":"tt1877830","title":"The Batman","updatedAt":12,"generation":9,"status":"failed"}]
+        """#
+        let (library, _, stub) = account(service, defaults: store)
+        await library.fetchImports()
+        XCTAssertEqual(library.imports.count, 3)
+        XCTAssertEqual(library.driveItem(for: Selection(series, season: 2, episode: 3))?.mediaKey, "tt0903747:2:3")
+
+        // No generation means the service cannot tell which request to cancel.
+        await library.cancelImport(library.imports[1])
+        XCTAssertTrue(stub.sent("POST", "/api/v1/my-imports/cancel").isEmpty)
+
+        let queued = library.imports[0]
+        let failed = library.imports[2]
+        service.imports = "[]"
+        await library.cancelImport(queued)
+        let cancel = try XCTUnwrap(stub.sent("POST", "/api/v1/my-imports/cancel").first)
+        XCTAssertEqual(cancel.json["imdb"] as? String, "tt1160419")
+        XCTAssertEqual(cancel.json["generation"] as? Int, 7)
+        XCTAssertEqual(cancel.header("X-FilmDeck-Device"), "0b2f6c1e-58a1-4b8e-9a55-2c0e5d0f7a11")
+        XCTAssertEqual(library.notice, Notice(text: "Request cancelled."))
+        XCTAssertTrue(library.imports.isEmpty)
+
+        await library.dismissImport(failed)
+        let ack = try XCTUnwrap(stub.sent("POST", "/api/v1/my-imports/ack").first)
+        XCTAssertEqual(ack.json["imdb"] as? String, "tt1877830")
+        XCTAssertEqual(ack.json["failedAt"] as? Int, 12)
+        XCTAssertEqual(ack.json["generation"] as? Int, 9)
+    }
+
+    @MainActor
+    func testStaleCancelRefreshesInsteadOfGuessing() async throws {
+        let (store, suite) = try storage()
+        defer { store.removePersistentDomain(forName: suite) }
+        store.set(UUID().uuidString, forKey: "importDevice")
+        let service = FakeService()
+        service.imports = #"[{"imdb":"tt1160419","mediaKey":"tt1160419","title":"Dune","updatedAt":10,"generation":7,"status":"queued"}]"#
+        let (library, _, stub) = account(service, defaults: store)
+        await library.fetchImports()
+        let stale = library.imports[0]
+        service.cancelled = false
+        service.imports = #"[{"imdb":"tt1160419","mediaKey":"tt1160419","title":"Dune","updatedAt":20,"generation":8,"status":"working"}]"#
+        await library.cancelImport(stale)
+        XCTAssertEqual(library.notice, Notice(text: "That request already changed.", error: true))
+        XCTAssertEqual(library.imports.first?.generation, 8)
+        XCTAssertEqual(stub.sent("GET", "/api/v1/my-imports").count, 2)
     }
 }

@@ -52,10 +52,24 @@ struct Film: Codable, Identifiable, Hashable {
     var id: String { imdb }
     var isSeries: Bool { kind == "tv" }
     var valid: Bool { Site.validID(imdb) && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    var kindLabel: String { isSeries ? "Series" : "Movie" }
+    // The facts line under a title: year, score and up to two genres.
     var meta: String {
-        [year.map(String.init), isSeries ? "Series" : nil, genres?.prefix(2).joined(separator: " • ")]
-            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "  •  ")
+        var parts: [String] = []
+        if let year { parts.append(String(year)) }
+        if let rating, rating > 0 {
+            parts.append("\u{2605} " + rating.formatted(.number.precision(.fractionLength(1))))
+        }
+        parts.append(contentsOf: (genres ?? []).prefix(2))
+        return parts.filter { !$0.isEmpty }.joined(separator: " \u{00B7} ")
     }
+    var caption: String {
+        var parts: [String] = []
+        if let year { parts.append(String(year)) }
+        parts.append(kindLabel)
+        return parts.joined(separator: " \u{00B7} ")
+    }
+    var logo: URL? { Site.image("https://images.metahub.space/logo/medium/\(imdb)/img") }
     var backdrop: URL? { Site.image("https://images.metahub.space/background/medium/\(imdb)/img") }
     var alternatePoster: URL? { Site.image("https://images.metahub.space/poster/medium/\(imdb)/img") }
     func artwork(width: Int) -> URL? {
@@ -89,9 +103,19 @@ struct Selection: Identifiable, Hashable {
     }
     var id: String { film.isSeries ? "\(film.imdb)|tv|S\(season)E\(episode)" : "\(film.imdb)|movie" }
     var label: String { film.isSeries ? "S\(season) E\(episode)" : "" }
+    var heading: String { label.isEmpty ? film.title : film.title + " \u{00B7} " + label }
+    var valid: Bool {
+        film.valid && (!film.isSeries || ((0...999).contains(season) && (0...9999).contains(episode)))
+    }
+    // Drive keys name a movie, or one numbered episode. Specials have none.
+    var importKey: String? {
+        guard valid else { return nil }
+        guard film.isSeries else { return film.imdb }
+        guard (1...999).contains(season), (1...9999).contains(episode) else { return nil }
+        return "\(film.imdb):\(season):\(episode)"
+    }
     var url: URL? {
-        guard film.valid else { return nil }
-        if film.isSeries && (!(0...999).contains(season) || !(0...9999).contains(episode)) { return nil }
+        guard valid else { return nil }
         let query = film.isSeries ? "?s=\(season)&e=\(episode)" : ""
         return URL(string: "\(Site.base)/t/\(film.imdb)\(query)")
     }
@@ -167,29 +191,13 @@ enum Site {
         return allowed.contains(domain) ? url : nil
     }
 
-    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
-        func urlSession(_ session: URLSession, task: URLSessionTask,
-                        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URL,
-                        completionHandler: @escaping (URLRequest?) -> Void) {
-            completionHandler(nil)
-        }
-    }
+    // Replaced with fixtures in tests. Set once at launch, before any request.
+    static var transport: any Transport = NetworkTransport()
 
-    private static let session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.httpShouldSetCookies = false
-        config.httpCookieStorage = nil
-        config.timeoutIntervalForRequest = 15
-        config.httpAdditionalHeaders = ["User-Agent": "FilmDeck/1.0 (iPhone; iOS)"]
-        return URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
-    }()
-
-    struct HTTPError: Error { let status: Int }
     static func send<T: Decodable>(_ request: URLRequest) async throws -> T {
         guard let url = request.url, firstParty(url) else { throw URLError(.badURL) }
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-        guard http.statusCode == 200 else { throw HTTPError(status: http.statusCode) }
+        let (data, http) = try await transport.send(request)
+        guard http.statusCode == 200 else { throw APIError(data: data, response: http) }
         return try JSONDecoder().decode(T.self, from: data)
     }
 

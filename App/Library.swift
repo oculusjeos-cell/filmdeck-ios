@@ -1,9 +1,9 @@
 import Foundation
 import Observation
-import WebKit
+import CryptoKit
 
 // FilmDeck's guest library has numeric years. Its account wire format uses text.
-struct Record: Codable, Identifiable {
+struct Record: Codable, Identifiable, Equatable {
     let imdb: String
     let title: String
     let kind: String?
@@ -13,22 +13,15 @@ struct Record: Codable, Identifiable {
     var episode: Int?
     var progress: Double?
     var ts: Double?
-    var status: String?
+    var elapsedSec: Double?
+    var durationSec: Double?
+    var posAt: Double?
+
     var id: String { selection.id }
     var film: Film {
         Film(imdb: imdb, title: title, year: year.flatMap(Int.init), kind: kind, poster: poster)
     }
     var selection: Selection { Selection(film, season: season ?? 1, episode: episode ?? 1) }
-    var ready: Bool { status == "ready" }
-    var statusLabel: String? {
-        switch status {
-        case "ready": return "Ready to play"
-        case "working": return "Saving to Drive"
-        case "queued": return "Queued"
-        case "failed": return "Download failed"
-        default: return nil
-        }
-    }
 
     init(_ item: Selection) {
         imdb = item.film.id
@@ -56,67 +49,351 @@ struct Record: Codable, Identifiable {
         episode = try box.decodeIfPresent(Int.self, forKey: .episode)
         progress = try box.decodeIfPresent(Double.self, forKey: .progress)
         ts = try box.decodeIfPresent(Double.self, forKey: .ts)
-        status = try box.decodeIfPresent(String.self, forKey: .status)
-        guard selection.url != nil else { throw URLError(.cannotParseResponse) }
+        elapsedSec = try box.decodeIfPresent(Double.self, forKey: .elapsedSec)
+        durationSec = try box.decodeIfPresent(Double.self, forKey: .durationSec)
+        posAt = try box.decodeIfPresent(Double.self, forKey: .posAt)
+        guard selection.valid else { throw URLError(.cannotParseResponse) }
+    }
+
+    // A title this far along counts as watched and leaves Continue Watching.
+    static let finished = 0.95
+
+    // Seconds to resume from, when the record has a measured position.
+    var resumeSeconds: Double? {
+        if let progress, progress >= Self.finished { return nil }
+        if let elapsedSec, elapsedSec > 5 { return elapsedSec }
+        if let progress, let durationSec, progress > 0, durationSec > 0 {
+            let seconds = progress * durationSec
+            return seconds > 5 ? seconds : nil
+        }
+        return nil
     }
 }
 
-struct LibraryData: Codable {
+enum Stack: String, CaseIterable, Codable {
+    case watchLater, continueWatching, history
+
+    var limit: Int {
+        switch self {
+        case .watchLater: return 200
+        case .continueWatching: return 20
+        case .history: return 1000
+        }
+    }
+    // Saved titles are keyed by title. Progress and history are per episode.
+    func key(_ record: Record) -> String { self == .watchLater ? record.imdb : record.id }
+}
+
+private struct LossyRecord: Decodable {
+    let value: Record?
+    init(from decoder: Decoder) throws { value = try? Record(from: decoder) }
+}
+
+struct LibraryData: Codable, Equatable {
     var watchLater: [Record] = []
     var continueWatching: [Record] = []
     var history: [Record] = []
+    // Records the service or the phone held that this app could not read.
+    var rejected = 0
+
+    enum CodingKeys: String, CodingKey { case watchLater, continueWatching, history }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let box = try decoder.container(keyedBy: CodingKeys.self)
+        var unreadable = 0
+        var lists: [Stack: [Record]] = [:]
+        for (stack, key) in [(Stack.watchLater, CodingKeys.watchLater),
+                             (Stack.continueWatching, CodingKeys.continueWatching),
+                             (Stack.history, CodingKeys.history)] {
+            let items = try box.decodeIfPresent([LossyRecord].self, forKey: key) ?? []
+            unreadable += items.filter { $0.value == nil }.count
+            lists[stack] = items.compactMap(\.value)
+        }
+        watchLater = lists[.watchLater] ?? []
+        continueWatching = lists[.continueWatching] ?? []
+        history = lists[.history] ?? []
+        rejected = unreadable
+    }
+
+    subscript(stack: Stack) -> [Record] {
+        get {
+            switch stack {
+            case .watchLater: return watchLater
+            case .continueWatching: return continueWatching
+            case .history: return history
+            }
+        }
+        set {
+            switch stack {
+            case .watchLater: watchLater = newValue
+            case .continueWatching: continueWatching = newValue
+            case .history: history = newValue
+            }
+        }
+    }
+
+    var isEmpty: Bool { watchLater.isEmpty && continueWatching.isEmpty && history.isEmpty }
+
+    mutating func apply(_ change: LibraryChange) {
+        var list = self[change.collection]
+        let existing = list.firstIndex { change.collection.key($0) == change.key }
+        list.removeAll { change.collection.key($0) == change.key }
+        if let entry = change.entry {
+            let slot = change.index ?? 0
+            list.insert(entry, at: min(max(slot, 0), list.count))
+            if list.count > change.collection.limit { list.removeLast(list.count - change.collection.limit) }
+        } else if existing == nil {
+            return
+        }
+        self[change.collection] = list
+    }
 }
 
-struct Account: Decodable { let id: String; let username: String }
-private struct SessionResponse: Decodable { let user: Account }
-private struct LibraryResponse: Decodable { let revision: Int; let library: LibraryData }
-private struct ImportResponse: Decodable { let imports: [Record] }
-
-struct SavedChange: Encodable {
+struct LibraryChange: Encodable, Equatable {
+    let collection: Stack
     let key: String
     let entry: Record?
-    enum CodingKeys: String, CodingKey { case key, collection, entry }
+    // Where a restored record returns on this phone. Never sent.
+    var index: Int?
+
+    init(collection: Stack, key: String, entry: Record?, index: Int? = nil) {
+        self.collection = collection
+        self.key = key
+        self.entry = entry
+        self.index = index
+    }
+
+    enum CodingKeys: String, CodingKey { case collection, key, entry }
     func encode(to encoder: Encoder) throws {
         var box = encoder.container(keyedBy: CodingKeys.self)
-        try box.encode("watchLater", forKey: .collection)
+        try box.encode(collection.rawValue, forKey: .collection)
         try box.encode(key, forKey: .key)
         // Omitting the entry and sending an explicit null have different meanings.
         try box.encode(entry, forKey: .entry)
     }
 }
 
+struct Account: Decodable, Equatable {
+    let id: String
+    let username: String
+    var email: String?
+}
+
+struct Notice: Equatable {
+    let text: String
+    var error = false
+}
+
+struct Undo: Equatable {
+    let stack: Stack
+    let records: [(Int, Record)]
+    static func == (a: Undo, b: Undo) -> Bool {
+        a.stack == b.stack && a.records.map(\.1) == b.records.map(\.1)
+    }
+    var label: String {
+        records.count == 1 ? "Removed \(records[0].1.title)" : "Removed \(records.count) titles"
+    }
+}
+
+// One Drive request as the service lists it.
+struct DriveItem: Decodable, Identifiable, Equatable {
+    struct Amount: Decodable, Equatable {
+        var phase: String?
+        var loaded: Double?
+        var total: Double?
+    }
+    let imdb: String
+    var kind: String?
+    var season: Int?
+    var episode: Int?
+    let mediaKey: String
+    var title: String
+    var year: Int?
+    var updatedAt: Int?
+    var generation: Int?
+    var status: String
+    var attempt: Int?
+    var progress: Amount?
+    var waitingFor: String?
+    var reason: String?
+
+    var id: String { mediaKey }
+
+    enum CodingKeys: String, CodingKey {
+        case imdb, kind, season, episode, mediaKey, title, year, updatedAt, generation, status, attempt, progress, waitingFor, reason
+    }
+
+    init(imdb: String, kind: String? = "movie", season: Int? = nil, episode: Int? = nil, mediaKey: String,
+         title: String, year: Int? = nil, updatedAt: Int? = nil, generation: Int? = nil, status: String,
+         attempt: Int? = nil, progress: Amount? = nil, waitingFor: String? = nil, reason: String? = nil) {
+        self.imdb = imdb
+        self.kind = kind
+        self.season = season
+        self.episode = episode
+        self.mediaKey = mediaKey
+        self.title = title
+        self.year = year
+        self.updatedAt = updatedAt
+        self.generation = generation
+        self.status = status
+        self.attempt = attempt
+        self.progress = progress
+        self.waitingFor = waitingFor
+        self.reason = reason
+    }
+
+    init(from decoder: Decoder) throws {
+        let box = try decoder.container(keyedBy: CodingKeys.self)
+        // A whole number the service must get back exactly. Anything else is unknown.
+        func whole(_ key: CodingKeys) -> Int? {
+            if let value = try? box.decode(Int.self, forKey: key) { return value }
+            return nil
+        }
+        imdb = try box.decode(String.self, forKey: .imdb)
+        mediaKey = try box.decode(String.self, forKey: .mediaKey)
+        title = (try? box.decode(String.self, forKey: .title)) ?? ""
+        status = try box.decode(String.self, forKey: .status)
+        kind = try? box.decode(String.self, forKey: .kind)
+        season = whole(.season)
+        episode = whole(.episode)
+        year = whole(.year).flatMap { $0 > 0 ? $0 : nil }
+        updatedAt = whole(.updatedAt)
+        generation = whole(.generation)
+        attempt = whole(.attempt)
+        progress = try? box.decode(Amount.self, forKey: .progress)
+        waitingFor = try? box.decode(String.self, forKey: .waitingFor)
+        reason = try? box.decode(String.self, forKey: .reason)
+        guard Site.validID(imdb), mediaKey.hasPrefix(imdb) else { throw URLError(.cannotParseResponse) }
+    }
+
+    var isSeries: Bool { kind == "tv" }
+    var ready: Bool { status == "ready" }
+    var failed: Bool { status == "failed" }
+    var active: Bool { status == "queued" || status == "working" }
+    // The service accepts a cancel or a dismissal only for the exact request it listed.
+    var canCancel: Bool { active && generation != nil }
+    var canDismiss: Bool { failed && generation != nil && updatedAt != nil }
+
+    var fraction: Double? {
+        guard status == "working", let loaded = progress?.loaded, let total = progress?.total, total > 0 else { return nil }
+        return min(max(loaded / total, 0), 1)
+    }
+
+    var stateLabel: String {
+        switch status {
+        case "ready": return "Ready to play"
+        case "queued": return waitingFor == "retry" ? "Retrying soon" : "Queued"
+        case "working":
+            if waitingFor == "retry" { return "Retrying" }
+            if let fraction { return "Saving \(Int((fraction * 100).rounded()))%" }
+            return "Saving to Drive"
+        case "failed":
+            switch reason {
+            case "incompatible-format": return "Format not supported"
+            case "sources-exhausted": return "No source found"
+            default: return "Could not save"
+            }
+        default: return "Unknown"
+        }
+    }
+
+    func selection(known: [String: Film]) -> Selection {
+        let base = known[imdb]
+        let film = Film(imdb: imdb, title: title.isEmpty ? (base?.title ?? "Untitled") : title,
+                        year: year ?? base?.year, kind: isSeries ? "tv" : "movie", poster: base?.poster,
+                        genres: base?.genres, rating: base?.rating, description: base?.description, seasons: base?.seasons)
+        return Selection(film, season: season ?? 1, episode: episode ?? 1)
+    }
+}
+
+enum DriveOutcome: Equatable {
+    case queued, ready
+    case unavailable(String)
+    case failed(String)
+}
+
+private struct SessionResponse: Decodable { let user: Account }
+private struct LibraryResponse: Decodable { let revision: Int; let library: LibraryData }
+private struct ImportList: Decodable { let imports: [DriveItem] }
+private struct Receipt: Decodable { var cancelled: Bool?; var acknowledged: Bool? }
+private struct ResetResponse: Decodable { let message: String? }
+private struct StatusResponse: Decodable {
+    struct Accounts: Decodable { let available: Bool?; let emailDelivery: Bool? }
+    let accounts: Accounts?
+}
+private struct QueueStatus: Decodable {
+    struct Job: Decodable { let status: String? }
+    let eligible: Bool?
+    let torrent: Bool?
+    let job: Job?
+}
+
 @MainActor @Observable
 final class Library {
     private(set) var account: Account?
     private(set) var data = LibraryData()
-    private(set) var downloads: [Record] = []
-    private(set) var busy = false
-    var warning: String?
-    var downloadError = false
-    private var guest = LibraryData()
-    private let defaults: UserDefaults?
-    private let guestKey = "guestLibrary"
-    private var generation = 0
-    private var deviceID: UUID?
+    private(set) var imports: [DriveItem] = []
+    private(set) var restoring = false
+    private(set) var syncing = false
+    private(set) var accountsAvailable = true
+    private(set) var emailDelivery = true
+    private(set) var guestOffer = false
+    private(set) var importsFailed = false
+    private(set) var busyImports: Set<String> = []
+    private(set) var undo: Undo?
+    var notice: Notice?
 
-    init(defaults: UserDefaults? = .standard) {
+    let api: API
+    private let defaults: UserDefaults?
+    @ObservationIgnored private var guest = LibraryData()
+    @ObservationIgnored private var revision: Int?
+    @ObservationIgnored private var epoch = 0
+    @ObservationIgnored private var writer: Task<Bool, Never>?
+    @ObservationIgnored private var device: UUID?
+    private let guestKey = "guestLibrary"
+    private let deviceKey = "importDevice"
+
+    init(defaults: UserDefaults? = .standard, api: API? = nil) {
         self.defaults = defaults
+        self.api = api ?? API(jar: WebCookieJar())
         if let bytes = defaults?.data(forKey: guestKey) {
-            do { guest = try JSONDecoder().decode(LibraryData.self, from: bytes) }
-            catch { warning = "Could not read this iPhone’s library." }
+            do {
+                guest = try JSONDecoder().decode(LibraryData.self, from: bytes)
+                if guest.rejected > 0 { notice = Notice(text: Self.unreadable(guest.rejected), error: true) }
+            } catch {
+                notice = Notice(text: "Could not read this iPhone's library.", error: true)
+            }
         }
         data = guest
-        deviceID = defaults?.string(forKey: "importDevice").flatMap(UUID.init(uuidString:))
+        device = defaults?.string(forKey: deviceKey).flatMap(UUID.init(uuidString:))
     }
 
+    private static func unreadable(_ count: Int) -> String {
+        count == 1 ? "1 library item could not be read." : "\(count) library items could not be read."
+    }
+
+    // MARK: Reading
+
     func saved(_ film: Film) -> Bool { data.watchLater.contains { $0.imdb == film.id } }
+
     func resume(_ film: Film) -> Selection {
         guard let latest = data.continueWatching.first(where: { $0.imdb == film.id }) else { return Selection(film) }
         return Selection(film, season: latest.season ?? 1, episode: latest.episode ?? 1)
     }
+
     func progress(_ item: Selection) -> Double? {
         data.continueWatching.first { $0.id == item.id }?.progress
     }
+
+    func position(_ item: Selection) -> Double? {
+        data.continueWatching.first { $0.id == item.id }?.resumeSeconds
+    }
+
+    var guestData: LibraryData { guest }
+
+    // MARK: Guest storage
 
     func storeGuest(_ updated: LibraryData) {
         do {
@@ -124,129 +401,504 @@ final class Library {
             defaults?.set(bytes, forKey: guestKey)
             guest = updated
             if account == nil { data = guest }
-        } catch { warning = "Could not save changes on this iPhone." }
-    }
-    func updateDevice(_ text: String) {
-        guard let id = UUID(uuidString: text) else { return }
-        deviceID = id
-        defaults?.set(id.uuidString, forKey: "importDevice")
-    }
-    var guestSaves: [Record] { guest.watchLater }
-
-    // WebKit owns sign-in, logout and password handling. Use only FilmDeck's
-    // secure host cookie for same-host API calls. The session refuses redirects.
-    private func request(_ path: String, accountID: String? = nil) async -> URLRequest {
-        var req = URLRequest(url: Site.home.appendingPathComponent("api/v1/" + path))
-        req.setValue("web-v1", forHTTPHeaderField: "X-FilmDeck-Client")
-        req.setValue(accountID, forHTTPHeaderField: "X-FilmDeck-Account")
-        let cookies: [HTTPCookie] = await withCheckedContinuation { continuation in
-            WKWebsiteDataStore.default().httpCookieStore.getAllCookies { values in
-                continuation.resume(returning: values)
-            }
-        }
-        if let cookie = cookies.first(where: {
-            $0.domain == Site.host && $0.name == "__Host-filmdeck-session" && $0.isSecure && $0.isHTTPOnly
-        }) {
-            req.setValue(HTTPCookie.requestHeaderFields(with: [cookie])["Cookie"], forHTTPHeaderField: "Cookie")
-        }
-        return req
-    }
-
-    func refresh() async {
-        guard defaults != nil, !busy else { return }
-        generation += 1
-        let current = generation
-        if warning?.hasPrefix("Sync") == true { warning = nil }
-        do {
-            let auth = await request("auth/me")
-            guard generation == current else { return }
-            if auth.value(forHTTPHeaderField: "Cookie") != nil {
-                let result: SessionResponse = try await Site.send(auth)
-                guard generation == current else { return }
-                if account?.id != result.user.id {
-                    data = LibraryData()
-                    downloads = []
-                    downloadError = false
-                }
-                account = result.user
-                let snapshot: LibraryResponse = try await Site.send(await request("library", accountID: result.user.id))
-                guard generation == current else { return }
-                data = snapshot.library
-            } else {
-                if account != nil {
-                    downloads = []
-                    downloadError = false
-                }
-                account = nil
-                data = guest
-            }
-        } catch let error as Site.HTTPError where error.status == 401 || error.status == 409 {
-            guard generation == current else { return }
-            account = nil
-            data = guest
-            downloads = []
-            downloadError = false
-            warning = "Sync paused. Sign in again."
-            return
         } catch {
-            if generation == current && !Task.isCancelled { warning = "Sync unavailable. Pull down to retry." }
-            return
+            notice = Notice(text: "Could not save changes on this iPhone.", error: true)
         }
-        guard generation == current else { return }
-        await fetchDownloads()
     }
 
-    func fetchDownloads() async {
-        guard defaults != nil, deviceID != nil || account != nil else { return }
-        let current = generation
-        downloadError = false
-        do {
-            var req = await request("my-imports", accountID: account?.id)
-            req.setValue(deviceID?.uuidString.lowercased(), forHTTPHeaderField: "X-FilmDeck-Device")
-            let result: ImportResponse = try await Site.send(req)
-            if generation == current { downloads = result.imports }
-        } catch {
-            if generation == current && !Task.isCancelled { downloadError = true }
-        }
-    }
+    // MARK: Changes
 
     func toggle(_ item: Selection) async {
-        guard !busy, item.url != nil else { return }
+        guard item.valid else { return }
         let removing = saved(item.film)
-        guard removing || data.watchLater.count < 200 else {
-            warning = "Your saved list is full. Remove a title to add another."
+        guard removing || data.watchLater.count < Stack.watchLater.limit else {
+            notice = Notice(text: "Your list is full. Remove a title to add another.", error: true)
             return
         }
-        generation += 1
-        warning = nil
+        await commit([LibraryChange(collection: .watchLater, key: item.film.id, entry: removing ? nil : Record(item))])
+    }
+
+    func remove(_ record: Record, from stack: Stack) async {
+        guard let index = data[stack].firstIndex(where: { stack.key($0) == stack.key(record) }) else { return }
+        let removed = Undo(stack: stack, records: [(index, record)])
+        if await commit([LibraryChange(collection: stack, key: stack.key(record), entry: nil)]) { undo = removed }
+    }
+
+    func clear(_ stack: Stack) async {
+        let all = data[stack]
+        guard !all.isEmpty else { return }
+        let removed = Undo(stack: stack, records: Array(all.enumerated()).map { ($0.offset, $0.element) })
+        if await commit(all.map { LibraryChange(collection: stack, key: stack.key($0), entry: nil) }) { undo = removed }
+    }
+
+    func undoRemoval() async {
+        guard let last = undo else { return }
+        undo = nil
+        await commit(last.records.map {
+            LibraryChange(collection: last.stack, key: last.stack.key($0.1), entry: $0.1, index: $0.0)
+        })
+    }
+
+    func dismissUndo() { undo = nil }
+
+    // Saves the playhead. Finished titles leave Continue Watching and stay in History.
+    func record(_ item: Selection, elapsed: Double, duration: Double, ended: Bool = false) async {
+        guard item.valid, elapsed.isFinite, duration.isFinite, duration > 0, ended || elapsed >= 5 else { return }
+        let length = min(duration, 86_400)
+        let seconds = min(max(elapsed, 0), length)
+        let fraction = min(seconds / length, 1)
+        let now = floor(Date().timeIntervalSince1970 * 1000)
+        var entry = Record(item)
+        entry.ts = now
+        entry.posAt = now
+        entry.progress = ended ? 1 : fraction
+        entry.elapsedSec = floor(seconds)
+        entry.durationSec = floor(length)
+        let done = ended || fraction >= Record.finished
+        await commit([
+            LibraryChange(collection: .continueWatching, key: entry.id, entry: done ? nil : entry),
+            LibraryChange(collection: .history, key: entry.id, entry: entry)
+        ], quiet: true)
+    }
+
+    // Changes run one at a time so a later answer never replaces a newer one.
+    @discardableResult
+    func commit(_ changes: [LibraryChange], quiet: Bool = false) async -> Bool {
+        guard !changes.isEmpty else { return true }
+        let previous = writer
+        let task = Task { @MainActor [weak self] () -> Bool in
+            _ = await previous?.value
+            guard let self else { return false }
+            return await self.write(changes, quiet: quiet)
+        }
+        writer = task
+        return await task.value
+    }
+
+    private func write(_ changes: [LibraryChange], quiet: Bool) async -> Bool {
         guard let account else {
             var updated = guest
-            if removing { updated.watchLater.removeAll { $0.imdb == item.film.id } }
-            else { updated.watchLater.insert(Record(item), at: 0) }
+            for change in changes { updated.apply(change) }
             storeGuest(updated)
-            return
+            return true
         }
-        busy = true
-        defer { busy = false }
-        let change = SavedChange(key: item.film.id, entry: removing ? nil : Record(item))
+        let current = epoch
+        let before = data
+        for change in changes { data.apply(change) }
+        syncing = true
+        defer { if current == epoch { syncing = false } }
         do {
-            let req = await request("library", accountID: account.id)
-            for attempt in 0..<2 {
-                let current: LibraryResponse = try await Site.send(req)
-                var patch = req
-                patch.httpMethod = "PATCH"
-                patch.setValue(Site.base, forHTTPHeaderField: "Origin")
-                patch.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                patch.setValue("\"\(current.revision)\"", forHTTPHeaderField: "If-Match")
-                patch.httpBody = try JSONEncoder().encode(["changes": [change]])
+            let body = try JSONEncoder().encode(["changes": changes])
+            for attempt in 0..<3 {
+                let base: Int
+                if let revision {
+                    base = revision
+                } else {
+                    let snapshot: LibraryResponse = try await api.json(api.request("library", account: account.id))
+                    guard current == epoch else { return false }
+                    base = snapshot.revision
+                }
                 do {
-                    let result: LibraryResponse = try await Site.send(patch)
+                    let patch = try await api.request("library", method: "PATCH", body: body, account: account.id,
+                                                      extra: ["If-Match": "\"\(base)\""])
+                    let result: LibraryResponse = try await api.json(patch)
+                    guard current == epoch else { return false }
+                    revision = result.revision
                     data = result.library
-                    return
-                } catch let error as Site.HTTPError where error.status == 412 && attempt == 0 {
-                    continue
+                    return true
+                } catch let error as APIError where error.status == 412 && attempt < 2 {
+                    // Another device changed the library first. Read it again and retry.
+                    revision = nil
                 }
             }
-        } catch { warning = "Could not update your saved list. Try again." }
+            throw APIError(status: 412, code: "library_conflict")
+        } catch {
+            guard current == epoch else { return false }
+            if let failure = error as? APIError, failure.sessionEnded {
+                await sessionEnded(failure)
+                return false
+            }
+            data = before
+            revision = nil
+            if !quiet { notice = Notice(text: "Could not save that change. Try again.", error: true) }
+            return false
+        }
+    }
+
+    // MARK: Account
+
+    func refresh() async {
+        guard !restoring else { return }
+        restoring = true
+        defer { restoring = false }
+        let current = epoch
+        if let request = try? await api.request("status"),
+           let status: StatusResponse = try? await api.json(request) {
+            accountsAvailable = status.accounts?.available ?? true
+            emailDelivery = status.accounts?.emailDelivery ?? true
+        }
+        guard current == epoch else { return }
+        guard await api.jar.header() != nil else {
+            if account != nil { await leave() }
+            await fetchImports()
+            return
+        }
+        do {
+            let session: SessionResponse = try await api.json(api.request("auth/me"))
+            guard current == epoch else { return }
+            if account?.id == session.user.id {
+                account = session.user
+                await refreshLibrary()
+                await fetchImports()
+            } else {
+                await enter(session.user)
+            }
+        } catch let error as APIError where error.status == 401 {
+            guard current == epoch else { return }
+            let signedIn = account != nil
+            await leave()
+            if signedIn { notice = Notice(text: "Your session ended. Sign in to sync again.", error: true) }
+            await fetchImports()
+        } catch {
+            // A network failure never blocks the guest library.
+            if current == epoch, account != nil, !Task.isCancelled {
+                notice = Notice(text: "Sync unavailable. Pull down to retry.", error: true)
+            }
+        }
+    }
+
+    func refreshLibrary() async {
+        guard let account else { data = guest; return }
+        let current = epoch
+        _ = await writer?.value
+        guard current == epoch else { return }
+        do {
+            let snapshot: LibraryResponse = try await api.json(api.request("library", account: account.id))
+            guard current == epoch else { return }
+            revision = snapshot.revision
+            data = snapshot.library
+            if snapshot.library.rejected > 0 {
+                notice = Notice(text: Self.unreadable(snapshot.library.rejected), error: true)
+            } else if notice?.text.hasPrefix("Sync") == true {
+                notice = nil
+            }
+        } catch let error as APIError where error.sessionEnded {
+            if current == epoch { await sessionEnded(error) }
+        } catch {
+            if current == epoch, !Task.isCancelled {
+                notice = Notice(text: "Sync unavailable. Pull down to retry.", error: true)
+            }
+        }
+    }
+
+    func signIn(username: String, password: String) async throws {
+        try await authenticate("auth/login", fields: ["username": Self.trimmed(username), "password": password])
+    }
+
+    func register(username: String, password: String, email: String) async throws {
+        var fields = ["username": Self.trimmed(username), "password": password]
+        let address = Self.trimmed(email)
+        if !address.isEmpty { fields["email"] = address }
+        try await authenticate("auth/register", fields: fields)
+    }
+
+    // The service answers the same way whether or not the account exists.
+    func requestReset(_ identifier: String) async throws -> String {
+        let body = try JSONEncoder().encode(["identifier": Self.trimmed(identifier)])
+        let answer: ResetResponse = try await api.json(api.request("auth/reset-request", method: "POST", body: body))
+        return answer.message ?? "If that account has an email, a reset link is on its way."
+    }
+
+    func signOut() async {
+        guard let account else { return }
+        _ = await writer?.value
+        if let request = try? await api.request("auth/logout", method: "POST", account: account.id) {
+            _ = try? await api.send(request)
+        }
+        await leave()
+        notice = Notice(text: "Signed out. Your guest history stays on this iPhone.")
+        await fetchImports()
+    }
+
+    func updateEmail(_ email: String) async throws {
+        guard let account else { return }
+        let current = epoch
+        do {
+            let body = try JSONEncoder().encode(["email": Self.trimmed(email)])
+            let request = try await api.request("auth/email", method: "PATCH", body: body, account: account.id)
+            let answer: SessionResponse = try await api.json(request)
+            guard current == epoch else { return }
+            self.account = answer.user
+        } catch let error as APIError where error.sessionEnded {
+            if current == epoch { await sessionEnded(error) }
+            throw error
+        }
+    }
+
+    // A new password ends every older session. The answer carries this
+    // phone's new one, which replaces the cookie at once.
+    func changePassword(_ password: String) async throws {
+        guard let account else { return }
+        _ = await writer?.value
+        let current = epoch
+        do {
+            let body = try JSONEncoder().encode(["password": password])
+            let request = try await api.request("auth/password", method: "POST", body: body, account: account.id)
+            let (bytes, response) = try await api.send(request)
+            let session = try JSONDecoder().decode(SessionResponse.self, from: bytes)
+            guard current == epoch else { return }
+            await api.jar.accept(response)
+            self.account = session.user
+            revision = nil
+        } catch let error as APIError where error.sessionEnded {
+            if current == epoch { await sessionEnded(error) }
+            throw error
+        }
+    }
+
+    // Needs the current password. The guest library on this phone is kept.
+    func deleteAccount(password: String) async throws {
+        guard let account else { return }
+        _ = await writer?.value
+        let current = epoch
+        do {
+            let body = try JSONEncoder().encode(["password": password])
+            let request = try await api.request("auth/delete", method: "POST", body: body, account: account.id)
+            try await api.send(request)
+        } catch let error as APIError where error.sessionEnded {
+            if current == epoch { await sessionEnded(error) }
+            throw error
+        }
+        guard current == epoch else { return }
+        defaults?.removeObject(forKey: choiceKey(account.id))
+        await leave()
+        notice = Notice(text: "Account deleted. Your guest history stays on this iPhone.")
+        await fetchImports()
+    }
+
+    private static func trimmed(_ text: String) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func authenticate(_ path: String, fields: [String: String]) async throws {
+        let body = try JSONEncoder().encode(fields)
+        let request = try await api.request(path, method: "POST", body: body)
+        let (bytes, response) = try await api.send(request, accept: [200, 201])
+        let session = try JSONDecoder().decode(SessionResponse.self, from: bytes)
+        await api.jar.accept(response)
+        guard await api.jar.header() != nil else {
+            throw APIError(status: 0, code: "no_session", message: "Sign in did not finish. Try again.")
+        }
+        await enter(session.user)
+    }
+
+    private func enter(_ user: Account) async {
+        epoch += 1
+        let current = epoch
+        account = user
+        revision = nil
+        data = LibraryData()
+        imports = []
+        importsFailed = false
+        busyImports = []
+        undo = nil
+        notice = nil
+        guestOffer = false
+        await refreshLibrary()
+        guard current == epoch else { return }
+        await linkImports()
+        await fetchImports()
+        guard current == epoch else { return }
+        guestOffer = !guest.isEmpty && defaults?.string(forKey: choiceKey(user.id)) != guestSignature
+    }
+
+    // Forgets the account on this phone: the cookie, the identity, its library
+    // and its Drive list. The guest library is untouched.
+    private func leave() async {
+        epoch += 1
+        await api.jar.clear()
+        account = nil
+        revision = nil
+        data = guest
+        imports = []
+        importsFailed = false
+        busyImports = []
+        guestOffer = false
+        undo = nil
+        syncing = false
+    }
+
+    private func sessionEnded(_ error: APIError) async {
+        await leave()
+        notice = Notice(text: error.status == 409
+            ? "The account changed on another device. Sign in again to sync."
+            : "Your session ended. Sign in to sync again.", error: true)
+    }
+
+    // MARK: Guest history and the account
+
+    private var guestSignature: String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return Self.digest((try? encoder.encode(guest)) ?? Data())
+    }
+    private func choiceKey(_ id: String) -> String { "guestChoice." + String(Self.digest(Data(id.utf8)).prefix(24)) }
+    private static func digest(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func keepGuestSeparate() {
+        guard let account else { return }
+        defaults?.set(guestSignature, forKey: choiceKey(account.id))
+        guestOffer = false
+        notice = Notice(text: "Using your account library. Your guest history stays on this iPhone.")
+    }
+
+    // Adds what the account does not have yet. Nothing in the account is replaced.
+    func addGuestToAccount() async {
+        guard let account else { return }
+        var changes: [LibraryChange] = []
+        for stack in Stack.allCases {
+            let present = Set(data[stack].map { stack.key($0) })
+            let room = max(stack.limit - data[stack].count, 0)
+            let missing = guest[stack].filter { !present.contains(stack.key($0)) }.prefix(room)
+            changes += missing.reversed().map { LibraryChange(collection: stack, key: stack.key($0), entry: $0) }
+        }
+        let added = await commit(changes)
+        guard added, self.account?.id == account.id else { return }
+        defaults?.set(guestSignature, forKey: choiceKey(account.id))
+        guestOffer = false
+        notice = Notice(text: "Device history added to your account.")
+    }
+
+    // MARK: Drive
+
+    private var deviceHeaders: [String: String] {
+        device.map { ["X-FilmDeck-Device": $0.uuidString.lowercased()] } ?? [:]
+    }
+
+    private func ensureDevice() {
+        guard device == nil else { return }
+        let fresh = UUID()
+        device = fresh
+        defaults?.set(fresh.uuidString, forKey: deviceKey)
+    }
+
+    func fetchImports() async {
+        guard account != nil || device != nil else {
+            imports = []
+            importsFailed = false
+            return
+        }
+        let current = epoch
+        do {
+            let list: ImportList = try await api.json(api.request("my-imports", account: account?.id, extra: deviceHeaders))
+            guard current == epoch else { return }
+            imports = list.imports
+            importsFailed = false
+        } catch let error as APIError where error.sessionEnded && account != nil {
+            if current == epoch { await sessionEnded(error) }
+        } catch {
+            if current == epoch, !Task.isCancelled { importsFailed = true }
+        }
+    }
+
+    private func linkImports() async {
+        guard let account, device != nil else { return }
+        if let request = try? await api.request("my-imports/link", method: "POST", account: account.id, extra: deviceHeaders) {
+            _ = try? await api.send(request)
+        }
+    }
+
+    func driveItem(for item: Selection) -> DriveItem? {
+        guard let key = item.importKey else { return nil }
+        return imports.first { $0.mediaKey == key }
+    }
+
+    func requestImport(_ item: Selection) async -> DriveOutcome {
+        guard let key = item.importKey else { return .unavailable("Specials cannot be saved to Drive.") }
+        return await requestImport(key: key)
+    }
+
+    func requestImport(key: String) async -> DriveOutcome {
+        ensureDevice()
+        let current = epoch
+        busyImports.insert(key)
+        defer { busyImports.remove(key) }
+        do {
+            let path = "import-queue/" + key
+            let status: QueueStatus = try await api.json(api.request(path, account: account?.id, extra: deviceHeaders))
+            guard current == epoch else { return .failed("Your account changed. Try again.") }
+            if status.job?.status == "ready" {
+                await fetchImports()
+                return .ready
+            }
+            if status.eligible == false { return .unavailable("This title cannot be saved to Drive.") }
+            let body = Data((status.torrent == true ? #"{"transport":"torrent"}"# : "{}").utf8)
+            let post = try await api.request(path, method: "POST", body: body, account: account?.id, extra: deviceHeaders)
+            try await api.send(post, accept: [200, 201, 202])
+            await fetchImports()
+            return .queued
+        } catch let error as APIError {
+            if error.sessionEnded, account != nil, current == epoch {
+                await sessionEnded(error)
+                return .failed("Your session ended. Sign in and try again.")
+            }
+            return .failed(error.summary)
+        } catch {
+            return .failed("Drive is unavailable. Check your connection and try again.")
+        }
+    }
+
+    func cancelImport(_ item: DriveItem) async {
+        guard item.canCancel, let generation = item.generation else { return }
+        await settle(item, path: "my-imports/cancel",
+                     body: ["imdb": item.mediaKey, "generation": generation],
+                     done: "Request cancelled.", stale: "That request already changed.")
+    }
+
+    func dismissImport(_ item: DriveItem) async {
+        guard item.canDismiss, let generation = item.generation, let failedAt = item.updatedAt else { return }
+        await settle(item, path: "my-imports/ack",
+                     body: ["imdb": item.mediaKey, "failedAt": failedAt, "generation": generation],
+                     done: nil, stale: "That request already changed.")
+    }
+
+    func retryImport(_ item: DriveItem) async {
+        switch await requestImport(key: item.mediaKey) {
+        case .queued: notice = Notice(text: "Trying \(item.title) again.")
+        case .ready: notice = Notice(text: "\(item.title) is ready in Drive.")
+        case .unavailable(let text), .failed(let text): notice = Notice(text: text, error: true)
+        }
+    }
+
+    private func settle(_ item: DriveItem, path: String, body: [String: Any], done: String?, stale: String) async {
+        guard !busyImports.contains(item.mediaKey) else { return }
+        let current = epoch
+        busyImports.insert(item.mediaKey)
+        defer { busyImports.remove(item.mediaKey) }
+        do {
+            let bytes = try JSONSerialization.data(withJSONObject: body)
+            let request = try await api.request(path, method: "POST", body: bytes, account: account?.id, extra: deviceHeaders)
+            let receipt: Receipt = try await api.json(request)
+            guard current == epoch else { return }
+            if receipt.cancelled == true || receipt.acknowledged == true {
+                imports.removeAll { $0.mediaKey == item.mediaKey }
+                if let done { notice = Notice(text: done) }
+            } else {
+                notice = Notice(text: stale, error: true)
+            }
+        } catch let error as APIError {
+            guard current == epoch else { return }
+            if error.sessionEnded, account != nil {
+                await sessionEnded(error)
+                return
+            }
+            notice = Notice(text: error.summary, error: true)
+        } catch {
+            if current == epoch { notice = Notice(text: "Drive is unavailable. Try again.", error: true) }
+        }
+        // The list is the source of truth, also after a stale answer.
+        if current == epoch { await fetchImports() }
     }
 }
