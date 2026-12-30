@@ -24,10 +24,43 @@ private struct VideoSurface: UIViewRepresentable {
     }
 }
 
+// Shows the outside source's page. Every load has its own page, and the one
+// on screen is always the one that is live: a new page takes the old one's
+// place here, and the old one is taken off the screen.
 private struct WebSurface: UIViewRepresentable {
     let view: WKWebView
-    func makeUIView(context: Context) -> WKWebView { view }
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    final class Host: UIView {
+        private weak var shown: WKWebView?
+
+        func show(_ page: WKWebView) {
+            if shown === page, page.superview === self { return }
+            if let shown, shown !== page, shown.superview === self { shown.removeFromSuperview() }
+            page.translatesAutoresizingMaskIntoConstraints = true
+            page.frame = bounds
+            addSubview(page)
+            shown = page
+            setNeedsLayout()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            if let shown, shown.superview === self, shown.frame != bounds { shown.frame = bounds }
+        }
+    }
+
+    func makeUIView(context: Context) -> Host {
+        let host = Host()
+        host.backgroundColor = .black
+        host.clipsToBounds = true
+        host.isUserInteractionEnabled = false
+        host.show(view)
+        return host
+    }
+
+    func updateUIView(_ host: Host, context: Context) {
+        host.show(view)
+    }
 }
 
 // The one player. FilmDeck's own media plays through AVFoundation. Outside
@@ -90,6 +123,14 @@ struct PlayerView: View {
                         .accessibilityIdentifier("player-repeats")
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                         .allowsHitTesting(false)
+                    // And every load of the outside source, with how each ended.
+                    Color.clear
+                        .frame(width: 1, height: 1)
+                        .accessibilityElement()
+                        .accessibilityLabel(model.trail)
+                        .accessibilityIdentifier("player-attempts")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                        .allowsHitTesting(false)
                 }
             } else {
                 ProgressView().tint(Palette.onArt)
@@ -105,7 +146,16 @@ struct PlayerView: View {
             guard model == nil else { return }
             let fresh = PlayerModel(item: item, library: deck.library, store: deck.store, simulated: deck.mode == .fixture)
             #if DEBUG
-            if deck.mode == .fixture, ProcessInfo.processInfo.arguments.contains("--player-down") { fresh.stumbles = 1 }
+            if deck.mode == .fixture {
+                let arguments = ProcessInfo.processInfo.arguments
+                if arguments.contains("--player-down") { fresh.stumbles = 1 }
+                // A scripted outside source: each load follows the next step.
+                if let steps = OutsideStage.steps(in: arguments) {
+                    let stage = OutsideStage(steps)
+                    fresh.pace = .quick
+                    fresh.stage = { url, server, start in stage.surface(url, server, start) }
+                }
+            }
             #endif
             model = fresh
             await fresh.start()
@@ -120,7 +170,7 @@ struct PlayerView: View {
             if new != .playing { chrome = true } else { touched += 1 }
         }
         .onChange(of: scene) { _, new in
-            if new != .active { model?.background() }
+            if new == .active { model?.foreground() } else { model?.background() }
         }
         .onDisappear { model?.close() }
     }
@@ -139,23 +189,34 @@ struct PlayerView: View {
         case .native:
             if let player = model.player { VideoSurface(player: player) }
         case .web:
-            if let web = model.web {
-                GeometryReader { box in
-                    let frame = Playback.picture(in: box.size)
-                    WebSurface(view: web.view)
-                        .frame(width: frame.width, height: frame.height)
-                        .position(x: box.size.width / 2, y: box.size.height / 2)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                    if deck.mode != .normal {
-                        // Test runs can read the shape the picture was given.
-                        Color.clear
-                            .frame(width: 1, height: 1)
-                            .accessibilityElement()
-                            .accessibilityLabel("\(Int(frame.width)) by \(Int(frame.height))")
-                            .accessibilityIdentifier("player-surface")
-                            .allowsHitTesting(false)
+            GeometryReader { box in
+                let frame = Playback.picture(in: box.size)
+                Group {
+                    if let page = model.picture {
+                        // The identity is the page itself, so a new load is
+                        // never drawn through the last load's view.
+                        WebSurface(view: page).id(ObjectIdentifier(page))
+                    } else if deck.mode == .fixture, model.surface != nil {
+                        // A scripted source has no page. Its picture is the title's art.
+                        Art(url: item.film.backdrop, fallback: item.film.artwork(width: 720))
+                            .overlay(Color.black.opacity(0.25))
+                            .clipped()
+                    } else {
+                        Color.black
                     }
+                }
+                .frame(width: frame.width, height: frame.height)
+                .position(x: box.size.width / 2, y: box.size.height / 2)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                if deck.mode != .normal {
+                    // Test runs can read the shape the picture was given.
+                    Color.clear
+                        .frame(width: 1, height: 1)
+                        .accessibilityElement()
+                        .accessibilityLabel("\(Int(frame.width)) by \(Int(frame.height))")
+                        .accessibilityIdentifier("player-surface")
+                        .allowsHitTesting(false)
                 }
             }
         case .simulated:
@@ -406,8 +467,8 @@ struct PlayerView: View {
                     Button("Try again") { model.retry() }
                         .buttonStyle(LampButtonStyle())
                         .accessibilityIdentifier("player-retry")
-                    if model.kind == .web {
-                        Button("Other server") { model.tryNextServer() }
+                    if model.canSwitch {
+                        Button("Other server") { model.otherServer() }
                             .buttonStyle(QuietButtonStyle())
                             .accessibilityIdentifier("player-other-server")
                     }

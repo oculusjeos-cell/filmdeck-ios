@@ -11,14 +11,136 @@ struct PlayConfig: Decodable {
     var loadToken: String?
 }
 
+// The outside source keeps two real files for a title, Nebula and Aurora.
+// Automatic leaves the pick to FilmDeck, which starts on Nebula unless it
+// has moved that title for its language or identity.
 enum WebServer: String, CaseIterable, Identifiable {
-    case auto, nebula, aurora, orbit, wave
+    case auto, nebula, aurora
     var id: String { rawValue }
     var label: String { self == .auto ? "Automatic" : rawValue.capitalized }
-    var next: WebServer {
-        let all = Self.allCases
-        return all[((all.firstIndex(of: self) ?? 0) + 1) % all.count]
+
+    // The file this choice asks for.
+    var file: WebServer { self == .aurora ? .aurora : .nebula }
+
+    // The file behind a server name the page reports. Orbit and Wave are
+    // names the source accepts and answers with Nebula's file.
+    static func file(named name: String) -> WebServer? {
+        switch name {
+        case "aurora": return .aurora
+        case "nebula", "orbit", "wave": return .nebula
+        default: return nil
+        }
     }
+}
+
+// One load of the outside source: what was asked for, the file the page said
+// it used, and how the load ended if it failed.
+struct Attempt: Equatable {
+    let server: WebServer
+    var picked = false
+    var file: String?
+    var reason: String?
+    var remote = false
+
+    var words: String {
+        var text = (picked ? "picked " : "") + server.rawValue
+        if let file { text += "=" + file }
+        if let reason { text += (remote ? " remote " : " local ") + reason }
+        return text
+    }
+}
+
+// What the player does by itself when the outside source fails. A start makes
+// at most three loads and never asks the same file twice for the same reason,
+// so it cannot loop: the page gets one fresh load when it never reached this
+// phone or only ran out of time, and the other real file gets one load. A
+// language or identity ruling is final. When nothing is left the viewer chooses.
+struct Recovery: Equatable {
+    enum Remedy: Equatable { case reload, change, settled }
+
+    static let limit = 3
+    private(set) var loads = 0
+    private(set) var tried: Set<WebServer> = []
+    private(set) var reloaded = false
+
+    static func remedy(for reason: String) -> Remedy {
+        switch reason {
+        case "wrong-language", "source-identity-mismatch", "not-in-library", "special":
+            // FilmDeck ruled on this title. Another server is not a way around it.
+            return .settled
+        case "no-response":
+            return .reload
+        default:
+            // "page-" failures mean FilmDeck's own page did not load or stopped here.
+            return reason.hasPrefix("page-") ? .reload : .change
+        }
+    }
+
+    // Failures that say the load ran out of time, not that the file is bad.
+    static func passing(_ reason: String) -> Bool {
+        ["no-progress", "silent", "source-down", "unknown"].contains(reason)
+    }
+
+    // The choice that asks for the other real file. Nil when FilmDeck itself
+    // moved an automatic start off the usual file: that is its ruling.
+    static func other(than server: WebServer, playing: WebServer?) -> WebServer? {
+        if server == .auto, playing == .aurora { return nil }
+        return (playing ?? server.file) == .aurora ? .auto : .aurora
+    }
+
+    // What "Other server" asks for: the file that is not the current one, and
+    // never the same request again.
+    static func manual(after server: WebServer, playing: WebServer?) -> WebServer {
+        let wanted: WebServer
+        if (playing ?? server.file) == .aurora {
+            wanted = server == .auto ? .nebula : .auto
+        } else {
+            wanted = .aurora
+        }
+        if wanted != server { return wanted }
+        return server == .aurora ? .auto : .aurora
+    }
+
+    mutating func began(_ server: WebServer) {
+        loads += 1
+        tried.insert(server.file)
+    }
+
+    mutating func heard(_ name: String) {
+        if let file = WebServer.file(named: name) { tried.insert(file) }
+    }
+
+    // The server to load next, or nil when the viewer has to choose.
+    mutating func next(after reason: String, on server: WebServer, playing: WebServer?) -> WebServer? {
+        guard loads < Self.limit else { return nil }
+        let remedy = Self.remedy(for: reason)
+        if remedy == .settled { return nil }
+        if remedy == .reload, !reloaded {
+            reloaded = true
+            return server
+        }
+        if let other = Self.other(than: server, playing: playing), !tried.contains(other.file) { return other }
+        if Self.passing(reason), !reloaded {
+            reloaded = true
+            return server
+        }
+        return nil
+    }
+}
+
+// How long the outside source gets. The page gives a silent source 22 seconds
+// and may load it again inside that window, so the start bound leaves that
+// window whole plus the time the page needs to get here.
+struct Pace: Equatable {
+    var start = 35.0
+    // A playing picture that has stopped moving for this long is replaced.
+    var stall = 25.0
+    // And shows as buffering after this long.
+    var buffer = 6.0
+
+    static let live = Pace()
+    // Scripted test runs do not wait on a real page.
+    static let quick = Pace(start: 4, stall: 4, buffer: 1.5)
 }
 
 struct CaptionTrack: Decodable, Identifiable, Equatable {
@@ -103,7 +225,8 @@ enum ShellEvent: Equatable {
                           paused: flag("paused"), muted: flag("muted"))
         case "filmdeck-playback-state": return .playback(paused: flag("paused"))
         case "filmdeck-outside-server":
-            guard let name = body["server"] as? String, !name.isEmpty, name.count <= 32 else { return nil }
+            guard let name = body["server"] as? String,
+                  name.range(of: #"^[a-z]{2,12}\z"#, options: .regularExpression) != nil else { return nil }
             return .server(name)
         default: return nil
         }
@@ -114,7 +237,6 @@ enum ShellEvent: Equatable {
         case "source-down", "no-stream", "not-in-library": return "This title is not available right now."
         case "wrong-language": return "This source has the wrong language."
         case "runtime-mismatch", "source-identity-mismatch": return "This source did not match the title."
-        case "silent": return "This source has no sound."
         default: return "This source stopped responding."
         }
     }
@@ -245,11 +367,28 @@ enum Playback {
     }
 }
 
+// What the player needs from one load of the outside source. The real one is
+// a locked web view. Test runs use one that follows a script.
+@MainActor
+protocol OutsideSurface: AnyObject {
+    var onEvent: ((ShellEvent) -> Void)? { get set }
+    // A failure the page could not report itself, and whether it was remote.
+    var onFailure: ((String, Bool) -> Void)? { get set }
+    // FilmDeck's page reached this phone.
+    var arrived: Bool { get }
+    func tap()
+    func command(_ name: String, time: Double?, value: Any?)
+    // Stops the sound at once.
+    func hush()
+    // After this the surface says and does nothing more.
+    func teardown()
+}
+
 // FilmDeck's video-only page in a locked web view. It shows the picture and
 // nothing else. Touches never reach it, popups never open, and its script
 // bridge lives in a separate world the provider frame cannot see.
 @MainActor
-final class WebPlayer: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+final class WebPlayer: NSObject, OutsideSurface, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     let view: WKWebView
     private let initial: URL
     private let token: String
@@ -257,6 +396,7 @@ final class WebPlayer: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMes
     private let world: WKContentWorld
     private var admitted = false
     private var attached = false
+    private(set) var arrived = false
     var onEvent: ((ShellEvent) -> Void)?
     var onFailure: ((String, Bool) -> Void)?
 
@@ -314,6 +454,11 @@ final class WebPlayer: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMes
         view.navigationDelegate = nil
         view.uiDelegate = nil
         view.loadHTMLString("", baseURL: nil)
+        view.removeFromSuperview()
+    }
+
+    func hush() {
+        view.pauseAllMediaPlayback(completionHandler: nil)
     }
 
     // Before the source is confirmed the page only accepts its own tap target.
@@ -321,7 +466,7 @@ final class WebPlayer: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMes
         view.evaluateJavaScript("var c = document.getElementById('controls'); if (c) c.click();", completionHandler: nil)
     }
 
-    func command(_ name: String, time: Double? = nil, value: Any? = nil) {
+    func command(_ name: String, time: Double?, value: Any?) {
         var payload: [String: Any] = [
             "type": "filmdeck-outside-command", "loadToken": token, "mediaKey": mediaKey, "command": name
         ]
@@ -338,7 +483,13 @@ final class WebPlayer: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMes
               let text = message.body as? String, text.utf8.count <= 4096,
               let body = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
               let event = ShellEvent.parse(body, token: token, mediaKey: mediaKey) else { return }
+        arrived = true
         onEvent?(event)
+    }
+
+    // The first bytes of FilmDeck's page are here. Its frame may still be loading.
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        arrived = true
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
@@ -401,9 +552,14 @@ final class PlayerModel {
     private(set) var tracks: [CaptionTrack] = []
     private(set) var caption: CaptionTrack?
     private(set) var captionText: String?
+    // The outside server being loaded or played now.
     private(set) var server = WebServer.auto
+    // The file the page says it is playing.
+    private(set) var source: String?
+    // Every load of the outside source so far, oldest first.
+    private(set) var attempts: [Attempt] = []
     private(set) var player: AVPlayer?
-    private(set) var web: WebPlayer?
+    private(set) var surface: (any OutsideSurface)?
 
     private let library: Library
     private let store: WKWebsiteDataStore
@@ -430,7 +586,9 @@ final class PlayerModel {
     @ObservationIgnored private var observations: [NSKeyValueObservation] = []
     @ObservationIgnored private var watchdog: Task<Void, Never>?
     @ObservationIgnored private var stallGuard: Task<Void, Never>?
-    // Each start gets a number. Work from an older start, or after close, is dropped.
+    @ObservationIgnored private var pulse: Task<Void, Never>?
+    // Each start and each load gets a number. Work from an older one, or
+    // after close, is dropped.
     @ObservationIgnored private var run = 0
     @ObservationIgnored private var closed = false
     @ObservationIgnored private var ticker: Task<Void, Never>?
@@ -439,8 +597,21 @@ final class PlayerModel {
     // Fetches FilmDeck's own Drive media for the native player. Kept here
     // because the asset does not keep it.
     @ObservationIgnored private var loader: DriveLoader?
+    // The server the viewer asked for. Recovery may load another one.
+    @ObservationIgnored private var choice = WebServer.auto
+    @ObservationIgnored private var plan = Recovery()
+    // Where the current load was asked to start.
+    @ObservationIgnored private var anchor = 0.0
+    @ObservationIgnored private var lastTime = -1.0
+    @ObservationIgnored private var lastMove = ContinuousClock.now
+    // Another app or the lock screen is in front.
+    @ObservationIgnored private var away = false
     // Test runs can make the first start fail, to show the failure screen.
     @ObservationIgnored var stumbles = 0
+    @ObservationIgnored var pace = Pace.live
+    // Test runs can stand in for the outside source. FilmDeck's own media is
+    // not asked for then.
+    @ObservationIgnored var stage: (@MainActor (URL, WebServer, Double) -> any OutsideSurface)?
 
     init(item: Selection, library: Library, store: WKWebsiteDataStore, simulated: Bool) {
         self.item = item
@@ -460,12 +631,26 @@ final class PlayerModel {
         }
     }
 
+    // One line for tests: every load of the outside source and how it ended.
+    var trail: String {
+        attempts.isEmpty ? "none" : attempts.map(\.words).joined(separator: " > ")
+    }
+
     var failureWords: String? {
         guard case .failed(let reason, let remote) = phase else { return nil }
         if reason == "special" { return "This special is not available to play." }
         if reason.hasPrefix("page-load") { return "Check your connection and try again." }
         return remote ? ShellEvent.words(for: reason) : "The player did not start. Try again."
     }
+
+    // The failure screen can offer the other server.
+    var canSwitch: Bool {
+        guard kind == .web, case .failed(let reason, _) = phase else { return false }
+        return reason != "special"
+    }
+
+    // The real outside source's page, when there is one to show.
+    var picture: WKWebView? { (surface as? WebPlayer)?.view }
 
     // What a report from this player says: the exact title or episode, where
     // the picture came from and what the player was doing. Never an address.
@@ -478,7 +663,11 @@ final class PlayerModel {
         case .failed(let reason, let remote):
             facts.append("state=failed " + (remote ? "remote" : "local") + " " + Report.code(reason))
         }
-        if kind == .web { facts.append("server=" + server.rawValue) }
+        if kind == .web {
+            facts.append("server=" + server.rawValue)
+            if let source { facts.append("file=" + Report.code(source)) }
+            facts.append("loads=\(attempts.count)")
+        }
         if let directFailure { facts.append("direct=" + Report.code(directFailure)) }
         facts.append("position=\(Int(elapsed))s")
         let provider: String?
@@ -497,47 +686,54 @@ final class PlayerModel {
 
     // MARK: Start
 
+    // FilmDeck's own media comes first and plays in the native player. The
+    // outside source is only asked when there is none or it cannot play.
     func start() async {
         guard !closed else { return }
+        // A second start keeps the spot the picture had reached.
+        let kept = run > 0 ? spot : 0
         reset()
         run += 1
         let mine = run
         phase = .loading
         token = Playback.token()
-        let resume = library.position(item) ?? 0
+        let resume = kept > 0 ? kept : (library.position(item) ?? 0)
         elapsed = resume
-        if simulated {
-            if stumbles > 0 {
-                stumbles -= 1
-                kind = .simulated
-                phase = .failed(reason: "source-down", remote: true)
-                return
-            }
-            startSimulated(resume)
-            return
-        }
-        if let url = Playback.direct(item, token: token) {
-            do {
-                var request = URLRequest(url: url)
-                request.timeoutInterval = 12
-                let config: PlayConfig = try await Site.send(request)
-                guard mine == run, !closed, !Task.isCancelled else { return }
-                if let media = Playback.media(config, for: item, token: token) {
-                    var session: String?
-                    if MediaRange.needsSession(media) { session = await library.api.jar.header() }
-                    guard mine == run, !closed, !Task.isCancelled else { return }
-                    startNative(media, resume: resume, session: session)
+        anchor = resume
+        if stage == nil {
+            if simulated {
+                if stumbles > 0 {
+                    stumbles -= 1
+                    kind = .simulated
+                    phase = .failed(reason: "source-down", remote: true)
                     return
                 }
-                directFailure = "no-first-party-media"
-            } catch let error as APIError {
-                directFailure = error.failure ?? "status-\(error.status)"
-            } catch {
-                directFailure = "network"
+                startSimulated(resume)
+                return
+            }
+            if let url = Playback.direct(item, token: token) {
+                do {
+                    var request = URLRequest(url: url)
+                    request.timeoutInterval = 12
+                    let config: PlayConfig = try await Site.send(request)
+                    guard mine == run, !closed, !Task.isCancelled else { return }
+                    if let media = Playback.media(config, for: item, token: token) {
+                        var session: String?
+                        if MediaRange.needsSession(media) { session = await library.api.jar.header() }
+                        guard mine == run, !closed, !Task.isCancelled else { return }
+                        startNative(media, resume: resume, session: session)
+                        return
+                    }
+                    directFailure = "no-first-party-media"
+                } catch let error as APIError {
+                    directFailure = error.failure ?? "status-\(error.status)"
+                } catch {
+                    directFailure = "network"
+                }
             }
         }
         guard mine == run, !closed, !Task.isCancelled else { return }
-        startWeb(resume: resume)
+        begin(choice, from: resume, picked: false)
     }
 
     func retry() {
@@ -545,21 +741,37 @@ final class PlayerModel {
         Task { await start() }
     }
 
-    func tryNextServer() {
-        guard !closed else { return }
-        server = server.next
-        restartWeb(from: elapsed, because: nil)
+    // The viewer asks for the other real file.
+    func otherServer() {
+        guard !closed, kind == .web else { return }
+        let playing = source.flatMap { WebServer.file(named: $0) }
+        pick(Recovery.manual(after: server, playing: playing))
     }
 
-    // Moves to the outside source from the same spot.
-    private func restartWeb(from spot: Double, because reason: String?) {
+    func choose(_ next: WebServer) {
+        guard !closed, kind == .web, next != server else { return }
+        pick(next)
+    }
+
+    // The viewer's own pick starts a new plan from the same spot.
+    private func pick(_ next: WebServer) {
+        let from = spot
+        choice = next
+        begin(next, from: from, picked: true)
+    }
+
+    // Where the picture is, or where it was asked to start if it never moved.
+    private var spot: Double {
+        everPlayed ? elapsed : max(elapsed, anchor)
+    }
+
+    // FilmDeck's own media could not play. The outside source takes over
+    // from the same spot.
+    private func fallBack(because reason: String) {
         guard !closed else { return }
-        reset()
-        run += 1
-        if let reason { directFailure = reason }
-        phase = .loading
-        token = Playback.token()
-        startWeb(resume: spot)
+        let from = spot
+        directFailure = reason
+        begin(choice, from: from, picked: false)
     }
 
     // Loading always ends: the first picture must arrive in time, or the
@@ -572,14 +784,18 @@ final class PlayerModel {
             try? await Task.sleep(for: .seconds(seconds))
             guard !Task.isCancelled, let self, mine == self.run, !self.closed, self.phase == .loading else { return }
             if self.kind == .native {
-                self.restartWeb(from: self.elapsed, because: self.loader?.failure ?? "native-start-timeout")
+                self.fallBack(because: self.loader?.failure ?? "native-start-timeout")
+            } else if self.surface?.arrived == true {
+                // The page had its whole window here and no picture came.
+                self.fail("no-progress", remote: true)
             } else {
-                self.fail(self.confirmed ? "no-progress" : "no-response", remote: false)
+                // FilmDeck's page never reached this phone.
+                self.fail("no-response", remote: false)
             }
         }
     }
 
-    // A picture that stops and stays stopped also ends.
+    // A native picture that stops and stays stopped moves to the outside source.
     private func armStallGuard() {
         guard stallGuard == nil else { return }
         let mine = run
@@ -587,12 +803,8 @@ final class PlayerModel {
             try? await Task.sleep(for: .seconds(40))
             guard !Task.isCancelled, let self, mine == self.run, !self.closed else { return }
             self.stallGuard = nil
-            guard self.buffering else { return }
-            if self.kind == .native {
-                self.restartWeb(from: self.elapsed, because: "native-stalled")
-            } else {
-                self.fail("stalled", remote: true)
-            }
+            guard self.buffering, self.kind == .native else { return }
+            self.fallBack(because: "native-stalled")
         }
     }
 
@@ -661,8 +873,7 @@ final class PlayerModel {
         guard kind == .native, let player, let media = player.currentItem else { return }
         if media.status == .failed || player.status == .failed {
             // Says which step failed: reading the file, or playing what was read.
-            let why = loader?.failure ?? Playback.failureCode(media.error ?? player.error)
-            restartWeb(from: elapsed, because: why)
+            fallBack(because: loader?.failure ?? Playback.failureCode(media.error ?? player.error))
             return
         }
         let length = media.duration.seconds
@@ -690,33 +901,98 @@ final class PlayerModel {
         }
     }
 
-    private func startWeb(resume: Double) {
-        guard let url = Playback.shell(item, token: token, resume: resume, server: server,
+    // MARK: Outside source
+
+    // The first load of a new plan.
+    private func begin(_ first: WebServer, from start: Double, picked: Bool) {
+        plan = Recovery()
+        load(first, from: start, picked: picked)
+    }
+
+    // One load of the outside source. Every load gets its own surface, token
+    // and number, so nothing from an earlier load can reach this one.
+    private func load(_ next: WebServer, from start: Double, picked: Bool = false) {
+        guard !closed else { return }
+        reset()
+        run += 1
+        let mine = run
+        token = Playback.token()
+        server = next
+        anchor = start
+        elapsed = start
+        kind = .web
+        phase = .loading
+        guard let url = Playback.shell(item, token: token, resume: start, server: next,
                                        caption: caption?.tag, muted: muted) else {
-            kind = .web
             phase = .failed(reason: "special", remote: true)
             return
         }
-        kind = .web
-        confirmed = false
-        let surface = WebPlayer(url: url, token: token, mediaKey: item.id, store: store)
-        surface.onEvent = { [weak self] event in self?.handle(event) }
-        surface.onFailure = { [weak self] reason, remote in self?.fail(reason, remote: remote) }
-        web = surface
-        loadTracks()
-        // The page reports its own source failures. Still loading after this
-        // long means the picture never started on this phone.
-        armWatchdog(seconds: 75)
+        plan.began(next)
+        attempts.append(Attempt(server: next, picked: picked))
+        if attempts.count > 12 { attempts.removeFirst(attempts.count - 12) }
+        let fresh: any OutsideSurface
+        if let stage {
+            fresh = stage(url, next, start)
+        } else {
+            fresh = WebPlayer(url: url, token: token, mediaKey: item.id, store: store)
+        }
+        fresh.onEvent = { [weak self] event in
+            guard let self, mine == self.run else { return }
+            self.handle(event)
+        }
+        fresh.onFailure = { [weak self] reason, remote in
+            guard let self, mine == self.run else { return }
+            self.fail(reason, remote: remote)
+        }
+        surface = fresh
+        if stage == nil { loadTracks() }
+        armWatchdog(seconds: pace.start)
+        armPulse()
+    }
+
+    // Watches a playing outside source. The page stops checking for stalls
+    // once it has reported itself good, so the player does: a picture that
+    // stops moving shows as buffering, and one that stays stopped is replaced.
+    // It never counts while the viewer has it paused or the app is behind.
+    private func armPulse() {
+        pulse?.cancel()
+        let mine = run
+        lastMove = ContinuousClock.now
+        pulse = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled, let self, mine == self.run, !self.closed, self.kind == .web else { return }
+                guard self.phase == .playing, self.wantsPlay, !self.held, !self.urged, !self.away else {
+                    self.lastMove = ContinuousClock.now
+                    if self.buffering, self.phase != .playing { self.buffering = false }
+                    continue
+                }
+                let still = ContinuousClock.now - self.lastMove
+                if still > .seconds(self.pace.stall) {
+                    self.fail("stalled", remote: true)
+                    return
+                }
+                if still > .seconds(self.pace.buffer) { self.buffering = true }
+            }
+        }
+    }
+
+    private func moved() {
+        lastMove = ContinuousClock.now
+        buffering = false
+    }
+
+    private func send(_ name: String, time: Double? = nil, value: Any? = nil) {
+        surface?.command(name, time: time, value: value)
     }
 
     func handle(_ event: ShellEvent) {
-        guard kind == .web else { return }
+        guard kind == .web, !closed else { return }
         if case .failed = phase { return }
         switch event {
         case .waiting:
             if everPlayed {
                 buffering = true
-                armStallGuard()
             } else {
                 phase = .loading
             }
@@ -731,14 +1007,12 @@ final class PlayerModel {
                 finish()
             } else if wantsPlay, time > 0 {
                 everPlayed = true
-                clearStall()
                 phase = .playing
             }
         case .state(let time, let length, let paused, let silent):
             confirmed = true
             update(time: time, length: length)
             muted = silent
-            clearStall()
             if paused {
                 holdTries = 0
                 if urged {
@@ -746,7 +1020,7 @@ final class PlayerModel {
                 } else if !everPlayed && wantsPlay && !nudged {
                     // The source is ready but did not start by itself. Ask once.
                     nudged = true
-                    web?.command("play")
+                    send("play")
                 } else {
                     wantsPlay = false
                     phase = .paused
@@ -770,8 +1044,10 @@ final class PlayerModel {
                 wantsPlay = true
                 phase = .playing
             }
-        case .server:
-            break
+        case .server(let name):
+            source = name
+            plan.heard(name)
+            if !attempts.isEmpty { attempts[attempts.count - 1].file = name }
         }
     }
 
@@ -780,20 +1056,56 @@ final class PlayerModel {
             duration = length
             if confirmed { seekable = true }
         }
+        // A fresh load reports zero until it has gone to the kept spot.
+        if !everPlayed, time + 2 < anchor { return }
+        if time != lastTime {
+            lastTime = time
+            moved()
+        }
         tick(time)
     }
 
+    // The outside source failed. While the viewer wants the picture, the plan
+    // picks the next load and it starts from the same spot. Otherwise, or
+    // when nothing is left to try, the failure shows with the viewer's choices.
     private func fail(_ reason: String, remote: Bool) {
         if case .failed = phase { return }
         guard !closed else { return }
         watchdog?.cancel()
         stallGuard?.cancel()
         stallGuard = nil
+        pulse?.cancel()
+        pulse = nil
         endUrge()
+        let from = spot
+        // Nothing starts again by itself once the viewer has paused. Before
+        // the first picture there is nothing to pause: a source that sat
+        // there paused never started, and that is still the player's to fix.
+        let wanted = !everPlayed || (wantsPlay && !held)
         held = false
+        buffering = false
         save(ended: false)
-        web?.view.pauseAllMediaPlayback(completionHandler: nil)
+        surface?.hush()
         player?.pause()
+        if kind == .web {
+            if !attempts.isEmpty {
+                attempts[attempts.count - 1].reason = reason
+                attempts[attempts.count - 1].remote = remote
+            }
+            let playing = source.flatMap { WebServer.file(named: $0) }
+            if wanted, let next = plan.next(after: reason, on: server, playing: playing) {
+                // The failed load is cut off now. The next one starts on a
+                // fresh turn, clear of the callback that reported this one.
+                run += 1
+                let mine = run
+                phase = .loading
+                Task { [weak self] in
+                    guard let self, mine == self.run, !self.closed else { return }
+                    self.load(next, from: from)
+                }
+                return
+            }
+        }
         phase = .failed(reason: reason, remote: remote)
     }
 
@@ -822,11 +1134,11 @@ final class PlayerModel {
                 held = true
                 holdTries = 1
                 lastHold = ContinuousClock.now
-                if confirmed { web?.command("pause") } else { web?.tap() }
+                if confirmed { send("pause") } else { surface?.tap() }
             } else if confirmed {
                 urge()
             } else {
-                web?.tap()
+                surface?.tap()
             }
             if pausing {
                 phase = .paused
@@ -855,7 +1167,7 @@ final class PlayerModel {
         holdTries += 1
         repeats += 1
         lastHold = ContinuousClock.now
-        web?.command("pause")
+        send("pause")
         return true
     }
 
@@ -863,7 +1175,6 @@ final class PlayerModel {
     // lost is sent again on a timer until the source starts.
     private func urge() {
         urged = true
-        web?.command("play")
         let mine = run
         urging = Task { [weak self] in
             var tries = 0
@@ -877,11 +1188,12 @@ final class PlayerModel {
                     if self.phase == .paused { self.wantsPlay = false }
                     return
                 }
-                self.web?.command("play")
+                self.send("play")
                 self.repeats += 1
                 tries += 1
             }
         }
+        send("play")
     }
 
     private func endUrge() {
@@ -892,18 +1204,20 @@ final class PlayerModel {
 
     func seek(to target: Double) {
         guard seekable, duration > 0, target.isFinite else { return }
-        let spot = min(max(target, 0), max(duration - 1, 0))
+        let goal = min(max(target, 0), max(duration - 1, 0))
         switch kind {
         case .native:
-            player?.seek(to: CMTime(seconds: spot, preferredTimescale: 600),
+            player?.seek(to: CMTime(seconds: goal, preferredTimescale: 600),
                          toleranceBefore: .zero, toleranceAfter: CMTime(seconds: 1, preferredTimescale: 600))
         case .web:
-            web?.command("seek", time: spot)
+            // The stall clock starts over: a jump takes a moment to play.
+            moved()
+            send("seek", time: goal)
         case .simulated, nil:
             break
         }
-        elapsed = spot
-        captionText = Captions.text(at: spot, in: cues)
+        elapsed = goal
+        captionText = Captions.text(at: goal, in: cues)
     }
 
     func skip(_ seconds: Double) { seek(to: elapsed + seconds) }
@@ -912,7 +1226,7 @@ final class PlayerModel {
         muted.toggle()
         player?.isMuted = muted
         if kind == .web {
-            if confirmed { web?.command("setMuted", value: muted) }
+            if confirmed { send("setMuted", value: muted) }
         }
     }
 
@@ -938,12 +1252,6 @@ final class PlayerModel {
         }
     }
 
-    func choose(_ choice: WebServer) {
-        guard kind == .web, choice != server else { return }
-        server = choice
-        restartWeb(from: elapsed, because: nil)
-    }
-
     // After this nothing starts again: late answers and timers are dropped.
     func close() {
         guard !closed else { return }
@@ -954,7 +1262,14 @@ final class PlayerModel {
     }
 
     func background() {
+        away = true
         save(ended: false)
+    }
+
+    // Back in front. Time spent behind does not count as a stall.
+    func foreground() {
+        away = false
+        lastMove = ContinuousClock.now
     }
 
     // MARK: Internals
@@ -1008,9 +1323,12 @@ final class PlayerModel {
         }
     }
 
+    // Ends whatever is playing or loading. The spot, the sound, the captions
+    // and the record of loads are kept for whatever starts next.
     private func reset() {
         watchdog?.cancel()
         stallGuard?.cancel()
+        pulse?.cancel()
         ticker?.cancel()
         captionLoad?.cancel()
         endUrge()
@@ -1019,6 +1337,7 @@ final class PlayerModel {
         lastHold = nil
         watchdog = nil
         stallGuard = nil
+        pulse = nil
         ticker = nil
         captionLoad = nil
         if let timeObserver { player?.removeTimeObserver(timeObserver) }
@@ -1032,8 +1351,9 @@ final class PlayerModel {
         player = nil
         loader?.cancel()
         loader = nil
-        web?.teardown()
-        web = nil
+        surface?.teardown()
+        surface = nil
+        source = nil
         kind = nil
         confirmed = false
         everPlayed = false
@@ -1041,5 +1361,6 @@ final class PlayerModel {
         buffering = false
         seekable = false
         wantsPlay = true
+        lastTime = -1
     }
 }

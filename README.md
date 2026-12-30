@@ -12,6 +12,8 @@ Each main page has one control in its top right: the profile button, a person ma
 
 FilmDeck's own media plays through AVFoundation. Outside sources play in a locked, video-only WebKit surface that shows no page, accepts no touches and cannot open links or popups. Both sit under one set of native glass controls: close, play and pause, 10 second jumps, scrubber, sound, subtitles, server choice and Report a problem. Drive media answers only bounded byte ranges, so the native player reads it through a loader that asks for small exact ranges, checks each answer, and slows down once a few minutes of film are loaded ahead. An outside source is always framed wider than tall, a centered 16:9 picture when the phone is upright, so it has no reason to ask for the phone to be turned. The account session is saved only in WebKit's cookie store and read from memory, so no request waits on WebKit. Live channels use AVKit for HLS. Save to Drive requests a cloud copy. It does not store a movie on the phone.
 
+FilmDeck's own media is always tried first. The outside source has two real files for a title, Nebula and Aurora, and Automatic leaves the pick to the service. When a load of the outside source fails, the player recovers by itself from the same spot, with no failure screen in between. A page that never reached the phone, or that stopped there, is loaded once more. A page that had its full window and gave no picture, a picture that stops moving for 25 seconds, and a file that does not match the title all move to the other real file. One start makes at most three loads and never asks the same file twice for the same reason, so it cannot loop. A wrong language or a wrong identity is the service's ruling and is final. Nothing loads again once the viewer has paused or closed the player. Every load has its own page, token and number, so a late message from an earlier load is dropped, and the page on screen is always the live one. When nothing is left to try, the failure shows with Try again, Other server and Report a problem.
+
 ## Appearance
 
 Profile offers exactly three monochrome looks: Midnight (pure black, the default), Dark (neutral charcoal) and Light. The choice is kept on the phone. There is no accent color. Red is used only for errors and the live badge. Controls that float over content, the tab bar and sheets use the system Liquid Glass. The tab bar shrinks while a page scrolls down. Sheets grow from the control that opened them, offer a compact and a tall size, and can be dragged away. Reduce Motion replaces the zoom with the plain system transition.
@@ -22,7 +24,7 @@ The player (also when playback fails), each title page and Profile can send a re
 
 ## Tests
 
-Unit tests in Tests cover the catalog, playback addresses, the library, accounts, Drive requests, reports and themes with a recorded transport. UI tests in UITests run the app with launch arguments:
+Unit tests in Tests cover the catalog, playback addresses, the outside source's recovery plan and the player recovering from scripted failures, the library, accounts, Drive requests, reports and themes with a recorded transport. UI tests in UITests run the app with launch arguments:
 
 | Argument | Effect |
 | --- | --- |
@@ -30,10 +32,11 @@ Unit tests in Tests cover the catalog, playback addresses, the library, accounts
 | `--seed-library`, `--signed-in`, `--drive` | Start with a guest library, a signed-in account, Drive requests |
 | `--offline`, `--accounts-down`, `--drive-down`, `--expire-session` | Service failures |
 | `--report-down`, `--player-down` | The first report, or the first playback start, fails |
+| `--player-outside=stuck,plays` | Play through a scripted outside source. Each load follows the next word: `plays`, `stuck`, `quiet`, `absent`, `stalls`, `wilts`, `dub` or `drops` |
 | `--theme-dark`, `--theme-light`, `--reduce-motion` | Start in a look, or with plain transitions |
 | `--ui-live` | The real service as a guest. Every change, including reports, is refused inside the app |
 
-FilmDeckUITests and FilmDeckLookTests use test data only. FilmDeckLookTests checks that every tab has the one profile button and nothing beside it, as a guest and signed in, and that its sheet closes by Done and by a drag; testProfileShrinksBackIntoItsButton does only that open and close, for watching the motion. FilmDeckLiveTests play real media and skip with a logged reason when a remote source is down. These arguments exist only in debug builds.
+FilmDeckUITests and FilmDeckLookTests use test data only. FilmDeckLookTests checks that every tab has the one profile button and nothing beside it, as a guest and signed in, and that its sheet closes by Done and by a drag; testProfileShrinksBackIntoItsButton does only that open and close, for watching the motion. FilmDeckUITests also plays through scripted outside sources that fail and then work: the player has to get to a moving picture by itself, keep its spot after a stall, stop at the viewer's choice when every load fails, and leave a paused or ruled out source alone. FilmDeckLiveTests play real media and never skip: Inception has to play in the native player and both episodes have to play, each with a moving clock. Every load is logged with where it failed, at the source or on the phone, and a run where the player could not recover by itself fails. These arguments exist only in debug builds.
 
 Streams, availability and account sync depend on the hosted service. This repository contains no movies or signing credentials.
 

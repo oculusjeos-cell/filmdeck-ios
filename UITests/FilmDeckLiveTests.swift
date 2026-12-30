@@ -2,16 +2,29 @@ import XCTest
 
 // Real media from the real service, as a guest. These runs cannot sign in,
 // save, import or send a report: every change is refused inside the app.
-// When a remote source fails, the state is captured and logged, never hidden.
+// Every title here has to play with a moving clock. A source that fails is
+// the player's to recover from by itself, and a run where it could not is a
+// failed run: nothing is skipped.
 final class FilmDeckLiveTests: DeckCase {
 
     override func setUp() {
         super.setUp()
-        // Real sources can take a while, and a failed one gets a second server.
+        // FilmDeck's own media is tried first, then up to three loads of the
+        // outside source, each with the page's full window.
         executionTimeAllowance = 600
     }
 
-    // Waits until the player is playing or has given up, and returns its state.
+    // Counts the failed loads by where they failed: at the source or the
+    // service (external), or on this phone (local).
+    private func blame(_ loads: String) -> String {
+        let each = loads.components(separatedBy: " > ")
+        let external = each.filter { $0.contains(" remote ") }.count
+        let local = each.filter { $0.contains(" local ") }.count
+        return "external failures: \(external), local failures: \(local)"
+    }
+
+    // Waits until the player is playing or has given up, and returns its
+    // state. Nothing is pressed here: any recovery in this time is the app's.
     private func settle(_ name: String, within seconds: TimeInterval) -> String {
         var seen: [String] = []
         _ = wait(seconds) {
@@ -19,28 +32,38 @@ final class FilmDeckLiveTests: DeckCase {
             if now != seen.last { seen.append(now) }
             return now.hasSuffix(" playing") || now.contains(" failed ")
         }
+        let loads = words("player-attempts")
         note(name + " states", seen.joined(separator: " > ") + " | direct: " + words("player-direct"))
+        note(name + " loads", loads + " | " + blame(loads))
         return playerState
     }
 
-    // A remote failure is captured, logged and given one other server.
-    private func recover(_ name: String, from state: String) throws -> String {
-        guard state.contains(" failed ") else { return state }
-        shot(name + " failed")
-        note(name + " failure", state + " | shown as: " + words("player-error"))
-        if state.contains(" failed local ") {
-            XCTFail("The player itself failed for \(name): \(state)")
-            return state
-        }
+    // The title has to play by itself. When the player gives up, the failure
+    // is logged load by load, one press of Other server is logged the same
+    // way to show whether the source was down for everyone, and the test
+    // fails either way: a viewer should not have had to press anything.
+    private func mustPlay(_ name: String) -> String {
+        let state = settle(name, within: 200)
+        shot(name + " first state")
+        if state.hasSuffix(" playing") { return state }
+        let loads = words("player-attempts")
+        note(name + " did not play", state + " | shown as: " + words("player-error") + " | loads: " + loads
+             + " | " + blame(loads))
+        var second = "not tried"
         let other = el("player-other-server")
-        if other.exists {
+        if state.contains(" failed "), other.exists {
             other.tap()
-            let next = settle(name + " other server", within: 90)
-            if next.hasSuffix(" playing") { return next }
-            shot(name + " failed on another server")
-            note(name + " second failure", next + " | shown as: " + words("player-error"))
+            // The press has to land before the next state is read.
+            _ = wait(5) { !self.playerState.contains(" failed ") }
+            second = settle(name + " after Other server", within: 150)
+            shot(name + " after Other server")
+            let all = words("player-attempts")
+            let mine = all.components(separatedBy: " > picked ").dropFirst().joined(separator: " > picked ")
+            note(name + " second try", second + " | shown as: " + words("player-error") + " | loads: picked " + mine
+                 + " | " + blame(mine))
         }
-        throw XCTSkip("The remote source did not play \(name): \(state)")
+        XCTFail("\(name) did not play by itself: \(state). Loads: \(loads). After Other server: \(second).")
+        return state
     }
 
     // Checks the controls every player shares: moving clock, pause, a jump
@@ -113,30 +136,24 @@ final class FilmDeckLiveTests: DeckCase {
     }
 
     // FilmDeck's own copy of Inception plays in the native player.
-    func testIsolatedGuestPlayback() throws {
+    func testIsolatedGuestPlayback() {
         launch(live: true)
         says("profile", "signed out")
         press("feature-tt1375666")
         says("detail-title", "Inception")
         press("play")
         says("player-title", "Inception")
-        var state = settle("Inception", within: 100)
-        shot("Inception first state")
-        state = try recover("Inception", from: state)
-        if !state.hasSuffix(" playing") {
-            shot("Inception never settled")
-            XCTFail("Inception neither played nor failed in time: \(state)")
+        let state = mustPlay("Inception")
+        guard state.hasSuffix(" playing") else { return }
+        if state != "native playing" {
+            // The outside source playing is not what this test is for.
+            let why = words("player-direct")
+            shot("Inception not in the native player")
+            XCTFail(why.hasPrefix("native-")
+                    ? "FilmDeck's own copy of Inception was offered but did not play: \(why)"
+                    : "FilmDeck's own copy of Inception was not offered (\(why)), so it played as \(state).")
             return
         }
-        if state.hasPrefix("web") {
-            let why = words("player-direct")
-            if why.hasPrefix("native-") {
-                XCTFail("FilmDeck's own copy of Inception was offered but did not play: \(why)")
-                return
-            }
-            throw XCTSkip("FilmDeck's own copy of Inception was not offered (\(why)), so the outside source played.")
-        }
-        XCTAssertEqual(state, "native playing")
         XCTAssertEqual(app.webViews.count, 0, "A web page is showing in the native player.")
         exercise("Inception", engine: "native")
         press("player-close")
@@ -154,16 +171,10 @@ final class FilmDeckLiveTests: DeckCase {
     }
 
     // Plays one exact episode and checks it in whichever player it lands in.
-    private func watchEpisode(_ name: String, heading: String) throws {
+    private func watchEpisode(_ name: String, heading: String) {
         says("player-title", heading)
-        var state = settle(name, within: 100)
-        shot(name + " first state")
-        state = try recover(name, from: state)
-        if !state.hasSuffix(" playing") {
-            shot(name + " never settled")
-            XCTFail("\(name) neither played nor failed in time: \(state)")
-            return
-        }
+        let state = mustPlay(name)
+        guard state.hasSuffix(" playing") else { return }
         let engine = String(state.dropLast(" playing".count))
         note(name + " engine", engine)
         exercise(name, engine: engine)
@@ -172,7 +183,7 @@ final class FilmDeckLiveTests: DeckCase {
     }
 
     // Breaking Bad season 2 episode 3 opens the exact episode.
-    func testEpisodeOpensExactPlayer() throws {
+    func testEpisodeOpensExactPlayer() {
         launch(live: true)
         press("category-tv")
         if el("feature-tt0903747").waitForExistence(timeout: 8) {
@@ -186,18 +197,18 @@ final class FilmDeckLiveTests: DeckCase {
         press(button("Season 2"), "Season 2")
         reach(el("episode-2-3"))
         press("episode-2-3")
-        try watchEpisode("Breaking Bad S2 E3", heading: "Breaking Bad \u{00B7} S2 E3")
+        watchEpisode("Breaking Bad S2 E3", heading: "Breaking Bad \u{00B7} S2 E3")
         shows(el("episode-2-3"), "Episode list after closing")
     }
 
     // King of the Hill has no copy of its own, so it plays from the outside source.
-    func testProtectedSourceEpisode() throws {
+    func testProtectedSourceEpisode() {
         launch(live: true)
         openFromSearch("King of the Hill", id: "tt0118375")
         says("detail-title", "King of the Hill")
         says("play", "S1 E1", within: 30)
         press("play")
-        try watchEpisode("King of the Hill S1 E1", heading: "King of the Hill \u{00B7} S1 E1")
+        watchEpisode("King of the Hill S1 E1", heading: "King of the Hill \u{00B7} S1 E1")
         shows(el("play"), "Details after closing")
     }
 

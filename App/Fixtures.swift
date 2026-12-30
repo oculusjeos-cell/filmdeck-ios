@@ -399,4 +399,163 @@ final class FixtureTransport: Transport, @unchecked Sendable {
         return try fail(404, "not_found", "This endpoint does not exist.")
     }
 }
+
+// What one load of the scripted outside source does.
+enum OutsideStep: String {
+    // Names its file and plays from the spot it was given.
+    case plays
+    // The page says no picture came in its window.
+    case stuck
+    // The page is here and never says anything.
+    case quiet
+    // The page never gets here.
+    case absent
+    // Plays for six seconds, then stops moving.
+    case stalls
+    // Plays, and fails a moment after it is paused.
+    case wilts
+    // The file is in the wrong language.
+    case dub
+    // The page stops on this phone.
+    case drops
+}
+
+// The outside source for scripted test runs. Each load takes the next step
+// of the script, and loads after the last step play.
+@MainActor
+final class OutsideStage {
+    private var steps: [OutsideStep]
+    private let beat: Duration
+    private(set) var made: [ScriptedSurface] = []
+
+    init(_ steps: [OutsideStep], beat: Duration = .milliseconds(500)) {
+        self.steps = steps
+        self.beat = beat
+    }
+
+    // The script in a flag such as --player-outside=stuck,plays.
+    static func steps(in arguments: [String]) -> [OutsideStep]? {
+        let flag = "--player-outside="
+        guard let found = arguments.first(where: { $0.hasPrefix(flag) }) else { return nil }
+        return found.dropFirst(flag.count).split(separator: ",").compactMap { OutsideStep(rawValue: String($0)) }
+    }
+
+    func surface(_ url: URL, _ server: WebServer, _ start: Double) -> any OutsideSurface {
+        let step = steps.isEmpty ? OutsideStep.plays : steps.removeFirst()
+        let fresh = ScriptedSurface(step: step, url: url, server: server, start: start, beat: beat)
+        made.append(fresh)
+        return fresh
+    }
+}
+
+// One scripted load. It speaks the same messages as FilmDeck's page, on a
+// later turn like the page does, and goes quiet once it is torn down.
+@MainActor
+final class ScriptedSurface: OutsideSurface {
+    var onEvent: ((ShellEvent) -> Void)?
+    var onFailure: ((String, Bool) -> Void)?
+    private(set) var arrived = false
+    private(set) var ended = false
+    private(set) var commands: [String] = []
+    let step: OutsideStep
+    let url: URL
+    let server: WebServer
+    private let length = 2_820.0
+    private let first: Double
+    private var time: Double
+    private var paused = false
+    private var muted: Bool
+    private var rest = 0
+    private var work: Task<Void, Never>?
+
+    init(step: OutsideStep, url: URL, server: WebServer, start: Double, beat: Duration) {
+        self.step = step
+        self.url = url
+        self.server = server
+        // Like the page, it resumes only from five seconds in.
+        first = start >= 5 ? start.rounded(.down) : 0
+        time = first
+        muted = url.absoluteString.contains("fd-muted=1")
+        work = Task { [weak self] in
+            var beats = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: beat)
+                guard !Task.isCancelled, let self, !self.ended else { return }
+                beats += 1
+                self.turn(beats)
+            }
+        }
+    }
+
+    private func turn(_ beat: Int) {
+        if step != .absent { arrived = true }
+        switch step {
+        case .absent, .quiet:
+            break
+        case .stuck:
+            if beat == 2 { onEvent?(.failed("no-progress")) }
+        case .dub:
+            if beat == 1 {
+                onEvent?(.server(server.file.rawValue))
+                onEvent?(.failed("wrong-language"))
+            }
+        case .drops:
+            if beat == 1 { onFailure?("page-stopped", false) }
+        case .plays, .stalls, .wilts:
+            if beat == 1 {
+                onEvent?(.server(server.file.rawValue))
+                onEvent?(.state(time: time, duration: length, paused: false, muted: muted))
+                return
+            }
+            if step == .stalls, time >= first + 6 { return }
+            if paused {
+                rest += 1
+                if step == .wilts, rest == 2 { onEvent?(.failed("stalled")) }
+                return
+            }
+            time = min(time + 0.5, length)
+            onEvent?(.progress(time: time, duration: length, ended: false))
+            if beat == 4 { onEvent?(.good) }
+        }
+    }
+
+    func tap() {
+        commands.append("tap")
+    }
+
+    func command(_ name: String, time target: Double?, value: Any?) {
+        guard !ended else { return }
+        commands.append(name)
+        switch name {
+        case "pause":
+            paused = true
+            rest = 0
+        case "play":
+            paused = false
+        case "seek":
+            if let target { time = min(max(target, 0), length) }
+        case "setMuted":
+            if let quiet = value as? Bool { muted = quiet }
+        default:
+            return
+        }
+        let event = ShellEvent.state(time: time, duration: length, paused: paused, muted: muted)
+        Task { [weak self] in
+            guard let self, !self.ended else { return }
+            self.onEvent?(event)
+        }
+    }
+
+    func hush() {
+        commands.append("hush")
+    }
+
+    func teardown() {
+        ended = true
+        work?.cancel()
+        work = nil
+        onEvent = nil
+        onFailure = nil
+    }
+}
 #endif

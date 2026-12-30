@@ -293,7 +293,9 @@ final class FilmDeckTests: XCTestCase {
         XCTAssertNil(Playback.subtitles(movie, language: "en&x=1"))
         XCTAssertEqual(Playback.clock(3725), "1:02:05")
         XCTAssertEqual(Playback.clock(65), "1:05")
-        XCTAssertEqual(WebServer.wave.next, .auto)
+        // Only the two real servers can be asked for by name.
+        XCTAssertEqual(Playback.shell(movie, token: "tok", server: .nebula)?.absoluteString,
+                       "https://movies.navideck.xyz/p/cinesrc/tt1375666?fd-load=tok&fd-cinesrc-server=nebula")
     }
 
     func testShellEventsNeedMatchingIdentity() {
@@ -320,7 +322,266 @@ final class FilmDeckTests: XCTestCase {
                        .state(time: 30, duration: 2820, paused: true, muted: true))
         XCTAssertEqual(event(["type": "filmdeck-playback-state", "paused": true]), .playback(paused: true))
         XCTAssertEqual(ShellEvent.words(for: "source-down"), "This title is not available right now.")
+        // "silent" means the source never answered, not that it has no sound.
+        XCTAssertEqual(ShellEvent.words(for: "silent"), "This source stopped responding.")
+        XCTAssertEqual(event(["type": "filmdeck-outside-server", "server": "aurora"]), .server("aurora"))
+        XCTAssertNil(event(["type": "filmdeck-outside-server", "server": "Aurora <b>"]))
+        XCTAssertNil(event(["type": "filmdeck-outside-server", "server": ""]))
     }
+
+    // MARK: Outside source recovery
+
+    func testOutsideServersAreTheTwoRealFiles() {
+        XCTAssertEqual(WebServer.allCases, [.auto, .nebula, .aurora])
+        XCTAssertEqual(WebServer.auto.file, .nebula)
+        XCTAssertEqual(WebServer.nebula.file, .nebula)
+        XCTAssertEqual(WebServer.aurora.file, .aurora)
+        XCTAssertEqual(WebServer.file(named: "aurora"), .aurora)
+        // Orbit and Wave are names for Nebula's file.
+        for name in ["nebula", "orbit", "wave"] { XCTAssertEqual(WebServer.file(named: name), .nebula, name) }
+        XCTAssertNil(WebServer.file(named: "auto"))
+        XCTAssertNil(WebServer.file(named: "elsewhere"))
+
+        // Other server always asks for the file that is not the current one.
+        XCTAssertEqual(Recovery.manual(after: .auto, playing: nil), .aurora)
+        XCTAssertEqual(Recovery.manual(after: .nebula, playing: .nebula), .aurora)
+        XCTAssertEqual(Recovery.manual(after: .aurora, playing: nil), .auto)
+        // Aurora was asked for and Nebula's file came back: asking again would be the same request.
+        XCTAssertEqual(Recovery.manual(after: .aurora, playing: .nebula), .auto)
+        XCTAssertEqual(Recovery.manual(after: .auto, playing: .aurora), .nebula)
+
+        XCTAssertEqual(Attempt(server: .auto).words, "auto")
+        XCTAssertEqual(Attempt(server: .aurora, picked: true, file: "aurora").words, "picked aurora=aurora")
+        XCTAssertEqual(Attempt(server: .auto, file: "nebula", reason: "stalled", remote: true).words,
+                       "auto=nebula remote stalled")
+        XCTAssertEqual(Attempt(server: .auto, reason: "no-response").words, "auto local no-response")
+        // The start bound leaves the page's own 22 second window whole.
+        XCTAssertGreaterThanOrEqual(Pace.live.start, 30)
+    }
+
+    func testRecoveryPlanIsBoundedDistinctAndNeverLoops() {
+        // The page ran out of time: the other file, then one fresh load, then the viewer.
+        var late = Recovery()
+        late.began(.auto)
+        XCTAssertEqual(late.next(after: "no-progress", on: .auto, playing: nil), .aurora)
+        late.began(.aurora)
+        XCTAssertEqual(late.next(after: "no-progress", on: .aurora, playing: nil), .aurora)
+        late.began(.aurora)
+        XCTAssertNil(late.next(after: "no-progress", on: .aurora, playing: nil))
+        XCTAssertEqual(late.loads, Recovery.limit)
+
+        // The page never reached the phone: one fresh load of the same server first.
+        for reason in ["no-response", "page-load-1001", "page-status-503", "page-stopped"] {
+            var absent = Recovery()
+            absent.began(.auto)
+            XCTAssertEqual(absent.next(after: reason, on: .auto, playing: nil), .auto, reason)
+            absent.began(.auto)
+            XCTAssertEqual(absent.next(after: reason, on: .auto, playing: nil), .aurora, reason)
+            absent.began(.aurora)
+            XCTAssertNil(absent.next(after: reason, on: .aurora, playing: nil), reason)
+        }
+
+        // A file that is bad gets no second load. Each real file is asked once.
+        for reason in ["stalled", "no-stream", "slow-start", "stalled-start", "runtime-mismatch"] {
+            var bad = Recovery()
+            bad.began(.auto)
+            bad.heard("nebula")
+            XCTAssertEqual(bad.next(after: reason, on: .auto, playing: .nebula), .aurora, reason)
+            bad.began(.aurora)
+            bad.heard("aurora")
+            XCTAssertNil(bad.next(after: reason, on: .aurora, playing: .aurora), reason)
+            XCTAssertEqual(bad.loads, 2)
+        }
+
+        // A language or identity ruling is final.
+        for reason in ["wrong-language", "source-identity-mismatch", "not-in-library", "special"] {
+            var ruled = Recovery()
+            ruled.began(.auto)
+            XCTAssertNil(ruled.next(after: reason, on: .auto, playing: nil), reason)
+        }
+
+        // FilmDeck moved an automatic start to Aurora. The player does not go back to Nebula.
+        var moved = Recovery()
+        moved.began(.auto)
+        moved.heard("aurora")
+        XCTAssertNil(moved.next(after: "stalled", on: .auto, playing: .aurora))
+        XCTAssertEqual(moved.next(after: "no-progress", on: .auto, playing: .aurora), .auto)
+        moved.began(.auto)
+        XCTAssertNil(moved.next(after: "no-progress", on: .auto, playing: .aurora))
+
+        // Aurora was asked for and the source answered with Nebula's file: both are used up.
+        var fell = Recovery()
+        fell.began(.aurora)
+        fell.heard("nebula")
+        XCTAssertNil(fell.next(after: "no-stream", on: .aurora, playing: .nebula))
+
+        // The viewer's own Aurora pick falls back to the automatic file.
+        var picked = Recovery()
+        picked.began(.aurora)
+        XCTAssertEqual(picked.next(after: "no-stream", on: .aurora, playing: nil), .auto)
+    }
+
+    #if DEBUG
+    @MainActor
+    private func staged(_ steps: [OutsideStep]) -> (PlayerModel, OutsideStage) {
+        let library = Library(defaults: nil, api: API(transport: StubTransport { _ in nil }, jar: MemoryJar()))
+        let model = PlayerModel(item: Selection(series, season: 2, episode: 3), library: library,
+                                store: WKWebsiteDataStore.nonPersistent(), simulated: true)
+        let stage = OutsideStage(steps, beat: .milliseconds(40))
+        model.pace = Pace(start: 2, stall: 2, buffer: 0.4)
+        model.stage = { url, server, start in stage.surface(url, server, start) }
+        return (model, stage)
+    }
+
+    @MainActor
+    private func until(_ seconds: Double = 12, _ check: () -> Bool) async -> Bool {
+        let end = ContinuousClock.now + .seconds(seconds)
+        while ContinuousClock.now < end {
+            if check() { return true }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return check()
+    }
+
+    // Broken, broken, working: the player gets there with no one touching it.
+    @MainActor
+    func testOutsideSourceRecoversByItself() async {
+        let (model, stage) = staged([.stuck, .stuck])
+        await model.start()
+        XCTAssertEqual(model.status, "web loading")
+        let stale = stage.made.first?.onEvent
+        var failureShown = false
+        let played = await until {
+            if model.failureWords != nil { failureShown = true }
+            return model.status == "web playing"
+        }
+        XCTAssertTrue(played, model.status + " | " + model.trail)
+        XCTAssertFalse(failureShown, "The failure screen showed while the player was recovering.")
+        XCTAssertEqual(model.trail, "auto remote no-progress > aurora remote no-progress > aurora=aurora")
+        XCTAssertEqual(model.server, .aurora)
+        XCTAssertEqual(model.source, "aurora")
+        XCTAssertEqual(stage.made.count, 3)
+        XCTAssertEqual(stage.made.map { $0.server }, [.auto, .aurora, .aurora])
+        XCTAssertFalse(stage.made[0].url.absoluteString.contains("fd-cinesrc-server"))
+        XCTAssertTrue(stage.made[1].url.absoluteString.contains("fd-cinesrc-server=aurora"))
+        // Every load has its own token, and the earlier loads are shut.
+        XCTAssertEqual(Set(stage.made.map { $0.url.absoluteString }).count, 3)
+        XCTAssertEqual(stage.made.map { $0.ended }, [true, true, false])
+
+        // A late word from the first load changes nothing.
+        stale?(.failed("no-stream"))
+        stale?(.progress(time: 2_000, duration: 2_820, ended: false))
+        XCTAssertEqual(model.status, "web playing")
+        XCTAssertLessThan(model.elapsed, 100)
+        let before = model.elapsed
+        let moving = await until { model.elapsed > before }
+        XCTAssertTrue(moving, "The clock is not moving after recovery.")
+        model.close()
+        XCTAssertEqual(stage.made.map { $0.ended }, [true, true, true])
+    }
+
+    // Every load fails: the failure shows once, with the viewer's choices, and stays.
+    @MainActor
+    func testOutsideSourceEndsWithTheViewersChoice() async {
+        let (model, stage) = staged([.stuck, .stuck, .stuck])
+        await model.start()
+        let gaveUp = await until { model.status == "web failed remote no-progress" }
+        XCTAssertTrue(gaveUp, model.status + " | " + model.trail)
+        XCTAssertEqual(model.trail, "auto remote no-progress > aurora remote no-progress > aurora remote no-progress")
+        XCTAssertEqual(model.failureWords, "This source stopped responding.")
+        XCTAssertTrue(model.canSwitch)
+        try? await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(stage.made.count, Recovery.limit, "The player loaded again after giving up.")
+        XCTAssertEqual(model.status, "web failed remote no-progress")
+
+        // Other server asks for the file that was not the last one tried.
+        model.otherServer()
+        let played = await until { model.status == "web playing" }
+        XCTAssertTrue(played, model.status + " | " + model.trail)
+        XCTAssertEqual(stage.made.count, 4)
+        XCTAssertEqual(stage.made[3].server, .auto)
+        XCTAssertTrue(model.trail.hasSuffix(" > picked auto=nebula"), model.trail)
+        XCTAssertFalse(model.canSwitch)
+        model.close()
+    }
+
+    // A picture that stops moving is replaced from the same spot.
+    @MainActor
+    func testStalledOutsideSourceMovesOnFromTheSameSpot() async {
+        let (model, stage) = staged([.stalls])
+        await model.start()
+        let recovered = await until { stage.made.count == 2 && model.status == "web playing" }
+        XCTAssertTrue(recovered, model.status + " | " + model.trail)
+        XCTAssertEqual(model.trail, "auto=nebula remote stalled > aurora=aurora")
+        XCTAssertTrue(stage.made[1].url.absoluteString.contains("resume=6"), stage.made[1].url.absoluteString)
+        XCTAssertGreaterThanOrEqual(model.elapsed, 6)
+        let before = model.elapsed
+        let moving = await until { model.elapsed > before }
+        XCTAssertTrue(moving, "The clock is not moving after the stall.")
+        XCTAssertFalse(model.buffering)
+        model.close()
+    }
+
+    // The page did not reach the phone, said nothing, or stopped: each has its own answer.
+    @MainActor
+    func testOutsidePageThatNeverAnswersIsReplaced() async {
+        let cases: [(OutsideStep, String)] = [
+            (.absent, "auto local no-response > auto=nebula"),
+            (.quiet, "auto remote no-progress > aurora=aurora"),
+            (.drops, "auto local page-stopped > auto=nebula")
+        ]
+        for (step, trail) in cases {
+            let (model, stage) = staged([step])
+            await model.start()
+            let played = await until { model.status == "web playing" }
+            XCTAssertTrue(played, "\(step): " + model.status + " | " + model.trail)
+            XCTAssertEqual(model.trail, trail)
+            XCTAssertEqual(stage.made.count, 2)
+            model.close()
+        }
+    }
+
+    // Nothing starts again once the viewer has paused or closed, or FilmDeck has ruled.
+    @MainActor
+    func testOutsideSourceIsLeftAloneWhenPausedClosedOrRuledOut() async {
+        let (paused, pausedStage) = staged([.wilts])
+        await paused.start()
+        let playing = await until { paused.status == "web playing" }
+        XCTAssertTrue(playing, paused.status)
+        paused.toggle()
+        XCTAssertEqual(paused.status, "web paused")
+        let failed = await until { paused.status == "web failed remote stalled" }
+        XCTAssertTrue(failed, paused.status + " | " + paused.trail)
+        try? await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(pausedStage.made.count, 1, "A paused source was loaded again.")
+        XCTAssertEqual(paused.trail, "auto=nebula remote stalled")
+        paused.close()
+
+        let (closed, closedStage) = staged([.stuck, .stuck, .stuck])
+        await closed.start()
+        let moved = await until { closedStage.made.count == 2 }
+        XCTAssertTrue(moved, closed.trail)
+        closed.close()
+        try? await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(closedStage.made.count, 2, "A closed player loaded again.")
+        XCTAssertTrue(closedStage.made.allSatisfy { $0.ended })
+        closed.retry()
+        closed.otherServer()
+        closed.choose(.nebula)
+        try? await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(closedStage.made.count, 2, "A closed player started again.")
+
+        let (ruled, ruledStage) = staged([.dub])
+        await ruled.start()
+        let refused = await until { ruled.status == "web failed remote wrong-language" }
+        XCTAssertTrue(refused, ruled.status + " | " + ruled.trail)
+        XCTAssertEqual(ruled.failureWords, "This source has the wrong language.")
+        try? await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(ruledStage.made.count, 1, "A ruled out title was loaded again.")
+        XCTAssertEqual(ruled.trail, "auto=nebula remote wrong-language")
+        ruled.close()
+    }
+    #endif
 
     func testCaptionsParseWebVTT() {
         let cues = Captions.parse("WEBVTT\r\n\r\n1\r\n00:00:01.000 --> 00:00:03.500 align:center\r\n<i>Hello</i> there\r\n\r\n"

@@ -259,6 +259,117 @@ final class FilmDeckUITests: DeckCase {
         shows(el("library-tt0903747"), "Continue list after closing")
     }
 
+    // MARK: Outside source recovery
+
+    // Opens the featured film on a scripted outside source. Each load of the
+    // source follows the next word of the script, and later loads play.
+    private func openOutside(_ script: String) {
+        launch(["--player-outside=" + script])
+        press("feature-play")
+        says("player-title", "Inception")
+    }
+
+    // Broken, broken, working: the player gets there with no one touching it.
+    func testOutsideSourceRecoversWithoutTheViewer() {
+        openOutside("stuck,stuck,plays")
+        var seen: [String] = []
+        let played = wait(40) {
+            let now = self.playerState
+            if now != seen.last { seen.append(now) }
+            return now == "web playing"
+        }
+        note("Recovery states", seen.joined(separator: " > ") + " | loads: " + words("player-attempts"))
+        if !played { shot("Outside source did not recover") }
+        XCTAssertTrue(played, "The player did not recover by itself: \(playerState)")
+        XCTAssertFalse(seen.contains { $0.contains(" failed ") }, "The failure screen showed during recovery.")
+        XCTAssertEqual(words("player-attempts"), "auto remote no-progress > aurora remote no-progress > aurora=aurora")
+        XCTAssertFalse(el("player-error").exists, "A failure is showing over a playing picture.")
+        let first = playerSeconds
+        XCTAssertTrue(wait(8) { self.playerSeconds > first }, "The clock is not moving after recovery.")
+        shot("Outside source recovered")
+
+        // The recovered picture answers the same controls.
+        press("player-toggle")
+        says("player-state", "web paused")
+        let held = playerSeconds
+        Thread.sleep(forTimeInterval: 1.5)
+        XCTAssertEqual(playerSeconds, held, "The clock moved while paused.")
+        press("player-toggle")
+        says("player-state", "web playing")
+        XCTAssertEqual(words("player-attempts"), "auto remote no-progress > aurora remote no-progress > aurora=aurora",
+                       "Pause and play started another load.")
+        press("player-close")
+        shows(el("feature-tt1375666"), "Home after the player")
+    }
+
+    // Every load fails: the failure shows once and stays, and Other server
+    // asks for the file that was not the last one tried.
+    func testOutsideSourceEndsWithTheViewersChoice() {
+        openOutside("stuck,stuck,stuck,plays")
+        says("player-state", "web failed remote no-progress", within: 40)
+        let loads = "auto remote no-progress > aurora remote no-progress > aurora remote no-progress"
+        XCTAssertEqual(words("player-attempts"), loads)
+        says("player-error", "This source stopped responding.")
+        shows(el("player-retry"), "Try again")
+        shows(el("player-other-server"), "Other server")
+        shows(el("player-report"), "Report a problem")
+        shot("Outside source gave up")
+        Thread.sleep(forTimeInterval: 4)
+        XCTAssertEqual(words("player-attempts"), loads, "The player loaded again after giving up.")
+        says("player-state", "web failed remote no-progress")
+
+        press("player-other-server")
+        says("player-state", "web playing", within: 20)
+        XCTAssertEqual(words("player-attempts"), loads + " > picked auto=nebula")
+        let first = playerSeconds
+        XCTAssertTrue(wait(8) { self.playerSeconds > first }, "The clock is not moving on the other server.")
+        shot("Outside source after Other server")
+        press("player-close")
+        shows(el("feature-tt1375666"), "Home after the player")
+    }
+
+    // A picture that stops moving is replaced from the same spot.
+    func testStalledOutsideSourceMovesOnFromTheSameSpot() {
+        openOutside("stalls,plays")
+        says("player-state", "web playing", within: 20)
+        let moved = wait(40) { self.words("player-attempts") == "auto=nebula remote stalled > aurora=aurora" }
+        note("Stall recovery", words("player-attempts") + " | " + playerState)
+        if !moved { shot("Stall was not recovered") }
+        XCTAssertTrue(moved, "The stalled picture was not replaced: \(words("player-attempts"))")
+        says("player-state", "web playing", within: 20)
+        let after = playerSeconds
+        XCTAssertGreaterThanOrEqual(after, 6, "The picture did not keep its spot.")
+        XCTAssertTrue(wait(8) { self.playerSeconds > after }, "The clock is not moving after the stall.")
+        shot("Outside source after a stall")
+        press("player-close")
+        shows(el("feature-tt1375666"), "Home after the player")
+    }
+
+    // Once the viewer has paused, or FilmDeck has ruled a file out, nothing
+    // loads again by itself.
+    func testPausedOrRuledOutSourceIsLeftAlone() {
+        openOutside("wilts")
+        says("player-state", "web playing", within: 20)
+        press("player-toggle")
+        says("player-state", "web failed remote stalled", within: 15)
+        Thread.sleep(forTimeInterval: 4)
+        XCTAssertEqual(words("player-attempts"), "auto=nebula remote stalled", "A paused picture was loaded again.")
+        shot("Paused source failed and stayed")
+        press("player-close")
+        shows(el("feature-tt1375666"), "Home after the player")
+        app.terminate()
+
+        openOutside("dub")
+        says("player-state", "web failed remote wrong-language", within: 15)
+        says("player-error", "This source has the wrong language.")
+        Thread.sleep(forTimeInterval: 4)
+        XCTAssertEqual(words("player-attempts"), "auto=nebula remote wrong-language",
+                       "A file ruled out for its language was loaded again.")
+        shot("Wrong language is final")
+        press("player-close")
+        shows(el("feature-tt1375666"), "Home after the player")
+    }
+
     // MARK: My Stuff
 
     func testEmptyLibraryStates() {
