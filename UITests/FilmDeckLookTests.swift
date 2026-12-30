@@ -269,7 +269,7 @@ final class FilmDeckLookTests: DeckCase {
             button.tap()
             shows(el("profile-account"), "Profile on " + name)
             says("profile-account", row)
-            XCTAssertEqual(app.navigationBars["Profile"].count, 1, "Profile is not the one sheet on \(name).")
+            XCTAssertEqual(app.navigationBars.matching(identifier: "Profile").count, 1, "Profile is not the one sheet on \(name).")
             XCTAssertEqual(app.webViews.count, 0, "Profile shows a web page on \(name).")
             Thread.sleep(forTimeInterval: 0.8)
             shot("\(who) Profile on \(name), step \(step + 1)")
