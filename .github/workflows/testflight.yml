@@ -1,0 +1,58 @@
+name: TestFlight
+# Manual only. This repository is public: no push, pull_request or fork trigger may ever reach the signing key.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Sign and export only, no upload
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: testflight
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    if: github.ref == 'refs/heads/main'
+    # The Apple silicon machines are often all taken, and an upload runs no tests.
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Require successful Apple silicon tests on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tested=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/tests.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=workflow_dispatch&status=success" --jq '.workflow_runs[0].head_sha // empty')
+          test "$tested" = "$GITHUB_SHA"
+      - name: Generate Xcode project
+        run: |
+          set -euo pipefail
+          xcode=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$xcode/Contents/Developer" bash ci_scripts/ci_post_clone.sh
+      - name: Sign and upload to TestFlight
+        env:
+          APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.ASC_KEY_P8 }}
+          APP_STORE_CONNECT_KEY_IDENTIFIER: ${{ secrets.ASC_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_SCHEME: FilmDeck
+          APP_BUNDLE_ID: com.filmdeck.app
+          APP_ENTITLEMENTS: ''
+          BUILD_PREFIX: '1'
+          DRY_RUN: ${{ inputs.dry_run }}
+        # Xcode can name the certificate holder in signing errors, and this log is public: hide those names.
+        run: |
+          set -o pipefail
+          bash scripts/testflight.sh 2>&1 | sed -E \
+            -e 's/(Apple Development|Apple Distribution|iPhone Developer|iPhone Distribution): [^"(]*/\1: (hidden) /g' \
+            -e 's/([Tt]eam) "[^"]*"/\1 "(hidden)"/g'
