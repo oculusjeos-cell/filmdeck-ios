@@ -1,5 +1,5 @@
 name: Landscape capture
-# Full test run on Apple silicon. Manual only.
+# Supplemental screen captures only. This workflow does not qualify a build for distribution.
 on:
   workflow_dispatch:
     inputs:
@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ${{ inputs.runner }}
+    runs-on: macos-26-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -33,7 +33,6 @@ jobs:
           export DEVELOPER_DIR="$xcode/Contents/Developer"
           xcodebuild -version
           uname -m
-          test "$(uname -m)" = arm64
           bash ci_scripts/ci_post_clone.sh
       - name: Start iPhone simulator
         id: simulator
