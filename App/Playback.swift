@@ -19,6 +19,9 @@ enum WebServer: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var label: String { self == .auto ? "Automatic" : rawValue.capitalized }
 
+    // The two real files, in the order they are tried.
+    static let files: [WebServer] = [.nebula, .aurora]
+
     // The file this choice asks for.
     var file: WebServer { self == .aurora ? .aurora : .nebula }
 
@@ -30,6 +33,64 @@ enum WebServer: String, CaseIterable, Identifiable {
         case "nebula", "orbit", "wave": return .nebula
         default: return nil
         }
+    }
+}
+
+// What FilmDeck says about one title's servers, in the headers of its own
+// page: the files it will not play for that title, and the one it plays
+// instead. A title with no such headers has both files open.
+struct ServerRule: Equatable {
+    static let excludedHeader = "X-FilmDeck-Cine-Excluded"
+    static let preferredHeader = "X-FilmDeck-Cine-Preferred"
+    static let open = ServerRule()
+
+    private(set) var excluded: Set<WebServer> = []
+    private(set) var preferred: WebServer?
+    // Names in the headers that are not one of the two files. Counted, not used.
+    private(set) var unread = 0
+
+    init(excluded: String? = nil, preferred: String? = nil) {
+        var skipped = 0
+        func files(_ text: String?) -> [WebServer] {
+            (text ?? "").split(separator: ",").compactMap { part -> WebServer? in
+                let name = part.trimmingCharacters(in: .whitespaces).lowercased()
+                if name.isEmpty { return nil }
+                if let file = WebServer.files.first(where: { $0.rawValue == name }) { return file }
+                skipped += 1
+                return nil
+            }
+        }
+        let barred = Set(files(excluded))
+        self.excluded = barred
+        // A preferred file that is also ruled out is no preference.
+        self.preferred = files(preferred).first { !barred.contains($0) }
+        unread = skipped
+    }
+
+    // Reads the ruling from FilmDeck's own answer. Header names match in any case.
+    init(_ answer: HTTPURLResponse) {
+        self.init(excluded: answer.value(forHTTPHeaderField: Self.excludedHeader),
+                  preferred: answer.value(forHTTPHeaderField: Self.preferredHeader))
+    }
+
+    // The files FilmDeck will play for the title.
+    var allowed: [WebServer] { WebServer.files.filter { !excluded.contains($0) } }
+
+    // What the viewer can pick between. One file is no choice, and Automatic
+    // next to it would be the same request under another name.
+    var choices: [WebServer] { allowed.count > 1 ? WebServer.allCases : [] }
+
+    // The request that stands in for one FilmDeck will not play.
+    func stand(in server: WebServer) -> WebServer {
+        excluded.contains(server.file) ? (preferred ?? .auto) : server
+    }
+
+    // One line for tests and reports.
+    var words: String {
+        guard !excluded.isEmpty else { return "open" }
+        var text = "excluded " + WebServer.files.filter { excluded.contains($0) }.map(\.rawValue).joined(separator: " ")
+        if let preferred { text += ", preferred " + preferred.rawValue }
+        return text
     }
 }
 
@@ -54,7 +115,9 @@ struct Attempt: Equatable {
 // at most three loads and never asks the same file twice for the same reason,
 // so it cannot loop: the page gets one fresh load when it never reached this
 // phone or only ran out of time, and the other real file gets one load. A
-// language or identity ruling is final. When nothing is left the viewer chooses.
+// language or identity ruling is final. A file FilmDeck ruled out for the
+// title is never asked for, and the one file left gets the fresh load instead.
+// When nothing is left the viewer chooses.
 struct Recovery: Equatable {
     enum Remedy: Equatable { case reload, change, settled }
 
@@ -62,13 +125,16 @@ struct Recovery: Equatable {
     private(set) var loads = 0
     private(set) var tried: Set<WebServer> = []
     private(set) var reloaded = false
+    // The files FilmDeck will not play for this title.
+    var barred: Set<WebServer> = []
 
     static func remedy(for reason: String) -> Remedy {
         switch reason {
         case "wrong-language", "source-identity-mismatch", "not-in-library", "special":
             // FilmDeck ruled on this title. Another server is not a way around it.
             return .settled
-        case "no-response":
+        case "no-response", "excluded-server":
+            // The page never came, or came up on a file FilmDeck ruled out.
             return .reload
         default:
             // "page-" failures mean FilmDeck's own page did not load or stopped here.
@@ -81,6 +147,11 @@ struct Recovery: Equatable {
         ["no-progress", "silent", "source-down", "unknown"].contains(reason)
     }
 
+    // Failures that say the file itself is no good, however often it is loaded.
+    static func spent(_ reason: String) -> Bool {
+        ["no-stream", "runtime-mismatch"].contains(reason)
+    }
+
     // The choice that asks for the other real file. Nil when FilmDeck itself
     // moved an automatic start off the usual file: that is its ruling.
     static func other(than server: WebServer, playing: WebServer?) -> WebServer? {
@@ -89,8 +160,10 @@ struct Recovery: Equatable {
     }
 
     // What "Other server" asks for: the file that is not the current one, and
-    // never the same request again.
-    static func manual(after server: WebServer, playing: WebServer?) -> WebServer {
+    // never the same request again. Nil when FilmDeck plays only one file for
+    // the title, because then there is no other.
+    static func manual(after server: WebServer, playing: WebServer?, barred: Set<WebServer> = []) -> WebServer? {
+        guard WebServer.files.filter({ !barred.contains($0) }).count > 1 else { return nil }
         let wanted: WebServer
         if (playing ?? server.file) == .aurora {
             wanted = server == .auto ? .nebula : .auto
@@ -119,8 +192,12 @@ struct Recovery: Equatable {
             reloaded = true
             return server
         }
-        if let other = Self.other(than: server, playing: playing), !tried.contains(other.file) { return other }
-        if Self.passing(reason), !reloaded {
+        let other = Self.other(than: server, playing: playing)
+        if let other, !barred.contains(other.file), !tried.contains(other.file) { return other }
+        // The one file FilmDeck allows has nowhere else to go, so unless the
+        // file itself is no good it gets the fresh load.
+        let alone = other.map { barred.contains($0.file) } ?? false
+        if Self.passing(reason) || (alone && !Self.spent(reason)), !reloaded {
             reloaded = true
             return server
         }
@@ -236,7 +313,8 @@ enum ShellEvent: Equatable {
         switch reason {
         case "source-down", "no-stream", "not-in-library": return "This title is not available right now."
         case "wrong-language": return "This source has the wrong language."
-        case "runtime-mismatch", "source-identity-mismatch": return "This source did not match the title."
+        case "runtime-mismatch", "source-identity-mismatch", "excluded-server":
+            return "This source did not match the title."
         default: return "This source stopped responding."
         }
     }
@@ -374,6 +452,8 @@ protocol OutsideSurface: AnyObject {
     var onEvent: ((ShellEvent) -> Void)? { get set }
     // A failure the page could not report itself, and whether it was remote.
     var onFailure: ((String, Bool) -> Void)? { get set }
+    // What FilmDeck's own answer said about this title's servers.
+    var onRule: ((ServerRule) -> Void)? { get set }
     // FilmDeck's page reached this phone.
     var arrived: Bool { get }
     func tap()
@@ -399,6 +479,7 @@ final class WebPlayer: NSObject, OutsideSurface, WKNavigationDelegate, WKUIDeleg
     private(set) var arrived = false
     var onEvent: ((ShellEvent) -> Void)?
     var onFailure: ((String, Bool) -> Void)?
+    var onRule: ((ServerRule) -> Void)?
 
     init(url: URL, token: String, mediaKey: String, store: WKWebsiteDataStore) {
         initial = url
@@ -445,6 +526,7 @@ final class WebPlayer: NSObject, OutsideSurface, WKNavigationDelegate, WKUIDeleg
     func teardown() {
         onEvent = nil
         onFailure = nil
+        onRule = nil
         view.stopLoading()
         view.pauseAllMediaPlayback(completionHandler: nil)
         if attached {
@@ -511,6 +593,12 @@ final class WebPlayer: NSObject, OutsideSurface, WKNavigationDelegate, WKUIDeleg
             onFailure?("page-status-\(status)", true)
             return
         }
+        // The answer to the exact page this player asked for says which
+        // servers FilmDeck plays for the title. It is read here, from the one
+        // request already made, before the page runs.
+        if response.isForMainFrame, allowed, let answer = response.response as? HTTPURLResponse, answer.url == initial {
+            onRule?(ServerRule(answer))
+        }
         decisionHandler(allowed && response.canShowMIMEType ? .allow : .cancel)
     }
 
@@ -558,6 +646,9 @@ final class PlayerModel {
     private(set) var source: String?
     // Every load of the outside source so far, oldest first.
     private(set) var attempts: [Attempt] = []
+    // What FilmDeck's page said about this title's servers. Nil until a page
+    // for the title has answered.
+    private(set) var limits: ServerRule?
     private(set) var player: AVPlayer?
     private(set) var surface: (any OutsideSurface)?
 
@@ -645,11 +736,21 @@ final class PlayerModel {
         return remote ? ShellEvent.words(for: reason) : "The player did not start. Try again."
     }
 
-    // The failure screen can offer the other server.
+    // The failure screen can offer the other server, when there is one.
     var canSwitch: Bool {
-        guard kind == .web, case .failed(let reason, _) = phase else { return false }
-        return reason != "special"
+        guard kind == .web, case .failed(let reason, _) = phase, reason != "special" else { return false }
+        return Recovery.manual(after: server, playing: playing, barred: limits?.excluded ?? []) != nil
     }
+
+    // The servers the viewer can pick between. Empty until FilmDeck's page
+    // has answered, and when it plays only one file for the title.
+    var choices: [WebServer] { kind == .web ? (limits?.choices ?? []) : [] }
+
+    // One line for tests: what FilmDeck said about this title's servers.
+    var sources: String { limits?.words ?? "unknown" }
+
+    // The file the page says it is on.
+    private var playing: WebServer? { source.flatMap { WebServer.file(named: $0) } }
 
     // The real outside source's page, when there is one to show.
     var picture: WKWebView? { (surface as? WebPlayer)?.view }
@@ -668,6 +769,9 @@ final class PlayerModel {
         if kind == .web {
             facts.append("server=" + server.rawValue)
             if let source { facts.append("file=" + Report.code(source)) }
+            if let limits, !limits.excluded.isEmpty {
+                facts.append("only=" + limits.allowed.map(\.rawValue).joined(separator: "+"))
+            }
             facts.append("loads=\(attempts.count)")
         }
         if let directFailure { facts.append("direct=" + Report.code(directFailure)) }
@@ -745,13 +849,13 @@ final class PlayerModel {
 
     // The viewer asks for the other real file.
     func otherServer() {
-        guard !closed, kind == .web else { return }
-        let playing = source.flatMap { WebServer.file(named: $0) }
-        pick(Recovery.manual(after: server, playing: playing))
+        guard !closed, kind == .web,
+              let next = Recovery.manual(after: server, playing: playing, barred: limits?.excluded ?? []) else { return }
+        pick(next)
     }
 
     func choose(_ next: WebServer) {
-        guard !closed, kind == .web, next != server else { return }
+        guard !closed, kind == .web, next != server, choices.contains(next) else { return }
         pick(next)
     }
 
@@ -908,13 +1012,28 @@ final class PlayerModel {
     // The first load of a new plan.
     private func begin(_ first: WebServer, from start: Double, picked: Bool) {
         plan = Recovery()
+        plan.barred = limits?.excluded ?? []
         load(first, from: start, picked: picked)
+    }
+
+    // FilmDeck's page said which servers it plays for this title. Its other
+    // file is not asked for again, and a load that did ask for it is counted
+    // as the one FilmDeck answers it with.
+    private func admit(_ rule: ServerRule) {
+        guard kind == .web, !closed else { return }
+        if limits != rule { limits = rule }
+        plan.barred = rule.excluded
+        let stand = rule.stand(in: server)
+        if stand != server { server = stand }
+        choice = rule.stand(in: choice)
     }
 
     // One load of the outside source. Every load gets its own surface, token
     // and number, so nothing from an earlier load can reach this one.
-    private func load(_ next: WebServer, from start: Double, picked: Bool = false) {
+    private func load(_ wanted: WebServer, from start: Double, picked: Bool = false) {
         guard !closed else { return }
+        // A file FilmDeck ruled out for the title is never asked for.
+        let next = limits?.stand(in: wanted) ?? wanted
         reset()
         run += 1
         let mine = run
@@ -945,6 +1064,10 @@ final class PlayerModel {
         fresh.onFailure = { [weak self] reason, remote in
             guard let self, mine == self.run else { return }
             self.fail(reason, remote: remote)
+        }
+        fresh.onRule = { [weak self] rule in
+            guard let self, mine == self.run else { return }
+            self.admit(rule)
         }
         surface = fresh
         if stage == nil { loadTracks() }
@@ -1050,6 +1173,11 @@ final class PlayerModel {
             source = name
             plan.heard(name)
             if !attempts.isEmpty { attempts[attempts.count - 1].file = name }
+            if let file = WebServer.file(named: name), limits?.excluded.contains(file) == true {
+                // The page moved to a file FilmDeck ruled out for this title.
+                // That picture is not shown.
+                fail("excluded-server", remote: true)
+            }
         }
     }
 
@@ -1094,7 +1222,6 @@ final class PlayerModel {
                 attempts[attempts.count - 1].reason = reason
                 attempts[attempts.count - 1].remote = remote
             }
-            let playing = source.flatMap { WebServer.file(named: $0) }
             if wanted, let next = plan.next(after: reason, on: server, playing: playing) {
                 // The failed load is cut off now. The next one starts on a
                 // fresh turn, clear of the callback that reported this one.

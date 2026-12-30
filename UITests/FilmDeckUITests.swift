@@ -432,6 +432,9 @@ final class FilmDeckUITests: DeckCase {
         XCTAssertFalse(el("player-error").exists, "A failure is showing over a playing picture.")
         let first = playerSeconds
         XCTAssertTrue(wait(8) { self.playerSeconds > first }, "The clock is not moving after recovery.")
+        // Both files are open for this title, so the server pick is offered.
+        XCTAssertEqual(words("player-sources"), "open")
+        shows(el("player-server"), "Server pick")
         shot("Outside source recovered")
 
         // The recovered picture answers the same controls.
@@ -512,6 +515,95 @@ final class FilmDeckUITests: DeckCase {
         XCTAssertEqual(words("player-attempts"), "auto=nebula remote wrong-language",
                        "A file ruled out for its language was loaded again.")
         shot("Wrong language is final")
+        press("player-close")
+        shows(el("feature-tt1375666"), "Home after the player")
+    }
+
+    // MARK: A title FilmDeck plays from one server
+
+    // Opens the featured film on a scripted outside source whose page says,
+    // in FilmDeck's own headers, that Aurora is ruled out and Nebula is used.
+    private func openOneServer(_ script: String) {
+        launch(["--player-outside=" + script, "--player-excluded=aurora", "--player-preferred=nebula"])
+        press("feature-play")
+        says("player-title", "Inception")
+    }
+
+    // The one allowed file fails once: the player loads it fresh, never asks
+    // for the other file, and offers no server pick. A page that moves to the
+    // ruled out file by itself is cut off and replaced the same way.
+    func testTitleWithOneServerRecoversOnThatServer() {
+        openOneServer("stuck,plays")
+        var seen: [String] = []
+        let played = wait(40) {
+            let now = self.playerState
+            if now != seen.last { seen.append(now) }
+            return now == "web playing"
+        }
+        note("One server recovery", seen.joined(separator: " > ") + " | loads: " + words("player-attempts")
+             + " | servers: " + words("player-sources"))
+        if !played { shot("One server title did not recover") }
+        XCTAssertTrue(played, "The player did not recover on its one server: \(playerState)")
+        XCTAssertFalse(seen.contains { $0.contains(" failed ") }, "The failure screen showed during recovery.")
+        XCTAssertEqual(words("player-attempts"), "auto remote no-progress > auto=nebula",
+                       "The recovered picture is not the allowed file.")
+        XCTAssertEqual(words("player-sources"), "excluded aurora, preferred nebula")
+        XCTAssertFalse(el("player-server").exists, "A server pick is offered though the title has one file.")
+        XCTAssertFalse(el("player-error").exists, "A failure is showing over a playing picture.")
+        let first = playerSeconds
+        XCTAssertTrue(wait(8) { self.playerSeconds > first }, "The clock is not moving on the one server.")
+        shot("One server title recovered")
+
+        // The recovered picture answers the same controls and stays on its file.
+        press("player-toggle")
+        says("player-state", "web paused")
+        press("player-toggle")
+        says("player-state", "web playing")
+        XCTAssertEqual(words("player-attempts"), "auto remote no-progress > auto=nebula",
+                       "Pause and play started another load.")
+        press("player-close")
+        shows(el("feature-tt1375666"), "Home after the player")
+        app.terminate()
+
+        openOneServer("strays,plays")
+        let replaced = wait(40) { self.words("player-attempts") == "auto=aurora remote excluded-server > auto=nebula" }
+        note("Stray page", words("player-attempts") + " | " + playerState)
+        if !replaced { shot("Ruled out file was not replaced") }
+        XCTAssertTrue(replaced, "A page on the ruled out file was not replaced: \(words("player-attempts"))")
+        says("player-state", "web playing", within: 20)
+        XCTAssertFalse(el("player-server").exists, "A server pick is offered though the title has one file.")
+        let after = playerSeconds
+        XCTAssertTrue(wait(8) { self.playerSeconds > after }, "The clock is not moving after the page was replaced.")
+        shot("Ruled out file replaced")
+        press("player-close")
+        shows(el("feature-tt1375666"), "Home after the player")
+    }
+
+    // The one allowed file fails twice: the failure shows after two loads
+    // with no Other server, stays, and Try again asks for the same file.
+    func testTitleWithOneServerOffersNoOtherServer() {
+        openOneServer("stuck,stuck,plays")
+        says("player-state", "web failed remote no-progress", within: 40)
+        let loads = "auto remote no-progress > auto remote no-progress"
+        XCTAssertEqual(words("player-attempts"), loads)
+        XCTAssertEqual(words("player-sources"), "excluded aurora, preferred nebula")
+        says("player-title", "Inception")
+        says("player-error", "This source stopped responding.")
+        shows(el("player-retry"), "Try again")
+        shows(el("player-report"), "Report a problem")
+        XCTAssertFalse(el("player-other-server").exists, "Other server is offered though the title has one file.")
+        shot("One server title gave up")
+        Thread.sleep(forTimeInterval: 4)
+        XCTAssertEqual(words("player-attempts"), loads, "The player loaded again after giving up.")
+        says("player-state", "web failed remote no-progress")
+
+        press("player-retry")
+        says("player-state", "web playing", within: 20)
+        XCTAssertEqual(words("player-attempts"), loads + " > auto=nebula", "Try again did not play the allowed file.")
+        XCTAssertFalse(el("player-server").exists, "A server pick is offered though the title has one file.")
+        let first = playerSeconds
+        XCTAssertTrue(wait(8) { self.playerSeconds > first }, "The clock is not moving after Try again.")
+        shot("One server title after Try again")
         press("player-close")
         shows(el("feature-tt1375666"), "Home after the player")
     }

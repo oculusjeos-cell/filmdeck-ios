@@ -176,13 +176,88 @@ final class FilmDeckLiveTests: DeckCase {
         press("poster-" + id)
     }
 
+    private final class Ruling: @unchecked Sendable {
+        var status = 0
+        var excluded: [String] = []
+        var preferred = "none"
+        var failure = "no answer"
+    }
+
+    // FilmDeck's ruling on one episode's servers, read by the test itself from
+    // the headers of the page the player loads. Nothing is sent but the address.
+    private func ruling(_ imdb: String, season: Int, episode: Int) -> Ruling {
+        var address = URLComponents(string: "https://movies.navideck.xyz/p/cinesrc/" + imdb)
+        address?.queryItems = [URLQueryItem(name: "kind", value: "tv"), URLQueryItem(name: "s", value: String(season)),
+                               URLQueryItem(name: "e", value: String(episode))]
+        let found = Ruling()
+        guard let url = address?.url else { return found }
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        let done = DispatchSemaphore(value: 0)
+        URLSession.shared.dataTask(with: request) { _, response, error in
+            defer { done.signal() }
+            let answer = response as? HTTPURLResponse
+            found.status = answer?.statusCode ?? 0
+            found.failure = error.map { String(describing: $0) } ?? "status \(found.status)"
+            let names = (answer?.value(forHTTPHeaderField: "X-FilmDeck-Cine-Excluded") ?? "").components(separatedBy: ",")
+            found.excluded = names.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+                .filter { $0 == "nebula" || $0 == "aurora" }
+            found.preferred = answer?.value(forHTTPHeaderField: "X-FilmDeck-Cine-Preferred") ?? "none"
+        }.resume()
+        _ = done.wait(timeout: .now() + 40)
+        return found
+    }
+
+    // An outside source may have a file FilmDeck rules out for the episode.
+    // The service has to send the ruling this episode is known to have. When
+    // the outside source is what plays, the player must have read the ruling
+    // from the page it loaded, must be playing a file the ruling allows, and
+    // must not offer the other one.
+    private func checkServers(_ name: String, engine: String, imdb: String, season: Int, episode: Int,
+                              ruledOut: [String]) {
+        let sources = words("player-sources")
+        let loads = words("player-attempts")
+        let served = ruling(imdb, season: season, episode: episode)
+        note(name + " servers in the app", sources + " | loads: " + loads)
+        note(name + " servers from the service", "status \(served.status), excluded: "
+             + (served.excluded.isEmpty ? "none" : served.excluded.joined(separator: " ")) + ", preferred: " + served.preferred)
+        if served.status != 200 {
+            // The test could not read the ruling itself. That is the service or the network.
+            note(name + " ruling remote failure", served.failure)
+        }
+        for file in ruledOut {
+            XCTAssertTrue(served.excluded.contains(file),
+                          "The service did not send its ruling against \(file) for \(name): \(served.failure), "
+                          + "excluded: \(served.excluded). That is the service or the network, not the app.")
+        }
+        guard engine == "web" else { return }
+        XCTAssertNotEqual(sources, "unknown", "The page for \(name) answered and the player read no ruling from it.")
+        var barred: [String] = []
+        if sources.hasPrefix("excluded ") {
+            let list = sources.dropFirst("excluded ".count).components(separatedBy: ",")[0]
+            barred = list.components(separatedBy: " ").filter { !$0.isEmpty }
+        }
+        for file in served.excluded {
+            XCTAssertTrue(barred.contains(file),
+                          "The service rules out \(file) for \(name) and the player did not read it: \(sources)")
+        }
+        let last = loads.components(separatedBy: " > ").last ?? ""
+        for file in barred {
+            XCTAssertFalse(last.contains("=" + file), "\(name) is playing \(file), which the service ruled out: \(loads)")
+        }
+        if !barred.isEmpty {
+            XCTAssertFalse(el("player-server").exists, "A server pick is offered for \(name) though it has one file.")
+        }
+    }
+
     // Plays one exact episode and checks it in whichever player it lands in.
-    private func watchEpisode(_ name: String, heading: String) {
+    private func watchEpisode(_ name: String, heading: String, imdb: String, season: Int, episode: Int,
+                              ruledOut: [String] = []) {
         says("player-title", heading)
         let state = mustPlay(name)
         guard state.hasSuffix(" playing") else { return }
         let engine = String(state.dropLast(" playing".count))
         note(name + " engine", engine)
+        checkServers(name, engine: engine, imdb: imdb, season: season, episode: episode, ruledOut: ruledOut)
         exercise(name, engine: engine)
         says("player-title", heading)
         press("player-close")
@@ -203,7 +278,10 @@ final class FilmDeckLiveTests: DeckCase {
         press(button("Season 2"), "Season 2")
         reach(el("episode-2-3"))
         press("episode-2-3")
-        watchEpisode("Breaking Bad S2 E3", heading: "Breaking Bad \u{00B7} S2 E3")
+        // This episode's Aurora file carries a promotion burned into the
+        // picture, so FilmDeck plays it from Nebula only.
+        watchEpisode("Breaking Bad S2 E3", heading: "Breaking Bad \u{00B7} S2 E3", imdb: "tt0903747", season: 2, episode: 3,
+                     ruledOut: ["aurora"])
         shows(el("episode-2-3"), "Episode list after closing")
     }
 
@@ -214,7 +292,7 @@ final class FilmDeckLiveTests: DeckCase {
         says("detail-title", "King of the Hill")
         says("play", "S1 E1", within: 30)
         press("play")
-        watchEpisode("King of the Hill S1 E1", heading: "King of the Hill \u{00B7} S1 E1")
+        watchEpisode("King of the Hill S1 E1", heading: "King of the Hill \u{00B7} S1 E1", imdb: "tt0118375", season: 1, episode: 1)
         shows(el("play"), "Details after closing")
     }
 

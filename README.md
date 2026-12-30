@@ -20,6 +20,8 @@ FilmDeck's own media plays through AVFoundation. Outside sources play in a locke
 
 FilmDeck's own media is always tried first. The outside source has two real files for a title, Nebula and Aurora, and Automatic leaves the pick to the service. When a load of the outside source fails, the player recovers by itself from the same spot, with no failure screen in between. A page that never reached the phone, or that stopped there, is loaded once more. A page that had its full window and gave no picture, a picture that stops moving for 25 seconds, and a file that does not match the title all move to the other real file. One start makes at most three loads and never asks the same file twice for the same reason, so it cannot loop. A wrong language or a wrong identity is the service's ruling and is final. Nothing loads again once the viewer has paused or closed the player. Every load has its own page, token and number, so a late message from an earlier load is dropped, and the page on screen is always the live one. When nothing is left to try, the failure shows with Try again, Other server and Report a problem.
 
+The service can rule a file out for one title, for example when that file has something burned into the picture. It says so in the headers of its own player page, `X-FilmDeck-Cine-Excluded` (the files it will not play) and `X-FilmDeck-Cine-Preferred` (the one it plays instead), and the player reads them from the page request it already makes. A ruled out file is never asked for. When one file is left, the server pick and Other server are not shown, because there is nothing to pick, and recovery is one fresh load of that same file. A request made before the ruling was known is answered by the service with the allowed file, and the player then reports the file that is really playing. A page that moves to the ruled out file by itself is cut off and loaded fresh once. A title with no such headers has both files open.
+
 ## Appearance
 
 Profile offers exactly three monochrome looks: Midnight (pure black, the default), Dark (neutral charcoal) and Light. The choice is kept on the phone. There is no accent color. Red is used only for errors and the live badge. Controls that float over content, the tab bar and sheets use the system Liquid Glass. The tab bar shrinks while a page scrolls down. Sheets grow from the control that opened them, offer a compact and a tall size, and can be dragged away. Reduce Motion replaces the zoom with the plain system transition.
@@ -30,7 +32,7 @@ The player (also when playback fails), each title page and Profile can send a re
 
 ## Tests
 
-Unit tests in Tests cover the catalog, the service's lists (order, saved copy, lists that are missing or cannot be reached), playback addresses, the outside source's recovery plan and the player recovering from scripted failures, the library, accounts, Drive requests, reports and themes with a recorded transport. UI tests in UITests run the app with launch arguments:
+Unit tests in Tests cover the catalog, the service's lists (order, saved copy, lists that are missing or cannot be reached), playback addresses, the outside source's recovery plan and the player recovering from scripted failures, the service's ruling on a title's servers, the library, accounts, Drive requests, reports and themes with a recorded transport. UI tests in UITests run the app with launch arguments:
 
 | Argument | Effect |
 | --- | --- |
@@ -41,7 +43,8 @@ Unit tests in Tests cover the catalog, the service's lists (order, saved copy, l
 | `--feeds-shift` | Every chart changes after its first answer: a title leaves Trending Now and a newer release comes out |
 | `--feeds-cut` | Every list fails the second time it is asked for, then answers again |
 | `--feeds-stale`, `--feeds-bare` | The service says its charts are old, or has only its first lists and says nothing about their age |
-| `--player-outside=stuck,plays` | Play through a scripted outside source. Each load follows the next word: `plays`, `stuck`, `quiet`, `absent`, `stalls`, `wilts`, `dub` or `drops` |
+| `--player-outside=stuck,plays` | Play through a scripted outside source. Each load follows the next word: `plays`, `stuck`, `quiet`, `absent`, `stalls`, `wilts`, `dub`, `drops` or `strays` |
+| `--player-excluded=aurora` `--player-preferred=nebula` | With `--player-outside`: the scripted page rules a file out for the title, in the words of the service's headers |
 | `--theme-dark`, `--theme-light`, `--reduce-motion` | Start in a look, or with plain transitions |
 | `--ui-live` | The real service as a guest. Every change, including reports, is refused inside the app |
 

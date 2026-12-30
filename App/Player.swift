@@ -139,6 +139,14 @@ struct PlayerView: View {
                         .accessibilityIdentifier("player-presses")
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                         .allowsHitTesting(false)
+                    // And what FilmDeck said about this title's servers.
+                    Color.clear
+                        .frame(width: 1, height: 1)
+                        .accessibilityElement()
+                        .accessibilityLabel(model.sources)
+                        .accessibilityIdentifier("player-sources")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                        .allowsHitTesting(false)
                 }
             } else {
                 ProgressView().tint(Palette.onArt)
@@ -159,7 +167,7 @@ struct PlayerView: View {
                 if arguments.contains("--player-down") { fresh.stumbles = 1 }
                 // A scripted outside source: each load follows the next step.
                 if let steps = OutsideStage.steps(in: arguments) {
-                    let stage = OutsideStage(steps)
+                    let stage = OutsideStage(steps, rule: OutsideStage.rule(in: arguments))
                     fresh.pace = .quick
                     fresh.stage = { url, server, start in stage.surface(url, server, start) }
                 }
@@ -294,7 +302,8 @@ struct PlayerView: View {
                 Spacer(minLength: 8)
                 // One glass capsule holds the small choices, so the picture stays clear.
                 HStack(spacing: 0) {
-                    if model.kind == .web { serverMenu(model) }
+                    // Shown only when there is more than one server to pick.
+                    if model.choices.count > 1 { serverMenu(model) }
                     if !model.tracks.isEmpty { captionMenu(model) }
                     Button { model.toggleMute(); reveal(toggle: false) } label: {
                         Image(systemName: model.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
@@ -442,7 +451,7 @@ struct PlayerView: View {
 
     private func serverMenu(_ model: PlayerModel) -> some View {
         Menu {
-            ForEach(WebServer.allCases) { choice in
+            ForEach(model.choices) { choice in
                 Button {
                     model.choose(choice)
                 } label: {

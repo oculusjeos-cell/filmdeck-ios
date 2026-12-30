@@ -537,6 +537,8 @@ enum OutsideStep: String {
     case dub
     // The page stops on this phone.
     case drops
+    // The page moves by itself to a file FilmDeck ruled out for the title.
+    case strays
 }
 
 // The outside source for scripted test runs. Each load takes the next step
@@ -545,11 +547,23 @@ enum OutsideStep: String {
 final class OutsideStage {
     private var steps: [OutsideStep]
     private let beat: Duration
+    // What FilmDeck's page says about the title's servers on every load.
+    private let rule: ServerRule
     private(set) var made: [ScriptedSurface] = []
 
-    init(_ steps: [OutsideStep], beat: Duration = .milliseconds(500)) {
+    init(_ steps: [OutsideStep], beat: Duration = .milliseconds(500), rule: ServerRule = .open) {
         self.steps = steps
         self.beat = beat
+        self.rule = rule
+    }
+
+    // The ruling in flags such as --player-excluded=aurora --player-preferred=nebula,
+    // in the words FilmDeck's headers use.
+    static func rule(in arguments: [String]) -> ServerRule {
+        func value(_ flag: String) -> String? {
+            arguments.first { $0.hasPrefix(flag) }.map { String($0.dropFirst(flag.count)) }
+        }
+        return ServerRule(excluded: value("--player-excluded="), preferred: value("--player-preferred="))
     }
 
     // The script in a flag such as --player-outside=stuck,plays.
@@ -561,7 +575,7 @@ final class OutsideStage {
 
     func surface(_ url: URL, _ server: WebServer, _ start: Double) -> any OutsideSurface {
         let step = steps.isEmpty ? OutsideStep.plays : steps.removeFirst()
-        let fresh = ScriptedSurface(step: step, url: url, server: server, start: start, beat: beat)
+        let fresh = ScriptedSurface(step: step, url: url, server: server, start: start, beat: beat, rule: rule)
         made.append(fresh)
         return fresh
     }
@@ -573,12 +587,17 @@ final class OutsideStage {
 final class ScriptedSurface: OutsideSurface {
     var onEvent: ((ShellEvent) -> Void)?
     var onFailure: ((String, Bool) -> Void)?
+    var onRule: ((ServerRule) -> Void)?
     private(set) var arrived = false
     private(set) var ended = false
     private(set) var commands: [String] = []
     let step: OutsideStep
     let url: URL
     let server: WebServer
+    // The file this load answers with. Like FilmDeck, it answers a request
+    // for a ruled out file with the one it plays instead.
+    let file: WebServer
+    private let rule: ServerRule
     private let length = 2_820.0
     private let first: Double
     private var time: Double
@@ -587,10 +606,14 @@ final class ScriptedSurface: OutsideSurface {
     private var rest = 0
     private var work: Task<Void, Never>?
 
-    init(step: OutsideStep, url: URL, server: WebServer, start: Double, beat: Duration) {
+    init(step: OutsideStep, url: URL, server: WebServer, start: Double, beat: Duration, rule: ServerRule = .open) {
         self.step = step
         self.url = url
         self.server = server
+        self.rule = rule
+        let answer = rule.stand(in: server).file
+        // A page that strays ends up on a file the ruling left out.
+        file = step == .strays ? (WebServer.files.first { rule.excluded.contains($0) } ?? answer) : answer
         // Like the page, it resumes only from five seconds in.
         first = start >= 5 ? start.rounded(.down) : 0
         time = first
@@ -608,6 +631,8 @@ final class ScriptedSurface: OutsideSurface {
 
     private func turn(_ beat: Int) {
         if step != .absent { arrived = true }
+        // The ruling comes with the page's first answer, ahead of anything it says.
+        if beat == 1, step != .absent { onRule?(rule) }
         switch step {
         case .absent, .quiet:
             break
@@ -615,14 +640,14 @@ final class ScriptedSurface: OutsideSurface {
             if beat == 2 { onEvent?(.failed("no-progress")) }
         case .dub:
             if beat == 1 {
-                onEvent?(.server(server.file.rawValue))
+                onEvent?(.server(file.rawValue))
                 onEvent?(.failed("wrong-language"))
             }
         case .drops:
             if beat == 1 { onFailure?("page-stopped", false) }
-        case .plays, .stalls, .wilts:
+        case .plays, .stalls, .wilts, .strays:
             if beat == 1 {
-                onEvent?(.server(server.file.rawValue))
+                onEvent?(.server(file.rawValue))
                 onEvent?(.state(time: time, duration: length, paused: false, muted: muted))
                 return
             }
@@ -675,6 +700,7 @@ final class ScriptedSurface: OutsideSurface {
         work = nil
         onEvent = nil
         onFailure = nil
+        onRule = nil
     }
 }
 #endif

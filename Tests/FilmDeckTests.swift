@@ -454,13 +454,164 @@ final class FilmDeckTests: XCTestCase {
         XCTAssertEqual(picked.next(after: "no-stream", on: .aurora, playing: nil), .auto)
     }
 
+    // MARK: Servers FilmDeck rules out for a title
+
+    func testServerRulingIsReadFromFilmDecksOwnHeaders() throws {
+        XCTAssertEqual(WebServer.files, [.nebula, .aurora])
+        XCTAssertEqual(ServerRule.open, ServerRule())
+        XCTAssertEqual(ServerRule.open.allowed, [.nebula, .aurora])
+        XCTAssertEqual(ServerRule.open.choices, [.auto, .nebula, .aurora])
+        XCTAssertEqual(ServerRule.open.words, "open")
+        XCTAssertEqual(ServerRule.open.stand(in: .aurora), .aurora)
+
+        // One file ruled out: the other is the only one, so there is nothing to pick.
+        let pinned = ServerRule(excluded: "aurora", preferred: "nebula")
+        XCTAssertEqual(pinned.excluded, [.aurora])
+        XCTAssertEqual(pinned.preferred, .nebula)
+        XCTAssertEqual(pinned.allowed, [.nebula])
+        XCTAssertTrue(pinned.choices.isEmpty)
+        XCTAssertEqual(pinned.stand(in: .aurora), .nebula)
+        XCTAssertEqual(pinned.stand(in: .auto), .auto)
+        XCTAssertEqual(pinned.stand(in: .nebula), .nebula)
+        XCTAssertEqual(pinned.words, "excluded aurora, preferred nebula")
+        XCTAssertEqual(pinned.unread, 0)
+        XCTAssertNotEqual(pinned, .open)
+
+        // The other way round, with no preference named: Automatic stands in.
+        let flipped = ServerRule(excluded: "nebula")
+        XCTAssertEqual(flipped.allowed, [.aurora])
+        XCTAssertNil(flipped.preferred)
+        XCTAssertEqual(flipped.stand(in: .nebula), .auto)
+        XCTAssertEqual(flipped.stand(in: .aurora), .aurora)
+        XCTAssertEqual(flipped.words, "excluded nebula")
+
+        // A list with spaces, an empty entry and a name that is not one of the
+        // two files. The odd name is counted, and a preferred file that is
+        // also ruled out is no preference.
+        let loose = ServerRule(excluded: " aurora , orbit,,NEBULA", preferred: "nebula")
+        XCTAssertEqual(loose.excluded, [.aurora, .nebula])
+        XCTAssertNil(loose.preferred)
+        XCTAssertEqual(loose.unread, 1)
+        XCTAssertTrue(loose.allowed.isEmpty)
+        XCTAssertTrue(loose.choices.isEmpty)
+        XCTAssertEqual(loose.stand(in: .aurora), .auto)
+        XCTAssertEqual(loose.words, "excluded nebula aurora")
+        // Automatic is not a file, so it cannot be ruled out or preferred.
+        let odd = ServerRule(excluded: "auto", preferred: "auto, elsewhere")
+        XCTAssertTrue(odd.excluded.isEmpty)
+        XCTAssertNil(odd.preferred)
+        XCTAssertEqual(odd.unread, 3)
+        XCTAssertEqual(odd.choices, [.auto, .nebula, .aurora])
+        // A preference alone rules nothing out.
+        XCTAssertEqual(ServerRule(preferred: "nebula").choices, [.auto, .nebula, .aurora])
+        XCTAssertEqual(ServerRule(preferred: "nebula").words, "open")
+
+        // The headers of FilmDeck's own answer, whatever case their names arrive in.
+        let url = try XCTUnwrap(URL(string: "https://movies.navideck.xyz/p/cinesrc/tt0903747?fd-load=tok&kind=tv&s=2&e=3"))
+        for names in [["x-filmdeck-cine-excluded", "x-filmdeck-cine-preferred"],
+                      ["X-FilmDeck-Cine-Excluded", "X-FilmDeck-Cine-Preferred"]] {
+            let answer = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: [
+                names[0]: "aurora", names[1]: "nebula", "Content-Type": "text/html; charset=utf-8"
+            ]))
+            XCTAssertEqual(ServerRule(answer), pinned, names[0])
+        }
+        // An answer with no such headers leaves both files open.
+        let plain = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                                                  headerFields: ["Content-Type": "text/html; charset=utf-8"]))
+        XCTAssertEqual(ServerRule(plain), .open)
+        XCTAssertEqual(ServerRule.excludedHeader, "X-FilmDeck-Cine-Excluded")
+        XCTAssertEqual(ServerRule.preferredHeader, "X-FilmDeck-Cine-Preferred")
+    }
+
+    func testRecoveryNeverAsksForAFileFilmDeckRuledOut() {
+        // The one file ran out of time: one fresh load of it, then the viewer.
+        var late = Recovery()
+        late.barred = [.aurora]
+        late.began(.auto)
+        XCTAssertEqual(late.next(after: "no-progress", on: .auto, playing: nil), .auto)
+        late.began(.auto)
+        XCTAssertNil(late.next(after: "no-progress", on: .auto, playing: nil))
+        XCTAssertEqual(late.loads, 2)
+
+        // The page never reached the phone: the same single fresh load.
+        for reason in ["no-response", "page-load-1001", "page-status-503", "page-stopped"] {
+            var absent = Recovery()
+            absent.barred = [.aurora]
+            absent.began(.auto)
+            XCTAssertEqual(absent.next(after: reason, on: .auto, playing: nil), .auto, reason)
+            absent.began(.auto)
+            XCTAssertNil(absent.next(after: reason, on: .auto, playing: nil), reason)
+        }
+
+        // A picture that stopped has no other file to move to, so it gets the fresh load.
+        for reason in ["stalled", "slow-start", "stalled-start", "silent", "source-down"] {
+            var still = Recovery()
+            still.barred = [.aurora]
+            still.began(.auto)
+            still.heard("nebula")
+            XCTAssertEqual(still.next(after: reason, on: .auto, playing: .nebula), .auto, reason)
+            still.began(.auto)
+            still.heard("nebula")
+            XCTAssertNil(still.next(after: reason, on: .auto, playing: .nebula), reason)
+            XCTAssertEqual(still.loads, 2)
+        }
+
+        // A file that is no good is not loaded again, and the ruled out one is not a way out.
+        for reason in ["no-stream", "runtime-mismatch"] {
+            var bad = Recovery()
+            bad.barred = [.aurora]
+            bad.began(.auto)
+            bad.heard("nebula")
+            XCTAssertNil(bad.next(after: reason, on: .auto, playing: .nebula), reason)
+            XCTAssertEqual(bad.loads, 1)
+        }
+
+        // A language or identity ruling is still final.
+        for reason in ["wrong-language", "source-identity-mismatch", "not-in-library", "special"] {
+            var ruled = Recovery()
+            ruled.barred = [.aurora]
+            ruled.began(.auto)
+            XCTAssertNil(ruled.next(after: reason, on: .auto, playing: nil), reason)
+        }
+
+        // The page came up on the ruled out file: one fresh load of the allowed one.
+        XCTAssertEqual(Recovery.remedy(for: "excluded-server"), .reload)
+        XCTAssertEqual(ShellEvent.words(for: "excluded-server"), "This source did not match the title.")
+        for server in [WebServer.auto, .nebula] {
+            var strayed = Recovery()
+            strayed.barred = [.aurora]
+            strayed.began(server)
+            strayed.heard("aurora")
+            XCTAssertEqual(strayed.next(after: "excluded-server", on: server, playing: .aurora), server)
+            strayed.began(server)
+            strayed.heard("aurora")
+            XCTAssertNil(strayed.next(after: "excluded-server", on: server, playing: .aurora))
+        }
+
+        // Only Aurora allowed: the same bounds on the other file.
+        var flipped = Recovery()
+        flipped.barred = [.nebula]
+        flipped.began(.aurora)
+        XCTAssertEqual(flipped.next(after: "no-progress", on: .aurora, playing: nil), .aurora)
+        flipped.began(.aurora)
+        XCTAssertNil(flipped.next(after: "no-progress", on: .aurora, playing: nil))
+
+        // With one file there is no other server to offer.
+        XCTAssertNil(Recovery.manual(after: .auto, playing: nil, barred: [.aurora]))
+        XCTAssertNil(Recovery.manual(after: .nebula, playing: .nebula, barred: [.aurora]))
+        XCTAssertNil(Recovery.manual(after: .auto, playing: .aurora, barred: [.aurora]))
+        XCTAssertNil(Recovery.manual(after: .aurora, playing: .aurora, barred: [.nebula]))
+        XCTAssertNil(Recovery.manual(after: .auto, playing: nil, barred: [.nebula, .aurora]))
+        XCTAssertEqual(Recovery.manual(after: .auto, playing: nil, barred: []), .aurora)
+    }
+
     #if DEBUG
     @MainActor
-    private func staged(_ steps: [OutsideStep]) -> (PlayerModel, OutsideStage) {
+    private func staged(_ steps: [OutsideStep], rule: ServerRule = .open) -> (PlayerModel, OutsideStage) {
         let library = Library(defaults: nil, api: API(transport: StubTransport { _ in nil }, jar: MemoryJar()))
         let model = PlayerModel(item: Selection(series, season: 2, episode: 3), library: library,
                                 store: WKWebsiteDataStore.nonPersistent(), simulated: true)
-        let stage = OutsideStage(steps, beat: .milliseconds(40))
+        let stage = OutsideStage(steps, beat: .milliseconds(40), rule: rule)
         model.pace = Pace(start: 2, stall: 2, buffer: 0.4)
         model.stage = { url, server, start in stage.surface(url, server, start) }
         return (model, stage)
@@ -613,6 +764,149 @@ final class FilmDeckTests: XCTestCase {
         XCTAssertEqual(ruledStage.made.count, 1, "A ruled out title was loaded again.")
         XCTAssertEqual(ruled.trail, "auto=nebula remote wrong-language")
         ruled.close()
+    }
+
+    // FilmDeck plays one file for the title. The player recovers on that
+    // file with one fresh load, never asks for the other, and offers no pick.
+    @MainActor
+    func testTitleWithOneServerRecoversOnThatServer() async {
+        let pinned = ServerRule(excluded: "aurora", preferred: "nebula")
+        let (model, stage) = staged([.stuck], rule: pinned)
+        await model.start()
+        // Nothing is offered before FilmDeck's page has answered.
+        XCTAssertEqual(model.sources, "unknown")
+        XCTAssertTrue(model.choices.isEmpty)
+        let played = await until { model.status == "web playing" }
+        XCTAssertTrue(played, model.status + " | " + model.trail)
+        XCTAssertEqual(model.trail, "auto remote no-progress > auto=nebula")
+        XCTAssertEqual(model.server, .auto)
+        XCTAssertEqual(model.source, "nebula")
+        XCTAssertEqual(model.sources, "excluded aurora, preferred nebula")
+        XCTAssertEqual(model.limits, pinned)
+        XCTAssertTrue(model.choices.isEmpty, "A title with one file still offers a server pick.")
+        XCTAssertEqual(stage.made.count, 2)
+        XCTAssertEqual(stage.made.map { $0.server }, [.auto, .auto])
+        XCTAssertEqual(stage.made.map { $0.file }, [.nebula, .nebula])
+        XCTAssertFalse(stage.made.contains { $0.url.absoluteString.contains("aurora") }, "The ruled out file was asked for.")
+        // The fresh load is a new page with its own token, and the first is shut.
+        XCTAssertEqual(Set(stage.made.map { $0.url.absoluteString }).count, 2)
+        XCTAssertEqual(stage.made.map { $0.ended }, [true, false])
+        let facts = model.reportSubject.context ?? ""
+        XCTAssertTrue(facts.contains("server=auto, file=nebula, only=nebula, loads=2"), facts)
+
+        // Neither way of asking for the other file does anything.
+        model.choose(.aurora)
+        model.choose(.nebula)
+        model.otherServer()
+        try? await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(stage.made.count, 2, "A title with one file was loaded on another.")
+        XCTAssertEqual(model.status, "web playing")
+        XCTAssertEqual(model.source, "nebula")
+        model.close()
+
+        // A title with both files open keeps every pick, and a pick is honoured.
+        let (open, openStage) = staged([])
+        await open.start()
+        let started = await until { open.status == "web playing" }
+        XCTAssertTrue(started, open.status + " | " + open.trail)
+        XCTAssertEqual(open.sources, "open")
+        XCTAssertEqual(open.choices, [.auto, .nebula, .aurora])
+        XCTAssertFalse((open.reportSubject.context ?? "").contains("only="))
+        open.choose(.aurora)
+        let moved = await until { open.status == "web playing" && open.source == "aurora" }
+        XCTAssertTrue(moved, open.status + " | " + open.trail)
+        XCTAssertEqual(open.trail, "auto=nebula > picked aurora=aurora")
+        XCTAssertEqual(open.server, .aurora)
+        XCTAssertEqual(openStage.made.map { $0.file }, [.nebula, .aurora])
+        open.close()
+    }
+
+    // Every load of the one file fails: two loads, then the failure with no
+    // Other server, and Try again asks for the same one file.
+    @MainActor
+    func testTitleWithOneServerEndsWithoutAnOtherServer() async {
+        let (model, stage) = staged([.stuck, .stuck], rule: ServerRule(excluded: "aurora", preferred: "nebula"))
+        await model.start()
+        let gaveUp = await until { model.status == "web failed remote no-progress" }
+        XCTAssertTrue(gaveUp, model.status + " | " + model.trail)
+        XCTAssertEqual(model.trail, "auto remote no-progress > auto remote no-progress")
+        XCTAssertEqual(model.failureWords, "This source stopped responding.")
+        XCTAssertFalse(model.canSwitch, "Other server is offered though the title has one file.")
+        try? await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(stage.made.count, 2, "The player loaded again after giving up.")
+        model.otherServer()
+        try? await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(stage.made.count, 2, "Other server loaded a title that has one file.")
+        XCTAssertEqual(model.status, "web failed remote no-progress")
+
+        model.retry()
+        let played = await until { model.status == "web playing" }
+        XCTAssertTrue(played, model.status + " | " + model.trail)
+        XCTAssertEqual(model.trail, "auto remote no-progress > auto remote no-progress > auto=nebula")
+        XCTAssertEqual(model.source, "nebula")
+        XCTAssertEqual(stage.made.count, 3)
+        XCTAssertEqual(stage.made.map { $0.file }, [.nebula, .nebula, .nebula])
+        XCTAssertFalse(stage.made.contains { $0.url.absoluteString.contains("aurora") }, "The ruled out file was asked for.")
+        model.close()
+    }
+
+    // The ruling is not known until a page answers. A load that had already
+    // asked for the other file is answered with the allowed one, and the
+    // player then says what is really playing.
+    @MainActor
+    func testRequestForARuledOutServerEndsOnTheAllowedFile() async {
+        let (model, stage) = staged([.absent, .absent], rule: ServerRule(excluded: "aurora", preferred: "nebula"))
+        await model.start()
+        let played = await until(20) { model.status == "web playing" }
+        XCTAssertTrue(played, model.status + " | " + model.trail)
+        // The trail keeps what was asked for and what came back.
+        XCTAssertEqual(model.trail, "auto local no-response > auto local no-response > aurora=nebula")
+        XCTAssertEqual(stage.made.map { $0.server }, [.auto, .auto, .aurora])
+        XCTAssertEqual(stage.made[2].file, .nebula)
+        XCTAssertEqual(model.server, .nebula, "The player still says it is on the ruled out server.")
+        XCTAssertEqual(model.source, "nebula")
+        XCTAssertEqual(model.sources, "excluded aurora, preferred nebula")
+        XCTAssertTrue(model.choices.isEmpty)
+        let facts = model.reportSubject.context ?? ""
+        XCTAssertTrue(facts.contains("server=nebula, file=nebula, only=nebula, loads=3"), facts)
+        XCTAssertFalse(facts.contains("aurora"), facts)
+        let before = model.elapsed
+        let moving = await until { model.elapsed > before }
+        XCTAssertTrue(moving, "The clock is not moving on the allowed file.")
+        model.close()
+    }
+
+    // A page that moves by itself to the ruled out file is cut off and
+    // loaded fresh on the allowed one. If it does so again the player stops.
+    @MainActor
+    func testPageThatMovesToARuledOutFileIsReplaced() async {
+        let pinned = ServerRule(excluded: "aurora", preferred: "nebula")
+        let (model, stage) = staged([.strays], rule: pinned)
+        await model.start()
+        var shown = false
+        let played = await until {
+            if model.status == "web playing", model.source == "aurora" { shown = true }
+            return model.status == "web playing" && model.source == "nebula"
+        }
+        XCTAssertTrue(played, model.status + " | " + model.trail)
+        XCTAssertFalse(shown, "The ruled out file was shown as playing.")
+        XCTAssertEqual(model.trail, "auto=aurora remote excluded-server > auto=nebula")
+        XCTAssertEqual(stage.made.map { $0.file }, [.aurora, .nebula])
+        XCTAssertTrue(stage.made[0].commands.contains("hush"), "The ruled out file was not silenced.")
+        XCTAssertEqual(stage.made.map { $0.ended }, [true, false])
+        XCTAssertFalse(stage.made.contains { $0.url.absoluteString.contains("aurora") })
+        model.close()
+
+        let (lost, lostStage) = staged([.strays, .strays], rule: pinned)
+        await lost.start()
+        let gaveUp = await until { lost.status == "web failed remote excluded-server" }
+        XCTAssertTrue(gaveUp, lost.status + " | " + lost.trail)
+        XCTAssertEqual(lost.trail, "auto=aurora remote excluded-server > auto=aurora remote excluded-server")
+        XCTAssertEqual(lost.failureWords, "This source did not match the title.")
+        XCTAssertFalse(lost.canSwitch)
+        try? await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(lostStage.made.count, 2, "The player loaded again after giving up.")
+        lost.close()
     }
     #endif
 
