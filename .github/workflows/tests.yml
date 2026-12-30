@@ -1,4 +1,4 @@
-name: Tests
+name: Landscape capture
 # Full test run on Apple silicon. Manual only.
 on:
   workflow_dispatch:
@@ -48,14 +48,6 @@ jobs:
           echo "Picked: $(xcrun simctl list devices | grep "$udid")"
           xcrun simctl boot "$udid"
           echo "udid=$udid" >> "$GITHUB_OUTPUT"
-      - name: Build for iPhone (unsigned)
-        run: |
-          set -euo pipefail
-          xcodebuild -project FilmDeck.xcodeproj -scheme FilmDeck -configuration Release -destination 'generic/platform=iOS' \
-            -derivedDataPath DerivedData/device CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO build -quiet \
-            > "$RUNNER_TEMP/device.log" 2>&1 && status=0 || status=$?
-          grep -E "error:|warning:|fatal error:" "$RUNNER_TEMP/device.log" | sort -u | head -80 || true
-          exit $status
       - name: Build for testing
         id: compiled
         if: ${{ !cancelled() && steps.simulator.outcome == 'success' }}
@@ -69,29 +61,23 @@ jobs:
           grep -E "error:|warning:|fatal error:" "$RUNNER_TEMP/sim.log" | sort -u | head -80 || true
           [ $status -eq 0 ] || exit $status
           xcrun simctl bootstatus "$SIMULATOR" -b
-      - name: Unit tests
-        if: ${{ !cancelled() && steps.compiled.outcome == 'success' }}
-        env:
-          SIMULATOR: ${{ steps.simulator.outputs.udid }}
-        run: |
-          xcodebuild -project FilmDeck.xcodeproj -scheme FilmDeck -destination "platform=iOS Simulator,id=$SIMULATOR" \
-            -derivedDataPath DerivedData/simulator -resultBundlePath DerivedData/Unit.xcresult \
-            -only-testing:FilmDeckTests -parallel-testing-enabled NO \
-            -test-timeouts-enabled YES -default-test-execution-time-allowance 120 \
-            CODE_SIGNING_ALLOWED=NO test-without-building > "$RUNNER_TEMP/unit.log" 2>&1 && status=0 || status=$?
-          echo "::group::Failures"
-          grep -nE "error: -\[|: error:|XCTAssert|failed \(|Failed to" "$RUNNER_TEMP/unit.log" | head -60 || true
-          echo "::endgroup::"
-          grep -vE "^\s*$|IDELaunchReport|DVTDeviceOperation" "$RUNNER_TEMP/unit.log" | tail -200
-          exit $status
       - name: UI tests
         if: ${{ !cancelled() && steps.compiled.outcome == 'success' }}
         env:
           SIMULATOR: ${{ steps.simulator.outputs.udid }}
         run: |
+          mkdir -p "$RUNNER_TEMP/shots"
+          (
+            for n in {1..55}; do
+              sleep 2
+              xcrun simctl io "$SIMULATOR" screenshot --type=jpeg "$RUNNER_TEMP/shots/screen-$n.jpg" >/dev/null 2>&1 || break
+            done
+          ) &
+          poll=$!
+          trap 'kill "$poll" 2>/dev/null || true' EXIT
           xcodebuild -project FilmDeck.xcodeproj -scheme FilmDeck -destination "platform=iOS Simulator,id=$SIMULATOR" \
             -derivedDataPath DerivedData/simulator -resultBundlePath DerivedData/UI.xcresult \
-            -only-testing:FilmDeckUITests -parallel-testing-enabled NO -retry-tests-on-failure -test-iterations 2 \
+            -only-testing:FilmDeckUITests/FilmDeckUITests/testIsolatedGuestPlayback -parallel-testing-enabled NO -retry-tests-on-failure -test-iterations 2 \
             -test-timeouts-enabled YES -default-test-execution-time-allowance 300 \
             CODE_SIGNING_ALLOWED=NO test-without-building > "$RUNNER_TEMP/ui.log" 2>&1 && status=0 || status=$?
           echo "::group::Failures"
@@ -103,7 +89,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           mkdir -p "$RUNNER_TEMP/shots"
-          xcrun xcresulttool export attachments --path DerivedData/UI.xcresult --output-path "$RUNNER_TEMP/shots" || true
+          xcrun xcresulttool export attachments --path DerivedData/UI.xcresult --output-path "$RUNNER_TEMP/shots/ui" || true
       - name: Upload screenshots
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
