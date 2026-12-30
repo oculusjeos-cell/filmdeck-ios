@@ -48,16 +48,18 @@ struct HomeView: View {
         .background(Palette.canvas)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
+            ToolbarItem(placement: .principal) {
                 HStack(spacing: 6) {
                     Image(systemName: "play.rectangle.fill").foregroundStyle(Palette.action)
                     (Text("Film") + Text("Deck").foregroundColor(Palette.accent))
                         .font(.title2.weight(.black)).tracking(-0.7)
                 }
+                .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                .fixedSize()
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel("FilmDeck")
+                .accessibilityIdentifier("wordmark")
             }
-            .sharedBackgroundVisibility(.hidden)
         }
         .task { await refreshFresh() }
         .refreshable { await refreshFresh(); await deck.library.refresh() }
