@@ -538,7 +538,10 @@ final class Library {
             emailDelivery = status.accounts?.emailDelivery ?? true
         }
         guard current == epoch else { return }
-        guard await api.jar.header() != nil else {
+        let held = await api.jar.header()
+        // A sign-in that finished meanwhile owns the account now.
+        guard current == epoch else { return }
+        guard held != nil else {
             if account != nil { await leave() }
             await fetchImports()
             return
@@ -783,6 +786,10 @@ final class Library {
         device = fresh
         defaults?.set(fresh.uuidString, forKey: deviceKey)
     }
+
+    // Gives this phone its Drive identity before the first request, as a
+    // phone that has asked for a title already has. Test data starts this way.
+    func adoptDevice() { ensureDevice() }
 
     func fetchImports() async {
         guard account != nil || device != nil else {

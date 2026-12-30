@@ -5,6 +5,12 @@ import XCTest
 // When a remote source fails, the state is captured and logged, never hidden.
 final class FilmDeckLiveTests: DeckCase {
 
+    override func setUp() {
+        super.setUp()
+        // Real sources can take a while, and a failed one gets a second server.
+        executionTimeAllowance = 600
+    }
+
     // Waits until the player is playing or has given up, and returns its state.
     private func settle(_ name: String, within seconds: TimeInterval) -> String {
         var seen: [String] = []
@@ -42,6 +48,7 @@ final class FilmDeckLiveTests: DeckCase {
     private func exercise(_ name: String, engine: String) {
         XCTAssertEqual(app.links.count, 0, "A web link is showing in the player.")
         XCTAssertEqual(app.textFields.count, 0, "A web form is showing in the player.")
+        checkPicture(name, engine: engine, when: "upright")
         let first = playerSeconds
         let moving = wait(30) { self.playerSeconds > first + 1 }
         note(name + " clock", "From \(first) to \(playerSeconds) seconds.")
@@ -73,6 +80,19 @@ final class FilmDeckLiveTests: DeckCase {
         shot(name + " landscape")
         rotate(.portrait)
         shot(name + " portrait")
+        checkPicture(name, engine: engine, when: "upright again")
+    }
+
+    // An outside source is framed wider than tall even with the phone upright,
+    // so it has no reason to ask for the phone to be turned. Whether its own
+    // prompt shows can only be seen in the screenshots.
+    private func checkPicture(_ name: String, engine: String, when: String) {
+        guard engine == "web" else { return }
+        let frame = words("player-surface")
+        let sides = frame.components(separatedBy: " by ").compactMap { Int($0) }
+        note(name + " picture " + when, frame)
+        XCTAssertTrue(sides.count == 2 && sides[0] > sides[1],
+                      "The picture for \(name) is not wider than tall when \(when): \(frame)")
     }
 
     // FilmDeck's own copy of Inception plays in the native player.

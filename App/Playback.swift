@@ -204,6 +204,37 @@ enum Playback {
         return path
     }
 
+    // Why the native player gave up, as a short code that is safe to log:
+    // where the error came from and its number, never an address or a message.
+    static func failureCode(_ error: Error?) -> String {
+        func part(_ error: NSError) -> String {
+            let tag: String
+            switch error.domain {
+            case AVFoundationErrorDomain: tag = "avf"
+            case NSURLErrorDomain: tag = "url"
+            case NSOSStatusErrorDomain: tag = "os"
+            case "CoreMediaErrorDomain": tag = "cm"
+            case "FilmDeckMedia": tag = "media"
+            default: tag = "x"
+            }
+            return tag + String(error.code)
+        }
+        guard let error else { return "native-playback-failed" }
+        let top = error as NSError
+        var code = "native-playback-failed:" + part(top)
+        if let under = top.userInfo[NSUnderlyingErrorKey] as? NSError { code += ":" + part(under) }
+        return String(code.prefix(48))
+    }
+
+    // Where the outside source's picture sits: the whole screen when the phone
+    // is on its side, and a centered 16:9 frame when it is upright. The page
+    // is always wider than tall, so it never asks for the phone to be turned.
+    static func picture(in screen: CGSize) -> CGSize {
+        guard screen.width > 0, screen.height > 0 else { return .zero }
+        if screen.width >= screen.height { return screen }
+        return CGSize(width: screen.width, height: (screen.width * 9 / 16).rounded())
+    }
+
     static func clock(_ seconds: Double) -> String {
         guard seconds.isFinite, seconds >= 0 else { return "0:00" }
         let total = Int(seconds)
@@ -395,6 +426,9 @@ final class PlayerModel {
     @ObservationIgnored private var ticker: Task<Void, Never>?
     @ObservationIgnored private var captionLoad: Task<Void, Never>?
     @ObservationIgnored private(set) var directFailure: String?
+    // Fetches FilmDeck's own Drive media for the native player. Kept here
+    // because the asset does not keep it.
+    @ObservationIgnored private var loader: DriveLoader?
     // Test runs can make the first start fail, to show the failure screen.
     @ObservationIgnored var stumbles = 0
 
@@ -431,10 +465,11 @@ final class PlayerModel {
         case .loading: facts.append("state=loading")
         case .playing: facts.append("state=playing")
         case .paused: facts.append("state=paused")
-        case .failed(let reason, let remote): facts.append("state=failed " + (remote ? "remote" : "local") + " " + reason)
+        case .failed(let reason, let remote):
+            facts.append("state=failed " + (remote ? "remote" : "local") + " " + Report.code(reason))
         }
         if kind == .web { facts.append("server=" + server.rawValue) }
-        if let directFailure { facts.append("direct=" + directFailure) }
+        if let directFailure { facts.append("direct=" + Report.code(directFailure)) }
         facts.append("position=\(Int(elapsed))s")
         let provider: String?
         switch kind {
@@ -478,7 +513,10 @@ final class PlayerModel {
                 let config: PlayConfig = try await Site.send(request)
                 guard mine == run, !closed, !Task.isCancelled else { return }
                 if let media = Playback.media(config, for: item, token: token) {
-                    startNative(media, resume: resume)
+                    var session: String?
+                    if MediaRange.needsSession(media) { session = await library.api.jar.header() }
+                    guard mine == run, !closed, !Task.isCancelled else { return }
+                    startNative(media, resume: resume, session: session)
                     return
                 }
                 directFailure = "no-first-party-media"
@@ -524,7 +562,7 @@ final class PlayerModel {
             try? await Task.sleep(for: .seconds(seconds))
             guard !Task.isCancelled, let self, mine == self.run, !self.closed, self.phase == .loading else { return }
             if self.kind == .native {
-                self.restartWeb(from: self.elapsed, because: "native-start-timeout")
+                self.restartWeb(from: self.elapsed, because: self.loader?.failure ?? "native-start-timeout")
             } else {
                 self.fail(self.confirmed ? "no-progress" : "no-response", remote: false)
             }
@@ -554,8 +592,16 @@ final class PlayerModel {
         buffering = false
     }
 
-    private func startNative(_ url: URL, resume: Double) {
-        let media = AVPlayerItem(url: url)
+    private func startNative(_ url: URL, resume: Double, session: String?) {
+        let media: AVPlayerItem
+        let source = DriveLoader(transport: Site.transport, cookie: session)
+        if let asset = source.asset(for: url) {
+            // Drive media is read in small exact ranges, which is all it answers.
+            loader = source
+            media = AVPlayerItem(asset: asset)
+        } else {
+            media = AVPlayerItem(url: url)
+        }
         let engine = AVPlayer(playerItem: media)
         engine.isMuted = muted
         kind = .native
@@ -589,7 +635,9 @@ final class PlayerModel {
     private func syncNative() {
         guard kind == .native, let player, let media = player.currentItem else { return }
         if media.status == .failed || player.status == .failed {
-            restartWeb(from: elapsed, because: "native-playback-failed")
+            // Says which step failed: reading the file, or playing what was read.
+            let why = loader?.failure ?? Playback.failureCode(media.error ?? player.error)
+            restartWeb(from: elapsed, because: why)
             return
         }
         let length = media.duration.seconds
@@ -877,6 +925,8 @@ final class PlayerModel {
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
+        loader?.cancel()
+        loader = nil
         web?.teardown()
         web = nil
         kind = nil

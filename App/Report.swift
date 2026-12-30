@@ -55,6 +55,13 @@ struct Report: Equatable {
         return name.isEmpty ? nil : String(name.prefix(48))
     }
 
+    // A short state name such as "source-down". Anything else, an address
+    // above all, is reported only as "other".
+    static func code(_ text: String) -> String {
+        let name = text.lowercased()
+        return name.range(of: #"^[a-z0-9_.:-]{1,48}\z"#, options: .regularExpression) == nil ? "other" : name
+    }
+
     var trimmedNotes: String {
         String(notes.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Self.noteLimit))
     }
@@ -401,7 +408,7 @@ struct ReportSheet: View {
         // The player is always dark. Its report sheet still follows the app's theme.
         .environment(\.theme, deck.theme)
         .environment(\.colorScheme, deck.theme.scheme)
-        .environment(\.grow) { detent = .large }
+        .environment(\.grow, { detent = .large })
         .tint(Palette.text)
         .preferredColorScheme(deck.theme.scheme)
         .presentationDetents([.medium, .large], selection: $detent)

@@ -132,9 +132,23 @@ struct PlayerView: View {
             if let player = model.player { VideoSurface(player: player) }
         case .web:
             if let web = model.web {
-                WebSurface(view: web.view)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
+                GeometryReader { box in
+                    let frame = Playback.picture(in: box.size)
+                    WebSurface(view: web.view)
+                        .frame(width: frame.width, height: frame.height)
+                        .position(x: box.size.width / 2, y: box.size.height / 2)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    if deck.mode != .normal {
+                        // Test runs can read the shape the picture was given.
+                        Color.clear
+                            .frame(width: 1, height: 1)
+                            .accessibilityElement()
+                            .accessibilityLabel("\(Int(frame.width)) by \(Int(frame.height))")
+                            .accessibilityIdentifier("player-surface")
+                            .allowsHitTesting(false)
+                    }
+                }
             }
         case .simulated:
             Art(url: item.film.backdrop, fallback: item.film.artwork(width: 720))

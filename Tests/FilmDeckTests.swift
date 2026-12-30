@@ -1,4 +1,6 @@
+import AVFoundation
 import SwiftUI
+import WebKit
 import XCTest
 @testable import FilmDeck
 
@@ -792,6 +794,15 @@ final class FilmDeckTests: XCTestCase {
         let text = String(decoding: body, as: UTF8.self)
         XCTAssertFalse(text.contains("://"))
         XCTAssertFalse(text.contains("session"))
+        // Player states are sent as short names. An address never passes.
+        XCTAssertEqual(Report.code("source-down"), "source-down")
+        XCTAssertEqual(Report.code("page-load--1009"), "page-load--1009")
+        XCTAssertEqual(Report.code("Status-424"), "status-424")
+        XCTAssertEqual(Report.code("https://media.example/secret/file.mp4?token=abc"), "other")
+        XCTAssertEqual(Report.code("media.example/secret"), "other")
+        XCTAssertEqual(Report.code("token=abc"), "other")
+        XCTAssertEqual(Report.code(""), "other")
+        XCTAssertEqual(Report.code(String(repeating: "a", count: 49)), "other")
     }
 
     func testReportReceiptAndEveryFailure() async {
@@ -841,5 +852,185 @@ final class FilmDeckTests: XCTestCase {
         XCTAssertEqual(Theme.named(nil), .midnight)
         XCTAssertEqual(Theme.named("violet"), .midnight)
         XCTAssertEqual(Theme.named("light"), .light)
+    }
+
+    // MARK: Session cookie
+
+    // Requests read the session from memory. They never wait on WebKit.
+    @MainActor
+    func testSessionCookieNeverWaitsOnWebKit() async throws {
+        let jar = WebCookieJar(store: .nonPersistent())
+        let started = ContinuousClock.now
+        let before = await jar.header()
+        XCTAssertNil(before)
+        let url = try XCTUnwrap(URL(string: Site.base + "/api/v1/auth/login"))
+        let answer = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                                                    headerFields: ["Set-Cookie": FakeService.cookie]))
+        await jar.accept(answer)
+        let held = await jar.header()
+        XCTAssertEqual(held, "__Host-filmdeck-session=secret-session")
+        await jar.clear()
+        let after = await jar.header()
+        XCTAssertNil(after)
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(2), "The session waited on WebKit.")
+    }
+
+    // MARK: Drive media
+
+    func testMediaRangeReadsOnlyExactAnswers() {
+        XCTAssertEqual(MediaRange.parse("bytes 0-1/1991346871"), MediaSpan(first: 0, last: 1, total: 1_991_346_871))
+        XCTAssertEqual(MediaRange.parse("bytes 2097152-4194303/1991346871")?.count, 2_097_152)
+        for bad in ["", "bytes 0-1/*", "bytes */100", "bytes 5-2/100", "bytes 0-100/100", "items 0-1/100",
+                    "bytes 0-1/100 ", "bytes=0-1/100", "bytes -1-2/100"] {
+            XCTAssertNil(MediaRange.parse(bad), bad)
+        }
+        XCTAssertNil(MediaRange.parse(nil))
+        XCTAssertEqual(MediaRange.kind("Video/MP4; codecs=avc1"), "video/mp4")
+    }
+
+    func testMediaRangeAsksInSmallSteps() {
+        let size: Int64 = 1_991_346_871
+        XCTAssertEqual(MediaRange.next(from: 0, to: 2), 0...1)
+        XCTAssertEqual(MediaRange.next(from: 0, to: size), 0...(MediaRange.step - 1))
+        XCTAssertEqual(MediaRange.next(from: size - 10, to: size), (size - 10)...(size - 1))
+        XCTAssertNil(MediaRange.next(from: size, to: size))
+        XCTAssertNil(MediaRange.next(from: -1, to: size))
+        XCTAssertLessThanOrEqual(MediaRange.step, 8 * 1_048_576, "A step must fit inside what the service answers.")
+        // A request for everything stops at the end of the file, and a sized one at its own end.
+        XCTAssertEqual(MediaRange.end(offset: 100, length: 0, toEnd: true, total: size), size)
+        XCTAssertEqual(MediaRange.end(offset: 100, length: 50, toEnd: false, total: size), 150)
+        XCTAssertEqual(MediaRange.end(offset: size - 5, length: 50, toEnd: false, total: size), size)
+        // Walking a whole request covers every byte once, in order.
+        var offset: Int64 = 0
+        var steps = 0
+        let end: Int64 = 5 * 1_048_576 + 7
+        while let range = MediaRange.next(from: offset, to: end) {
+            XCTAssertEqual(range.lowerBound, offset)
+            offset = range.upperBound + 1
+            steps += 1
+        }
+        XCTAssertEqual(offset, end)
+        XCTAssertEqual(steps, 3)
+    }
+
+    func testDriveAddressKeepsItsExactForm() throws {
+        let text = Site.base + "/api/v1/shared-media/tt1375666?v=12345678901234567890"
+        let url = try XCTUnwrap(URL(string: text))
+        XCTAssertTrue(MediaRange.handles(url))
+        XCTAssertFalse(MediaRange.needsSession(url))
+        let stand = try XCTUnwrap(MediaRange.stand(for: url))
+        XCTAssertEqual(stand.scheme, "filmdeck-media")
+        XCTAssertEqual(MediaRange.source(for: stand)?.absoluteString, text)
+        let episode = try XCTUnwrap(URL(string: Site.base + "/api/v1/shared-media/tt0903747:2:3?v=7"))
+        XCTAssertEqual(MediaRange.stand(for: episode).flatMap(MediaRange.source)?.absoluteString, episode.absoluteString)
+        let own = try XCTUnwrap(URL(string: Site.base + "/api/v1/private-media/tt1375666?v=7"))
+        XCTAssertTrue(MediaRange.needsSession(own))
+        // Nothing else is fetched this way.
+        for other in [Site.base + "/hls/abc", "https://example.com/api/v1/shared-media/tt1375666?v=1",
+                      "http://movies.navideck.xyz/api/v1/shared-media/tt1375666?v=1"] {
+            let address = try XCTUnwrap(URL(string: other))
+            XCTAssertFalse(MediaRange.handles(address), other)
+            XCTAssertNil(DriveLoader(transport: StubTransport { _ in nil }, cookie: nil).asset(for: address), other)
+        }
+        let outside = try XCTUnwrap(URL(string: "filmdeck-media://example.com/api/v1/shared-media/tt1375666?v=1"))
+        XCTAssertNil(MediaRange.source(for: outside))
+    }
+
+    func testDriveLoaderChecksEveryRange() async throws {
+        let url = try XCTUnwrap(URL(string: Site.base + "/api/v1/shared-media/tt1375666?v=12345678901234567890"))
+        let video = ["Content-Type": "video/mp4"]
+        let good = StubTransport { call in
+            call.header("Range") == "bytes=0-1"
+                ? StubTransport.Answer(status: 206, json: "ab", headers: video.merging(["Content-Range": "bytes 0-1/10"]) { $1 })
+                : StubTransport.Answer(status: 206, json: "cdef", headers: video.merging(["Content-Range": "bytes 2-5/10"]) { $1 })
+        }
+        let loader = DriveLoader(transport: good, cookie: "__Host-filmdeck-session=secret-session")
+        let head = try await loader.fetch(url, 0...1)
+        XCTAssertEqual(head.span, MediaSpan(first: 0, last: 1, total: 10))
+        XCTAssertEqual(head.data, Data("ab".utf8))
+        let next = try await loader.fetch(url, 2...5)
+        XCTAssertEqual(next.data, Data("cdef".utf8))
+        let call = try XCTUnwrap(good.log.last)
+        XCTAssertEqual(call.method, "GET")
+        XCTAssertEqual(call.path, "/api/v1/shared-media/tt1375666")
+        XCTAssertEqual(call.header("Range"), "bytes=2-5")
+        XCTAssertNil(call.header("Cookie"), "The shared copy is fetched without the account session.")
+        XCTAssertNil(call.header("Origin"))
+        XCTAssertNil(loader.failure)
+
+        func fault(_ answer: StubTransport.Answer?, range: ClosedRange<Int64> = 0...1) async -> String? {
+            let loader = DriveLoader(transport: StubTransport { _ in answer }, cookie: nil)
+            do {
+                _ = try await loader.fetch(url, range)
+                return nil
+            } catch {
+                return (error as? MediaFault)?.code ?? "unexpected"
+            }
+        }
+        let range = ["Content-Range": "bytes 0-1/10"]
+        let refused = await fault(StubTransport.Answer(status: 416, json: ""))
+        XCTAssertEqual(refused, "status-416")
+        let whole = await fault(StubTransport.Answer(status: 200, json: "ab", headers: video))
+        XCTAssertEqual(whole, "status-200")
+        let page = await fault(StubTransport.Answer(status: 206, json: "ab",
+                                                   headers: range.merging(["Content-Type": "text/html"]) { $1 }))
+        XCTAssertEqual(page, "type")
+        let short = await fault(StubTransport.Answer(status: 206, json: "a", headers: video.merging(range) { $1 }))
+        XCTAssertEqual(short, "range")
+        let shifted = await fault(StubTransport.Answer(status: 206, json: "ab",
+                                                      headers: video.merging(["Content-Range": "bytes 4-5/10"]) { $1 }))
+        XCTAssertEqual(shifted, "range")
+        let unmarked = await fault(StubTransport.Answer(status: 206, json: "ab", headers: video))
+        XCTAssertEqual(unmarked, "range")
+        let offline = await fault(nil)
+        XCTAssertEqual(offline, "network\(URLError.Code.notConnectedToInternet.rawValue)")
+
+        // A file that changes length part way through is not played.
+        let moving = StubTransport { call in
+            call.header("Range") == "bytes=0-1"
+                ? StubTransport.Answer(status: 206, json: "ab", headers: video.merging(["Content-Range": "bytes 0-1/10"]) { $1 })
+                : StubTransport.Answer(status: 206, json: "cd", headers: video.merging(["Content-Range": "bytes 2-3/99"]) { $1 })
+        }
+        let unsure = DriveLoader(transport: moving, cookie: nil)
+        _ = try await unsure.fetch(url, 0...1)
+        do {
+            _ = try await unsure.fetch(url, 2...3)
+            XCTFail("A changed file was accepted.")
+        } catch {
+            XCTAssertEqual((error as? MediaFault)?.code, "changed")
+        }
+
+        // The private copy carries the session. The shared copy never does.
+        let own = try XCTUnwrap(URL(string: Site.base + "/api/v1/private-media/tt1375666?v=7"))
+        let signed = StubTransport { _ in
+            StubTransport.Answer(status: 206, json: "ab", headers: video.merging(range) { $1 })
+        }
+        _ = try await DriveLoader(transport: signed, cookie: "__Host-filmdeck-session=secret-session").fetch(own, 0...1)
+        XCTAssertEqual(signed.log.last?.header("Cookie"), "__Host-filmdeck-session=secret-session")
+    }
+
+    func testNativeFailureCodeNamesTheSourceAndNumberOnly() {
+        XCTAssertEqual(Playback.failureCode(nil), "native-playback-failed")
+        let inner = NSError(domain: NSOSStatusErrorDomain, code: -12645)
+        let outer = NSError(domain: AVFoundationErrorDomain, code: -11800,
+                            userInfo: [NSUnderlyingErrorKey: inner,
+                                       NSLocalizedDescriptionKey: "https://example.com/secret?token=abc"])
+        let code = Playback.failureCode(outer)
+        XCTAssertEqual(code, "native-playback-failed:avf-11800:os-12645")
+        XCTAssertEqual(Report.code(code), code)
+        let odd = NSError(domain: "https://example.com/secret", code: 7)
+        XCTAssertEqual(Playback.failureCode(odd), "native-playback-failed:x7")
+        XCTAssertLessThanOrEqual(Playback.failureCode(NSError(domain: NSURLErrorDomain, code: Int.min,
+                                                              userInfo: [NSUnderlyingErrorKey: NSError(domain: NSURLErrorDomain, code: Int.min)])).count, 48)
+    }
+
+    // MARK: Picture
+
+    func testOutsidePictureIsAlwaysWiderThanTall() {
+        let upright = Playback.picture(in: CGSize(width: 402, height: 874))
+        XCTAssertEqual(upright, CGSize(width: 402, height: 226))
+        XCTAssertGreaterThan(upright.width, upright.height)
+        XCTAssertEqual(Playback.picture(in: CGSize(width: 874, height: 402)), CGSize(width: 874, height: 402))
+        XCTAssertEqual(Playback.picture(in: .zero), .zero)
     }
 }

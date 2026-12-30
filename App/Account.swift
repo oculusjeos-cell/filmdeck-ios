@@ -32,7 +32,7 @@ struct PanelView: View {
         .tint(Palette.text)
         .overlay(alignment: .bottom) { NoticeBar().padding(.bottom, 12) }
         .environment(\.theme, deck.theme)
-        .environment(\.grow) { detent = .large }
+        .environment(\.grow, { detent = .large })
         .preferredColorScheme(deck.theme.scheme)
         .presentationDetents([.medium, .large], selection: $detent)
         .presentationDragIndicator(.visible)

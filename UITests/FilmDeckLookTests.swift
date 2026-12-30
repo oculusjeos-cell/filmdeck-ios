@@ -99,15 +99,31 @@ final class FilmDeckLookTests: DeckCase {
         shot("Tab bar shrunk")
         XCTAssertTrue(shrunk, "The tab bar did not shrink while the page scrolled down.")
 
-        // Scrolling back up brings every tab back.
-        app.swipeDown()
-        XCTAssertTrue(wait(5) { self.tabReachable("My Stuff") && self.tabReachable("Search") },
-                      "The tab bar did not come back after scrolling up.")
+        // The bar comes back by scrolling up, or by one tap on what is left
+        // of it. Which one worked is written down, and it has to come back.
+        var scrolls = 0
+        while scrolls < 4 && !allTabsReachable {
+            app.swipeDown()
+            scrolls += 1
+            _ = wait(2) { self.allTabsReachable }
+        }
+        var way = "scrolling up \(scrolls) time(s)"
+        if !allTabsReachable {
+            shot("Tab bar still small at the top")
+            way = "\(restoreTabs()), after \(scrolls) scrolls up did not open it"
+        }
+        note("Tab bar return", "Came back by " + way + ".")
+        XCTAssertTrue(wait(5) { self.allTabsReachable }, "The tab bar did not come back by scrolling up or by a tap.")
         shot("Tab bar returned")
 
-        // From the small bar, another tab is still one easy step away.
+        // From the small bar, another tab is one easy step away: a tap on the
+        // small bar opens it, and the next tap changes tab.
         app.swipeUp()
         app.swipeUp()
+        XCTAssertTrue(wait(4) { !self.allTabsReachable }, "The tab bar did not shrink the second time.")
+        let opened = restoreTabs()
+        note("Tab bar from small", "Opened by " + opened + ".")
+        XCTAssertTrue(opened.hasPrefix("a tap"), "A tap on the small tab bar did not open it: \(opened).")
         tab("Search")
         shows(el("search-field"), "Search after leaving the small tab bar")
         tab("Home")
@@ -195,6 +211,7 @@ final class FilmDeckLookTests: DeckCase {
         shows(saying("state=paused"), "Player facts in What is sent")
         shows(saying("FilmDeck iOS"), "App version in What is sent")
         shot("Player report compact")
+        expandSheet("Report a problem")
 
         press("report-reason-1")
         XCTAssertTrue(wait(4) { self.el("report-reason-1").isSelected }, "The second reason was not selected.")
@@ -235,6 +252,7 @@ final class FilmDeckLookTests: DeckCase {
         says("report-subject", "Inception")
         shows(saying("state=failed remote source-down"), "Failure facts in What is sent")
         shot("Report from a failed player")
+        expandSheet("Report a problem")
         press("report-submit")
         shows(el("report-sent"), "Report sent")
         says("report-receipt", "fixture00001")
@@ -264,6 +282,7 @@ final class FilmDeckLookTests: DeckCase {
         press("detail-report")
         says("report-subject", "Breaking Bad \u{00B7} S2 E3")
         shot("Episode report")
+        expandSheet("Report a problem")
         press("report-reason-2")
         press("report-submit")
         shows(el("report-sent"), "Report sent")

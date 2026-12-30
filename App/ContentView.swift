@@ -64,13 +64,19 @@ final class Deck {
         if chosen == .fixture { transport = FixtureTransport(arguments: arguments, catalog: loaded) }
         #endif
         Site.transport = transport
-        let api = API(transport: transport, jar: WebCookieJar(store: data))
+        let jar = WebCookieJar(store: data)
+        let api = API(transport: transport, jar: jar)
         api.readOnly = chosen == .live
         let shelf = Library(defaults: persistent ? UserDefaults.standard : nil, api: api)
         library = shelf
+        jar.onLateRestore = { [weak shelf] in Task { [weak shelf] in await shelf?.refresh() } }
         var look = Theme.named(persistent ? UserDefaults.standard.string(forKey: "theme") : nil)
         #if DEBUG
         if chosen == .fixture, arguments.contains("--seed-library") { shelf.storeGuest(Fixtures.guestLibrary(loaded)) }
+        // Drive lists belong to a phone that has asked for a title before.
+        if chosen == .fixture, !Set(arguments).isDisjoint(with: ["--drive", "--drive-down", "--offline"]) {
+            shelf.adoptDevice()
+        }
         if chosen != .normal {
             if arguments.contains("--theme-light") { look = .light }
             if arguments.contains("--theme-dark") { look = .dark }
@@ -110,7 +116,11 @@ final class Deck {
     func prepare() async {
         #if DEBUG
         if mode == .fixture, ProcessInfo.processInfo.arguments.contains("--signed-in") {
-            try? await library.signIn(username: "mara", password: "fixture")
+            do {
+                try await library.signIn(username: "mara", password: "fixture")
+            } catch {
+                library.notice = Notice(text: "Test sign-in failed: " + AccountWords.text(error), error: true)
+            }
             return
         }
         #endif

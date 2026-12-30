@@ -105,44 +105,95 @@ enum SessionCookie {
     }
 }
 
-// The account session lives only in WebKit's cookie store. The video surface
-// uses the same store, so playback and the library share one sign-in.
+// The account session is saved only in WebKit's cookie store, which keeps it
+// between launches and shares it with the video surface. Requests read a copy
+// held in memory, so no request ever waits on WebKit: its cookie calls can
+// answer late, or not at all, and a form must never hang on them.
 @MainActor
 final class WebCookieJar: CookieJar {
     let store: WKWebsiteDataStore
     // Keeps WebKit's cookie store awake before any video has loaded.
     private let anchor: WKWebView
+    private var session: HTTPCookie?
+    // True once the saved session has been read, or replaced or cleared here.
+    private var settled: Bool
+    private var asked: ContinuousClock.Instant?
+    // A request already went out without waiting any longer for the saved session.
+    private var missed = false
+    // Counts sign-ins and sign-outs, so late WebKit answers cannot undo a newer one.
+    private var changes = 0
+    // Called when the saved session arrives after a request went without it.
+    var onLateRestore: (() -> Void)?
+
     init(store chosen: WKWebsiteDataStore? = nil) {
         let store = chosen ?? .default()
         self.store = store
+        // A store that is not kept between launches has nothing saved to read.
+        settled = !store.isPersistent
         let config = WKWebViewConfiguration()
         config.websiteDataStore = store
         anchor = WKWebView(frame: .zero, configuration: config)
     }
 
-    private func cookies() async -> [HTTPCookie] {
-        await withCheckedContinuation { continuation in
-            store.httpCookieStore.getAllCookies { continuation.resume(returning: $0) }
-        }
-    }
-
     func header() async -> String? {
-        guard let cookie = await cookies().first(where: SessionCookie.accepted) else { return nil }
-        return HTTPCookie.requestHeaderFields(with: [cookie])["Cookie"]
+        await restore()
+        return session.flatMap { HTTPCookie.requestHeaderFields(with: [$0])["Cookie"] }
     }
 
     func accept(_ response: HTTPURLResponse) async {
         guard let cookie = SessionCookie.find(in: response) else { return }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            store.httpCookieStore.setCookie(cookie) { continuation.resume() }
-        }
+        session = cookie
+        settled = true
+        changes += 1
+        store.httpCookieStore.setCookie(cookie, completionHandler: nil)
     }
 
     func clear() async {
-        for cookie in await cookies() where cookie.name == SessionCookie.name && cookie.domain == Site.host {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                store.httpCookieStore.delete(cookie) { continuation.resume() }
+        let held = session
+        session = nil
+        settled = true
+        changes += 1
+        if let held { store.httpCookieStore.delete(held, completionHandler: nil) }
+        // Anything saved by an earlier launch goes too.
+        let mark = changes
+        store.httpCookieStore.getAllCookies { [weak self] found in
+            Task { @MainActor [weak self] in self?.sweep(found, mark: mark) }
+        }
+    }
+
+    // Reads the session an earlier launch saved. WebKit normally answers at
+    // once. If it does not, the request goes without a session, and a late
+    // answer is still taken.
+    private func restore() async {
+        guard !settled else { return }
+        let now = ContinuousClock.now
+        if asked.map({ now - $0 > .seconds(6) }) ?? true {
+            asked = now
+            store.httpCookieStore.getAllCookies { [weak self] found in
+                Task { @MainActor [weak self] in self?.land(found) }
             }
+        }
+        guard !missed else { return }
+        let limit = now + .seconds(4)
+        while !settled, ContinuousClock.now < limit, !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        if !settled { missed = true }
+    }
+
+    private func land(_ found: [HTTPCookie]) {
+        guard !settled else { return }
+        session = found.first(where: SessionCookie.accepted)
+        settled = true
+        if missed, session != nil { onLateRestore?() }
+        missed = false
+    }
+
+    private func sweep(_ found: [HTTPCookie], mark: Int) {
+        // A sign-in since then has already replaced what was saved.
+        guard mark == changes else { return }
+        for cookie in found where cookie.name == SessionCookie.name && cookie.domain == Site.host {
+            store.httpCookieStore.delete(cookie, completionHandler: nil)
         }
     }
 }

@@ -6,7 +6,7 @@ Every screen is native SwiftUI: Home, Browse, My Stuff, Search, title details, A
 
 ## Playback
 
-FilmDeck's own media plays through AVFoundation. Outside sources play in a locked, video-only WebKit surface that shows no page, accepts no touches and cannot open links or popups. Both sit under one set of native glass controls: close, play and pause, 10 second jumps, scrubber, sound, subtitles, server choice and Report a problem. Live channels use AVKit for HLS. Save to Drive requests a cloud copy. It does not store a movie on the phone.
+FilmDeck's own media plays through AVFoundation. Outside sources play in a locked, video-only WebKit surface that shows no page, accepts no touches and cannot open links or popups. Both sit under one set of native glass controls: close, play and pause, 10 second jumps, scrubber, sound, subtitles, server choice and Report a problem. Drive media answers only bounded byte ranges, so the native player reads it through a loader that asks for small exact ranges and checks each answer. An outside source is always framed wider than tall, a centered 16:9 picture when the phone is upright, so it has no reason to ask for the phone to be turned. The account session is saved only in WebKit's cookie store and read from memory, so no request waits on WebKit. Live channels use AVKit for HLS. Save to Drive requests a cloud copy. It does not store a movie on the phone.
 
 ## Appearance
 

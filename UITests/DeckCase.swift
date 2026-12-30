@@ -6,6 +6,8 @@ import XCTest
 // breaking a test.
 class DeckCase: XCTestCase {
     var app: XCUIApplication!
+    // Whether this simulator shows the on-screen keyboard at all. Unknown until a field is used.
+    private static var keyboardShows: Bool?
 
     override func setUp() {
         super.setUp()
@@ -103,8 +105,22 @@ class DeckCase: XCTestCase {
     func type(_ text: String, into id: String, file: StaticString = #filePath, line: UInt = #line) {
         let field = el(id)
         shows(field, id, file: file, line: line)
-        if !field.isHittable { reach(field) }
         field.tap()
+        // Leaving one field for another can drop the keyboard for a moment,
+        // and a tap in that moment does not hold. Typing starts once the
+        // keyboard is up and steady, with one more tap if it went away.
+        Thread.sleep(forTimeInterval: 0.4)
+        if Self.keyboardShows != false {
+            let keyboard = app.keyboards.firstMatch
+            if keyboard.exists {
+                Self.keyboardShows = true
+            } else {
+                field.tap()
+                let came = keyboard.waitForExistence(timeout: 2)
+                if Self.keyboardShows == nil { Self.keyboardShows = came }
+                Thread.sleep(forTimeInterval: 0.3)
+            }
+        }
         field.typeText(text)
     }
 
@@ -122,19 +138,31 @@ class DeckCase: XCTestCase {
         return target.exists && target.isHittable
     }
 
-    func restoreTabs() {
-        let other = ["Home", "Browse", "My Stuff", "Search"]
-        func open() -> Bool { other.allSatisfy { self.tabReachable($0) } }
-        var tries = 3
-        while tries > 0 && !open() {
-            app.swipeDown(velocity: .slow)
-            tries -= 1
+    static let tabNames = ["Home", "Browse", "My Stuff", "Search"]
+
+    var allTabsReachable: Bool { Self.tabNames.allSatisfy { tabReachable($0) } }
+
+    // The small bar keeps the current tab as one button on the left. A tap
+    // on it opens the whole bar again. Returns how the bar came back.
+    @discardableResult
+    func restoreTabs() -> String {
+        if allTabsReachable { return "already open" }
+        let left = Self.tabNames.map { app.tabBars.buttons[$0].firstMatch }.first { $0.exists && $0.isHittable }
+        if let left {
+            left.tap()
+            if wait(3, until: { self.allTabsReachable }) { return "a tap on the small bar" }
         }
         let bar = app.tabBars.firstMatch
-        if !open() && bar.exists {
-            bar.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-            _ = wait(3) { open() }
+        if bar.exists {
+            bar.coordinate(withNormalizedOffset: CGVector(dx: 0.14, dy: 0.45)).tap()
+            if wait(3, until: { self.allTabsReachable }) { return "a tap on the left of the bar" }
         }
+        var tries = 4
+        while tries > 0 && !allTabsReachable {
+            app.swipeDown()
+            tries -= 1
+        }
+        return allTabsReachable ? "scrolling to the top" : "nothing"
     }
 
     // Pulls a compact sheet up to its tall size by its title bar.
