@@ -54,9 +54,10 @@ jobs:
           xcodebuild -project FilmDeck.xcodeproj -scheme FilmDeck -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath DerivedData/device CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO build -quiet \
             > "$RUNNER_TEMP/device.log" 2>&1 && status=0 || status=$?
-          grep -E "error:" "$RUNNER_TEMP/device.log" | sort -u | head -80 || true
+          grep -E "error:|warning:|fatal error:" "$RUNNER_TEMP/device.log" | sort -u | head -80 || true
           exit $status
       - name: Build for testing
+        id: compiled
         if: ${{ !cancelled() && steps.simulator.outcome == 'success' }}
         env:
           SIMULATOR: ${{ steps.simulator.outputs.udid }}
@@ -65,11 +66,11 @@ jobs:
           xcodebuild -project FilmDeck.xcodeproj -scheme FilmDeck -destination "platform=iOS Simulator,id=$SIMULATOR" \
             -derivedDataPath DerivedData/simulator CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO \
             build-for-testing -quiet > "$RUNNER_TEMP/sim.log" 2>&1 && status=0 || status=$?
-          grep -E "error:" "$RUNNER_TEMP/sim.log" | sort -u | head -80 || true
+          grep -E "error:|warning:|fatal error:" "$RUNNER_TEMP/sim.log" | sort -u | head -80 || true
           [ $status -eq 0 ] || exit $status
           xcrun simctl bootstatus "$SIMULATOR" -b
       - name: Unit tests
-        if: ${{ !cancelled() && steps.simulator.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.compiled.outcome == 'success' }}
         env:
           SIMULATOR: ${{ steps.simulator.outputs.udid }}
         run: |
@@ -84,7 +85,7 @@ jobs:
           grep -vE "^\s*$|IDELaunchReport|DVTDeviceOperation" "$RUNNER_TEMP/unit.log" | tail -200
           exit $status
       - name: UI tests
-        if: ${{ !cancelled() && steps.simulator.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.compiled.outcome == 'success' }}
         env:
           SIMULATOR: ${{ steps.simulator.outputs.udid }}
         run: |
