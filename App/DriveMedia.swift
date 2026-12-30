@@ -20,6 +20,8 @@ enum MediaRange {
     static let scheme = "filmdeck-media"
     // Well under the service limit, so a range is never cut short.
     static let step: Int64 = 2 * 1_048_576
+    // Seconds of film loaded past the current moment that count as plenty.
+    static let enough: Double = 150
 
     // Reads "bytes 0-1/1991346871". Anything else is refused.
     static func parse(_ header: String?) -> MediaSpan? {
@@ -84,15 +86,18 @@ final class DriveLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sen
 
     private let transport: any Transport
     private let cookie: String?
+    // Seconds of film the player has loaded past the current moment.
+    private let ahead: (@Sendable () async -> Double)?
     private let queue = DispatchQueue(label: "xyz.navideck.filmdeck.media")
     private let lock = NSLock()
     private var tasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var total: Int64?
     private var problem: String?
 
-    init(transport: any Transport, cookie: String?) {
+    init(transport: any Transport, cookie: String?, ahead: (@Sendable () async -> Double)? = nil) {
         self.transport = transport
         self.cookie = cookie
+        self.ahead = ahead
     }
 
     // The first thing that went wrong, as a code such as "native-media-status-416".
@@ -163,7 +168,10 @@ final class DriveLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sen
                 let end = MediaRange.end(offset: data.requestedOffset, length: data.requestedLength,
                                          toEnd: data.requestsAllDataToEndOfResource, total: size)
                 var offset = data.currentOffset
+                var sent = false
                 while let range = MediaRange.next(from: offset, to: end) {
+                    // The first range of a request always goes at once.
+                    if sent { try await rest() }
                     let piece: (data: Data, span: MediaSpan)
                     if let ready = head, ready.span.first == range.lowerBound, ready.span.last <= range.upperBound {
                         piece = ready
@@ -174,6 +182,7 @@ final class DriveLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sen
                     try Task.checkCancellation()
                     if request.isCancelled { return }
                     data.respond(with: piece.data)
+                    sent = true
                     offset = piece.span.last + 1
                 }
             }
@@ -188,6 +197,20 @@ final class DriveLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sen
                 request.finishLoading(with: NSError(domain: "FilmDeckMedia", code: 1,
                                                     userInfo: [NSLocalizedDescriptionKey: code]))
             }
+        }
+    }
+
+    // Waits while plenty of the film is already loaded, so a long film is not
+    // fetched whole the moment it opens. The wait is short and bounded, so a
+    // range the player turns out to need is never held back for long.
+    func rest() async throws {
+        guard let ahead else { return }
+        var waited = 0
+        while waited < 60 {
+            let loaded = await ahead()
+            if loaded <= MediaRange.enough { return }
+            try await Task.sleep(for: .milliseconds(500))
+            waited += 1
         }
     }
 

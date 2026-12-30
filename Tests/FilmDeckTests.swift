@@ -5,6 +5,18 @@ import XCTest
 @testable import FilmDeck
 
 // Records every request and answers from a closure. Nothing reaches the network.
+private final class Tally: @unchecked Sendable {
+    private let lock = NSLock()
+    private var total = 0
+    var count: Int { lock.withLock { total } }
+    func add() -> Int {
+        lock.withLock {
+            total += 1
+            return total
+        }
+    }
+}
+
 private final class StubTransport: Transport, @unchecked Sendable {
     struct Call {
         let method: String
@@ -934,6 +946,21 @@ final class FilmDeckTests: XCTestCase {
         }
         let outside = try XCTUnwrap(URL(string: "filmdeck-media://example.com/api/v1/shared-media/tt1375666?v=1"))
         XCTAssertNil(MediaRange.source(for: outside))
+    }
+
+    func testDriveLoaderWaitsOnlyWhilePlentyIsLoaded() async throws {
+        let asked = Tally()
+        let quiet = StubTransport { _ in nil }
+        let loader = DriveLoader(transport: quiet, cookie: nil, ahead: {
+            asked.add() <= 2 ? MediaRange.enough + 60 : MediaRange.enough
+        })
+        let start = ContinuousClock.now
+        try await loader.rest()
+        XCTAssertEqual(asked.count, 3, "It waits twice, then goes on once the loaded film is no longer plenty.")
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(10))
+        // With nothing to measure against it never waits.
+        try await DriveLoader(transport: quiet, cookie: nil).rest()
+        XCTAssertTrue(quiet.log.isEmpty)
     }
 
     func testDriveLoaderChecksEveryRange() async throws {

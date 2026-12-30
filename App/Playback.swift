@@ -594,7 +594,9 @@ final class PlayerModel {
 
     private func startNative(_ url: URL, resume: Double, session: String?) {
         let media: AVPlayerItem
-        let source = DriveLoader(transport: Site.transport, cookie: session)
+        let source = DriveLoader(transport: Site.transport, cookie: session, ahead: { [weak self] in
+            await self?.loadedAhead() ?? 0
+        })
         if let asset = source.asset(for: url) {
             // Drive media is read in small exact ranges, which is all it answers.
             loader = source
@@ -630,6 +632,19 @@ final class PlayerModel {
         engine.play()
         armWatchdog(seconds: 30)
         loadTracks()
+    }
+
+    // How much of the film past the current moment is already loaded.
+    private func loadedAhead() -> Double {
+        guard kind == .native, let media = player?.currentItem, media.status == .readyToPlay else { return 0 }
+        let now = media.currentTime()
+        for value in media.loadedTimeRanges {
+            let range = value.timeRangeValue
+            guard range.containsTime(now) else { continue }
+            let seconds = (range.end - now).seconds
+            return seconds.isFinite ? max(0, seconds) : 0
+        }
+        return 0
     }
 
     private func syncNative() {
