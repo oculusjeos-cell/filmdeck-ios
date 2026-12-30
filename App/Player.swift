@@ -71,6 +71,16 @@ struct PlayerView: View {
                     .accessibilityIdentifier("player-state")
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .allowsHitTesting(false)
+                if deck.mode != .normal {
+                    // Test runs can read why FilmDeck's own media was not used.
+                    Color.clear
+                        .frame(width: 1, height: 1)
+                        .accessibilityElement()
+                        .accessibilityLabel(model.directFailure ?? "none")
+                        .accessibilityIdentifier("player-direct")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                        .allowsHitTesting(false)
+                }
             } else {
                 ProgressView().tint(Palette.text)
             }

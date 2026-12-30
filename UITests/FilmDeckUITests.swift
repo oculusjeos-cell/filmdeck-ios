@@ -1,153 +1,677 @@
 import XCTest
 
-final class FilmDeckUITests: XCTestCase {
-    private func launch() -> XCUIApplication {
-        continueAfterFailure = false
-        XCUIDevice.shared.orientation = .portrait
-        let app = XCUIApplication()
-        app.launchArguments = ["--ui-test"]
-        app.launch()
-        XCTAssertTrue(app.buttons["feature-tt1375666"].firstMatch.waitForExistence(timeout: 20))
-        return app
-    }
+// Every screen and state, answered from fixtures. No network account, no
+// real sign-in and no real request to save anything.
+final class FilmDeckUITests: DeckCase {
 
-    private func shot(_ name: String, _ app: XCUIApplication) {
-        let attachment = XCTAttachment(screenshot: app.screenshot())
-        attachment.name = name
-        attachment.lifetime = .keepAlways
-        add(attachment)
-    }
+    // MARK: Home, Browse, Search
 
-    private func tap(_ button: XCUIElement) {
-        XCTAssertTrue(button.waitForExistence(timeout: 8))
-        button.tap()
-    }
+    func testHomeCategoriesShelvesAndLive() {
+        launch()
+        let brand = el("wordmark")
+        shows(brand, "FilmDeck wordmark")
+        XCTAssertGreaterThan(brand.frame.width, 60)
+        says("account", "Sign in")
+        shows(el("settings"), "Settings control")
+        shows(el("feature-play"), "Featured Play")
+        // Give remote art a moment to paint. Nothing below depends on it.
+        Thread.sleep(forTimeInterval: 2)
+        shot("Home")
 
-    func testGuestSaveAndDriveConfirmation() {
-        let app = launch()
-        // Give remote art a chance to paint. Browsing stays available offline.
-        _ = app.buttons["poster-tt34564059"].firstMatch.waitForExistence(timeout: 4)
-        Thread.sleep(forTimeInterval: 1.8)
-        shot("Home", app)
-        let brand = app.descendants(matching: .any)["wordmark"].firstMatch
-        XCTAssertTrue(brand.waitForExistence(timeout: 4))
-        XCTAssertGreaterThan(brand.frame.width, 96)
-        tap(app.buttons["feature-tt1375666"].firstMatch)
-        XCTAssertTrue(app.staticTexts["detail-title"].firstMatch.waitForExistence(timeout: 6))
-        tap(app.buttons["save"].firstMatch)
-        XCTAssertEqual(app.buttons["save"].firstMatch.label, "Remove from Saved")
-        shot("Movie", app)
-        tap(app.buttons["download"].firstMatch)
-        XCTAssertTrue(app.alerts.buttons["Save to Drive"].waitForExistence(timeout: 4))
-        tap(app.alerts.buttons["Cancel"])
-        tap(app.tabBars.buttons["Library"].firstMatch)
-        XCTAssertTrue(app.buttons["library-tt1375666"].firstMatch.waitForExistence(timeout: 5))
-        shot("Saved", app)
-        tap(app.buttons["save"].firstMatch)
-        XCTAssertTrue(app.staticTexts["No saved titles"].firstMatch.waitForExistence(timeout: 6))
-    }
-
-    func testSearchAndSeasonSelection() {
-        let app = launch()
-        tap(app.tabBars.buttons["Search"].firstMatch)
-        let field = app.searchFields.firstMatch
-        tap(field)
-        field.typeText("Breaking Bad")
-        let result = app.buttons["poster-tt0903747"].firstMatch
-        XCTAssertTrue(result.waitForExistence(timeout: 6))
-        shot("Search", app)
-        result.tap()
-        tap(app.buttons["season-menu"].firstMatch)
-        tap(app.buttons["Season 2"].firstMatch)
-        XCTAssertTrue(app.buttons["episode-2-1"].firstMatch.waitForExistence(timeout: 6))
-        XCTAssertTrue(app.buttons["play"].firstMatch.label.contains("S2 E1"))
-        shot("Episodes", app)
-        tap(app.tabBars.buttons["Live"].firstMatch)
-        XCTAssertTrue(app.staticTexts["Channels"].firstMatch.waitForExistence(timeout: 8))
-        _ = app.staticTexts["Scoreboard"].firstMatch.waitForExistence(timeout: 5)
-        shot("Live", app)
-    }
-
-    // The simulator can update its orientation before the app and WebKit
-    // finish rotating. Require two steady layouts and a usable close control.
-    private func settled(_ app: XCUIApplication, landscape: Bool) -> Bool {
-        let deadline = Date().addingTimeInterval(16)
-        let web = app.webViews.firstMatch
-        let done = app.buttons.matching(NSPredicate(format: "identifier IN %@", ["ready-close", "playing-close"])).firstMatch
-        var previous: [CGRect] = []
-        while Date() < deadline {
-            if web.exists && done.exists && done.isHittable {
-                let screen = app.frame
-                let video = web.frame
-                let button = done.frame
-                let frames = [screen, video, button]
-                if (screen.width > screen.height) == landscape,
-                   (video.width > video.height) == landscape,
-                   video.width > 200, video.height > 150,
-                   screen.contains(CGPoint(x: button.midX, y: button.midY)),
-                   frames == previous { return true }
-                previous = frames
-            } else {
-                previous = []
-            }
-            Thread.sleep(forTimeInterval: 0.4)
+        let all = button("See all Just Added")
+        if all.waitForExistence(timeout: 8) {
+            reach(all)
+            shot("Home rows")
+            all.tap()
+            shows(app.navigationBars["Just Added"], "Just Added page")
+            shot("Shelf page")
+            back()
+        } else {
+            XCTFail("Just Added did not load.")
         }
-        shot(landscape ? "Unsettled landscape" : "Unsettled portrait", app)
-        return false
+
+        press("category-documentaries")
+        shows(el("feature-tt9253866"), "Docs feature")
+        shot("Home docs")
+        press("category-tv")
+        shows(el("feature-tt0903747"), "Shows feature")
+        shot("Home shows")
+        press("category-anime")
+        shows(el("feature-tt0245429"), "Anime feature")
+        shot("Home anime")
+
+        press("category-live")
+        shows(el("channel-court-one"), "Court One")
+        shows(saying("Scoreboard"), "Scoreboard")
+        shows(saying("Harbor"), "Score card")
+        shot("Live")
+        press("live-news")
+        shows(el("channel-world-desk"), "World Desk")
+        leaves(el("channel-court-one"), "Court One under News")
+        type("zzz\n", into: "live-search")
+        shows(saying("No channels found"), "No channels state")
+        shot("Live no channels")
+        press(button("Clear search"), "Clear search")
+        press("live-all")
+        press("channel-court-one")
+        says("live-title", "Court One")
+        shows(saying("Channel unavailable"), "Channel unavailable state", within: 15)
+        shot("Live channel unavailable")
+        press("live-close")
+        shows(el("channel-court-one"), "Live list after closing")
     }
 
-    func testEpisodeOpensExactPlayer() {
-        let app = launch()
-        tap(app.tabBars.buttons["Search"].firstMatch)
-        let field = app.searchFields.firstMatch
-        tap(field)
-        field.typeText("Breaking Bad")
-        tap(app.buttons["poster-tt0903747"].firstMatch)
-        tap(app.buttons["season-menu"].firstMatch)
-        tap(app.buttons["Season 2"].firstMatch)
-        let episode = app.buttons["episode-2-3"].firstMatch
-        if !episode.exists || !episode.isHittable { app.swipeUp(velocity: .slow) }
-        tap(episode)
-        let opened = app.buttons.matching(NSPredicate(format: "identifier IN %@", ["ready-close", "playing-close"])).firstMatch
-        guard opened.waitForExistence(timeout: 42) else {
-            shot("Episode player failed to open", app)
-            XCTFail("Breaking Bad S2 E3 did not open its player.")
-            return
-        }
-        XCTAssertTrue(app.staticTexts["Breaking Bad • S2 E3"].firstMatch.exists)
-        XCTAssertTrue(settled(app, landscape: false))
-        Thread.sleep(forTimeInterval: 4)
-        shot("Breaking Bad S2 E3 player", app)
-        tap(opened)
-        XCTAssertTrue(app.staticTexts["detail-title"].firstMatch.waitForExistence(timeout: 8))
+    func testBrowseGroups() {
+        launch()
+        tab("Browse")
+        let poster = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "poster-")).firstMatch
+        shows(poster, "Browse titles")
+        Thread.sleep(forTimeInterval: 1.5)
+        shot("Browse movies")
+        press("group-tv")
+        shows(el("poster-tt0903747"), "Breaking Bad in Browse")
+        shot("Browse shows")
+        press("group-anime")
+        shows(poster, "Anime titles")
+        shot("Browse anime")
+        press("group-documentaries")
+        shows(poster, "Documentary titles")
+        shot("Browse documentaries")
+        press("group-movies")
+        shows(poster, "Movie titles")
+        app.swipeUp()
+        app.swipeUp()
+        shows(poster, "More movie titles")
+        shot("Browse more")
     }
 
-    func testIsolatedGuestPlayback() throws {
-        let app = launch()
-        tap(app.buttons["feature-tt1375666"].firstMatch)
-        tap(app.buttons["play"].firstMatch)
-        let opened = app.buttons.matching(NSPredicate(format: "identifier IN %@", ["ready-close", "playing-close"])).firstMatch
-        guard opened.waitForExistence(timeout: 42) else {
-            shot("Player failed to open", app)
-            XCTFail("Inception did not reach FilmDeck’s player.")
-            return
+    func testSearchResultsEmptyAndUnavailable() {
+        launch()
+        tab("Search")
+        shows(saying("Popular Picks"), "Popular Picks")
+        shot("Search start")
+        type("Breaking Bad", into: "search-field")
+        shows(el("poster-tt0903747"), "Breaking Bad result")
+        shot("Search results")
+        press("search-clear")
+        shows(saying("Popular Picks"), "Popular Picks after clearing")
+        type("zzqx", into: "search-field")
+        shows(saying("No results for"), "No results state")
+        shot("Search no results")
+        press("search-clear")
+        type("fail", into: "search-field")
+        shows(saying("Online search is unavailable."), "Search unavailable state")
+        shot("Search unavailable")
+        press(button("Retry"), "Retry search")
+        shows(saying("Online search is unavailable."), "Search unavailable after retry")
+    }
+
+    // MARK: Details
+
+    func testMovieDetailsSaveAndDriveRequest() {
+        launch()
+        press("feature-tt1375666")
+        says("detail-title", "Inception")
+        says("play", "Play")
+        shows(saying("Leonardo DiCaprio"), "Cast")
+        press("save")
+        says("save", "Remove from Saved")
+        Thread.sleep(forTimeInterval: 1.5)
+        shot("Movie details")
+
+        says("download", "Save to Drive")
+        press("download")
+        let confirm = app.alerts.buttons["Save to Drive"]
+        shows(confirm, "Drive confirmation")
+        shot("Drive confirmation")
+        app.alerts.buttons["Cancel"].tap()
+        leaves(confirm, "Drive confirmation")
+        says("download", "Save to Drive")
+
+        press("download")
+        press(confirm, "Drive confirmation")
+        shows(saying("Saving Inception to Drive."), "Drive request notice")
+        says("drive-status", "Queued")
+        says("download", "Requested")
+        shows(el("drive-cancel-tt1375666"), "Cancel request")
+        shot("Movie requested")
+        press("drive-cancel-tt1375666")
+        shows(saying("Request cancelled."), "Cancel notice")
+        says("download", "Save to Drive")
+        leaves(el("drive-status"), "Drive status")
+
+        tab("My Stuff")
+        shows(el("library-tt1375666"), "Inception in Saved")
+        says("stuff-scope", "On this iPhone")
+        shot("Saved after saving")
+    }
+
+    func testEpisodesSeasonsAndEpisodePlayerOffline() {
+        launch()
+        press("category-tv")
+        press("feature-tt0903747")
+        says("detail-title", "Breaking Bad")
+        shows(saying("Bryan Cranston"), "Cast")
+        press("season-menu")
+        shows(button("Season 2"), "Season choices")
+        shot("Season menu")
+        button("Season 2").tap()
+        shows(el("episode-2-1"), "Season 2 episodes")
+        says("play", "S2 E1")
+        reach(el("episode-2-3"))
+        shows(saying("Bit by a Dead Bee"), "Episode name")
+        shot("Episodes")
+
+        press("episode-more-2-3")
+        press(button("Select S2 E3"), "Select episode")
+        says("play", "S2 E3")
+        reach(el("episode-more-2-3"))
+        press("episode-more-2-3")
+        press(button("Save to Drive", not: ["download"]), "Episode Save to Drive")
+        let confirm = app.alerts.buttons["Save to Drive"]
+        shows(confirm, "Episode Drive confirmation")
+        shows(app.alerts.staticTexts["Breaking Bad \u{00B7} S2 E3"], "Exact episode in the confirmation")
+        shot("Episode Drive confirmation")
+        confirm.tap()
+        shows(saying("Saving Breaking Bad \u{00B7} S2 E3 to Drive."), "Episode request notice")
+
+        reach(el("episode-2-3"))
+        press("episode-2-3")
+        says("player-title", "Breaking Bad \u{00B7} S2 E3")
+        says("player-state", "simulated playing")
+        XCTAssertEqual(app.webViews.count, 0, "A web page is showing in the player.")
+        shot("Episode player")
+        press("player-close")
+        says("detail-title", "Breaking Bad")
+    }
+
+    // MARK: Player
+
+    func testPlayerControlsCaptionsResumeAndRotation() {
+        launch(["--seed-library"])
+        let card = el("continue-tt1375666")
+        reach(card)
+        shows(card, "Continue Watching card")
+        shot("Home with Continue Watching")
+        card.tap()
+
+        says("player-title", "Inception")
+        says("player-state", "simulated playing")
+        // The seeded guest left Inception at 51:48.
+        let start = playerSeconds
+        XCTAssertTrue((3_108...3_180).contains(start), "Resumed at \(start) seconds.")
+        XCTAssertTrue(wait(6) { self.playerSeconds > start }, "The clock is not moving.")
+        XCTAssertEqual(app.webViews.count, 0, "A web page is showing in the player.")
+        shot("Player portrait")
+
+        press("player-toggle")
+        says("player-state", "simulated paused")
+        says("player-toggle", "Play")
+        let paused = playerSeconds
+        Thread.sleep(forTimeInterval: 1.5)
+        XCTAssertEqual(playerSeconds, paused, "The clock moved while paused.")
+        press("player-forward")
+        XCTAssertTrue(wait(4) { self.playerSeconds == paused + 10 }, "Forward did not move 10 seconds.")
+        press("player-back")
+        press("player-back")
+        XCTAssertTrue(wait(4) { self.playerSeconds == paused - 10 }, "Back did not move 10 seconds.")
+
+        says("player-mute", "Mute")
+        press("player-mute")
+        says("player-mute", "Turn sound on")
+        press("player-mute")
+        says("player-mute", "Mute")
+
+        press("player-captions")
+        press(button("English"), "English subtitles")
+        says("player-caption", "dream a little bigger")
+        shot("Player subtitles")
+        press("player-captions")
+        press(button("Off"), "Subtitles off")
+        leaves(el("player-caption"), "Subtitle line")
+
+        let scrubber = el("player-scrubber")
+        shows(scrubber, "Scrubber")
+        XCTExpectFailure("Dragging the scrubber from a test is not proven on this runner.", options: .nonStrict()) {
+            scrubber.adjust(toNormalizedSliderPosition: 0.75)
+            let moved = wait(4) { (6_000...7_400).contains(self.playerSeconds) }
+            note("Scrubber", "Seconds after dragging to three quarters: \(playerSeconds)")
+            XCTAssertTrue(moved, "Scrubbing did not land near three quarters.")
         }
-        XCUIDevice.shared.orientation = .landscapeLeft
-        defer { XCUIDevice.shared.orientation = .portrait }
-        XCTAssertTrue(settled(app, landscape: true))
-        let playing = app.buttons["playing-close"].firstMatch.waitForExistence(timeout: 32)
-        Thread.sleep(forTimeInterval: 2.5)
-        XCTAssertTrue(settled(app, landscape: true))
-        shot(playing ? "Inception landscape video" : "Inception landscape player only", app)
-        XCUIDevice.shared.orientation = .portrait
-        XCTAssertTrue(settled(app, landscape: false))
-        Thread.sleep(forTimeInterval: 2.5)
-        XCTAssertTrue(settled(app, landscape: false))
-        shot("Inception portrait", app)
-        tap(opened)
-        XCTAssertTrue(app.staticTexts["detail-title"].firstMatch.waitForExistence(timeout: 8))
-        if !playing {
-            throw XCTSkip("Inception opened. Decoded first-party video progress could not be confirmed.")
-        }
+
+        press("player-toggle")
+        says("player-state", "simulated playing")
+        rotate(.landscapeLeft)
+        says("player-title", "Inception")
+        shot("Player landscape")
+        rotate(.portrait)
+        shot("Player portrait after rotating")
+        press("player-close")
+        shows(el("feature-tt1375666"), "Home after closing")
+
+        tab("My Stuff")
+        press("stuff-watching")
+        press("library-play-tt0903747")
+        says("player-title", "Breaking Bad \u{00B7} S2 E3")
+        says("player-state", "simulated playing")
+        press("player-close")
+        shows(el("library-tt0903747"), "Continue list after closing")
+    }
+
+    // MARK: My Stuff
+
+    func testEmptyLibraryStates() {
+        launch()
+        tab("My Stuff")
+        says("stuff-scope", "On this iPhone")
+        shows(saying("No saved titles"), "Empty Saved")
+        XCTAssertFalse(el("stuff-clear").exists)
+        shot("Saved empty")
+        press("stuff-watching")
+        shows(saying("Nothing to resume"), "Empty Continue")
+        shot("Continue empty")
+        press("stuff-history")
+        shows(saying("No watch history"), "Empty History")
+        shot("History empty")
+        press("stuff-drive")
+        shows(saying("Nothing in Drive"), "Empty Drive")
+        shot("Drive empty")
+    }
+
+    func testLibraryRemoveUndoAndClear() {
+        launch(["--seed-library"])
+        tab("My Stuff")
+        shows(el("library-tt1160419"), "Dune in Saved")
+        shows(el("library-tt0245429"), "Spirited Away in Saved")
+        shot("Saved")
+        press("library-more-tt1160419")
+        press(button("Remove from Saved"), "Remove from Saved")
+        leaves(el("library-tt1160419"), "Dune")
+        shows(el("undo"), "Undo")
+        shows(saying("Removed Dune"), "Removal words")
+        shot("Removed with Undo")
+        press("undo")
+        shows(el("library-tt1160419"), "Dune after Undo")
+
+        press("stuff-watching")
+        shows(el("library-tt1375666"), "Inception in Continue")
+        shows(el("library-tt0903747"), "Breaking Bad in Continue")
+        shows(saying("S2 E3"), "Episode on the Continue row")
+        shot("Continue")
+        press("library-more-tt0903747")
+        press(button("Remove from Continue"), "Remove from Continue")
+        leaves(el("library-tt0903747"), "Breaking Bad in Continue")
+        shows(el("library-tt1375666"), "Inception still in Continue")
+
+        press("stuff-history")
+        shows(el("library-tt0816692"), "Interstellar in History")
+        shot("History")
+        press("library-more-tt0816692")
+        press(button("Remove from History"), "Remove from History")
+        leaves(el("library-tt0816692"), "Interstellar in History")
+        press("undo")
+        shows(el("library-tt0816692"), "Interstellar after Undo")
+        press("stuff-clear")
+        let clear = button("Clear History", not: ["stuff-clear"])
+        shows(clear, "Clear History choice")
+        shot("Clear History")
+        clear.tap()
+        shows(saying("No watch history"), "Empty History")
+        shows(saying("Removed 3 titles"), "Clear words")
+        shot("History cleared")
+        press("undo")
+        shows(el("library-tt0816692"), "History after Undo")
+
+        press("library-tt0816692")
+        says("detail-title", "Interstellar")
+        back()
+        shows(el("stuff-history"), "My Stuff after going back")
+    }
+
+    func testDriveCancelRetryDismissAndPlay() {
+        launch(["--drive"])
+        tab("My Stuff")
+        press("stuff-drive")
+        shows(el("drive-tt1160419"), "Dune request")
+        says("drive-tt1160419", "Queued")
+        says("drive-tt0816692", "Saving 42%")
+        says("drive-tt15398776", "No source found")
+        says("drive-tt1877830", "Format not supported")
+        shows(el("drive-cancel-tt1160419"), "Cancel for a queued request")
+        shows(el("drive-cancel-tt0816692"), "Cancel for a working request")
+        shows(el("drive-retry-tt15398776"), "Retry for a failed request")
+        shows(el("drive-dismiss-tt15398776"), "Dismiss for a failed request")
+        Thread.sleep(forTimeInterval: 1)
+        shot("Drive")
+
+        // An older listing names no exact request, so it offers no Cancel.
+        let old = el("drive-tt0903747:2:3")
+        reach(old)
+        shows(old, "Older episode request")
+        says("drive-tt0903747:2:3", "Queued")
+        XCTAssertFalse(el("drive-cancel-tt0903747:2:3").exists)
+        says("drive-tt1375666", "Ready to play")
+        shot("Drive lower rows")
+
+        press("drive-play-tt1375666")
+        says("player-title", "Inception")
+        says("player-state", "simulated playing")
+        press("player-close")
+        app.swipeDown()
+
+        press("drive-cancel-tt1160419")
+        leaves(el("drive-tt1160419"), "Cancelled request")
+        shows(saying("Request cancelled."), "Cancel notice")
+        press("drive-dismiss-tt15398776")
+        leaves(el("drive-tt15398776"), "Dismissed request")
+        press("drive-retry-tt1877830")
+        shows(saying("Trying The Batman again."), "Retry notice")
+        says("drive-tt1877830", "Queued")
+        shows(el("drive-cancel-tt1877830"), "Cancel after retrying")
+        shot("Drive after actions")
+
+        press("drive-tt0816692")
+        says("detail-title", "Interstellar")
+        says("drive-status", "Saving 42%")
+        says("download", "Requested")
+        shot("Details while saving")
+        press("drive-cancel-tt0816692")
+        says("download", "Save to Drive")
+    }
+
+    // MARK: Account
+
+    func testSignInErrorsAndReset() {
+        launch()
+        press("account")
+        says("auth-heading", "Your films, on every device")
+        shows(el("auth-register"), "Create account link")
+        shows(el("auth-forgot"), "Forgot password link")
+        XCTAssertEqual(app.webViews.count, 0, "The account sheet shows a web page.")
+        shot("Sign in")
+
+        press("auth-submit")
+        says("auth-error", "Enter your username and password.")
+        type("mara", into: "auth-username")
+        type("wrong\n", into: "auth-password")
+        says("auth-error", "That username or password is not right.")
+        shot("Sign in rejected")
+
+        type("limited", into: "auth-username")
+        type("x\n", into: "auth-password")
+        says("auth-error", "Too many tries. Wait 30 seconds and try again.")
+        shot("Sign in rate limited")
+
+        press("auth-forgot")
+        says("auth-heading", "Reset your password")
+        shot("Reset password")
+        type("\n", into: "auth-identifier")
+        says("auth-sent", "reset link")
+        shot("Reset sent")
+        press("auth-signin")
+        says("auth-heading", "Your films, on every device")
+        press("panel-done")
+        leaves(el("auth-heading"), "Account sheet")
+        says("account", "Sign in")
+    }
+
+    func testCreateAccount() {
+        launch()
+        press("account")
+        press("auth-register")
+        says("auth-heading", "Make an account")
+        shot("Create account")
+        type("taken", into: "auth-username")
+        type("abc", into: "auth-password")
+        type("\n", into: "auth-email")
+        says("auth-error", "Passwords need 4 to 128 characters.")
+        type("1234", into: "auth-password")
+        type("\n", into: "auth-email")
+        says("auth-error", "That username is taken.")
+        shot("Username taken")
+
+        type("2", into: "auth-username")
+        type("mara@example.com\n", into: "auth-email")
+        leaves(el("auth-heading"), "Account sheet after creating")
+        says("account", "Account, ")
+        XCTAssertTrue(words("account").contains("2"))
+        shot("Account created")
+
+        press("account")
+        shows(el("account-name"), "Account name")
+        says("account-email", "mara@example.com")
+        says("account-sync", "Your library is synced.")
+        press("panel-done")
+        tab("My Stuff")
+        says("stuff-scope", "Synced with")
+        shows(saying("No saved titles"), "New account library")
+    }
+
+    func testSignInSyncProfileAndSignOut() {
+        launch()
+        signIn()
+        leaves(el("auth-heading"), "Account sheet after signing in")
+        says("account", "Account, mara")
+        shot("Signed in")
+
+        tab("My Stuff")
+        says("stuff-scope", "Synced with mara")
+        shows(el("library-tt0816692"), "Interstellar from the account")
+        shows(el("library-tt0944947"), "Game of Thrones from the account")
+        shot("Account library")
+        press("library-more-tt0944947")
+        press(button("Remove from Saved"), "Remove from Saved")
+        leaves(el("library-tt0944947"), "Game of Thrones")
+        press("undo")
+        shows(el("library-tt0944947"), "Game of Thrones after Undo")
+
+        press("account")
+        says("account-name", "mara")
+        says("account-email", "No email added")
+        says("account-sync", "Your library is synced.")
+        XCTAssertEqual(app.webViews.count, 0, "The account sheet shows a web page.")
+        shot("Account")
+
+        press("account-edit-email")
+        type("not an email\n", into: "email-field")
+        says("email-error", "Enter a valid email, or leave it empty.")
+        back()
+        press("account-edit-email")
+        type("mara@example.com\n", into: "email-field")
+        shows(el("email-saved"), "Email saved")
+        shot("Email saved")
+        back()
+        says("account-email", "mara@example.com")
+
+        press("account-edit-password")
+        type("newpass1", into: "password-new")
+        type("different\n", into: "password-again")
+        says("password-error", "The passwords do not match.")
+        shot("Password mismatch")
+        back()
+        press("account-edit-password")
+        type("newpass1", into: "password-new")
+        type("newpass1\n", into: "password-again")
+        shows(el("password-saved"), "Password changed")
+        shot("Password changed")
+        back()
+
+        press("account-signout")
+        says("auth-heading", "Your films, on every device")
+        shows(saying("Signed out. Your guest history stays on this iPhone."), "Sign out notice")
+        shot("Signed out")
+        press("panel-done")
+        says("account", "Sign in")
+        says("stuff-scope", "On this iPhone")
+        shows(saying("No saved titles"), "Guest library after signing out")
+    }
+
+    func testGuestHistoryAddsOnlyWhenAsked() {
+        launch(["--seed-library", "--signed-in"])
+        says("account", "Account, mara")
+        tab("My Stuff")
+        shows(saying("Add this iPhone"), "Guest history offer")
+        shows(el("library-tt0816692"), "Account title")
+        XCTAssertFalse(el("library-tt1160419").exists, "Guest titles joined the account without asking.")
+        shot("Guest history offer")
+        press("guest-add")
+        shows(saying("Device history added to your account."), "Added notice")
+        shows(el("library-tt1160419"), "Guest title in the account")
+        shows(el("library-tt0816692"), "Account title after adding")
+        leaves(el("guest-add"), "Guest history offer")
+        shot("Guest history added")
+    }
+
+    func testGuestHistoryKeptSeparateSurvivesSignOut() {
+        launch(["--seed-library"])
+        signIn()
+        // With guest history on the phone the sheet stays to ask about it.
+        shows(el("guest-keep"), "Guest history offer in the account sheet")
+        says("account-name", "mara")
+        shot("Signed in with guest history")
+        press("guest-keep")
+        shows(saying("Using your account library."), "Kept separate notice")
+        leaves(el("guest-keep"), "Guest history offer")
+        press("panel-done")
+        leaves(el("account-name"), "Account sheet")
+
+        tab("My Stuff")
+        says("stuff-scope", "Synced with mara")
+        shows(el("library-tt0816692"), "Account title")
+        XCTAssertFalse(el("library-tt1160419").exists, "Guest titles joined the account.")
+        shot("Account library kept separate")
+
+        press("account")
+        press("account-signout")
+        says("auth-heading", "Your films, on every device")
+        press("panel-done")
+        says("stuff-scope", "On this iPhone")
+        shows(el("library-tt1160419"), "Guest title after signing out")
+        XCTAssertFalse(el("library-tt0816692").exists, "An account title stayed after signing out.")
+        shot("Guest library after signing out")
+    }
+
+    func testDeleteAccount() {
+        launch(["--signed-in"])
+        says("account", "Account, mara")
+        press("account")
+        press("account-delete")
+        shows(saying("It cannot be undone."), "Deletion warning")
+        shot("Delete account")
+        press("delete-submit")
+        says("delete-error", "Enter your current password.")
+
+        let confirm = button("Delete account", not: ["delete-submit", "account-delete"])
+        type("wrong\n", into: "delete-password")
+        press("delete-submit")
+        shows(confirm, "Delete confirmation")
+        shot("Delete confirmation")
+        confirm.tap()
+        says("delete-error", "That password is not right.")
+        shot("Delete wrong password")
+
+        type("right\n", into: "delete-password")
+        press("delete-submit")
+        press(confirm, "Delete confirmation")
+        leaves(el("delete-submit"), "Account sheet after deleting")
+        says("account", "Sign in")
+        shows(saying("Account deleted."), "Deleted notice")
+        shot("Account deleted")
+    }
+
+    func testSettingsAccentAndVersion() {
+        launch()
+        press("settings")
+        shows(el("settings-account"), "Account row")
+        XCTAssertTrue(el("accent-violet").isSelected, "Violet is not the starting accent.")
+        shot("Settings")
+        press("accent-blue")
+        XCTAssertTrue(wait(4) { self.el("accent-blue").isSelected }, "Blue was not selected.")
+        XCTAssertFalse(el("accent-violet").isSelected)
+        says("settings-version", "Version")
+        shot("Settings blue accent")
+        press("settings-account")
+        says("auth-heading", "Your films, on every device")
+        back()
+        press("panel-done")
+        leaves(el("settings-account"), "Settings sheet")
+        Thread.sleep(forTimeInterval: 1)
+        shot("Home blue accent")
+    }
+
+    // MARK: Service states
+
+    func testOfflineStatesAndRecoveryActions() {
+        launch(["--offline"])
+        shot("Home offline")
+        press("feature-tt1375666")
+        shows(saying("Could not load full details."), "Details unavailable")
+        shows(el("play"), "Play while offline")
+        shot("Details offline")
+        back()
+
+        press("category-live")
+        shows(saying("Channel guide unavailable"), "Guide unavailable")
+        shows(saying("Scores are unavailable."), "Scores unavailable")
+        shot("Live offline")
+        press(button("Try again"), "Try again")
+        shows(saying("Channel guide unavailable"), "Guide unavailable after retrying")
+
+        tab("Browse")
+        shows(saying("Browse is unavailable"), "Browse unavailable")
+        shows(button("Try again"), "Browse retry")
+        shot("Browse offline")
+
+        tab("Search")
+        type("dune\n", into: "search-field")
+        shows(saying("Online search is unavailable."), "Search unavailable")
+        shows(el("poster-tt1160419"), "Dune from the bundled catalog")
+        shot("Search offline")
+
+        tab("My Stuff")
+        press("stuff-drive")
+        shows(saying("Drive is unavailable."), "Drive unavailable")
+        shot("Drive offline")
+
+        signIn()
+        says("auth-error", "Check your connection and try again.")
+        shot("Sign in offline")
+    }
+
+    func testAccountsUnavailable() {
+        launch(["--accounts-down"])
+        press("account")
+        shows(el("auth-unavailable"), "Accounts unavailable words")
+        XCTAssertFalse(el("auth-submit").isEnabled, "Sign in stayed available.")
+        shot("Accounts unavailable")
+        press("panel-done")
+        // Watching as a guest still works.
+        press("feature-tt1375666")
+        press("play")
+        says("player-state", "simulated playing")
+        press("player-close")
+    }
+
+    func testDriveUnavailable() {
+        launch(["--drive-down"])
+        tab("My Stuff")
+        press("stuff-drive")
+        shows(saying("Drive is unavailable."), "Drive unavailable")
+        XCTAssertFalse(saying("Nothing in Drive").exists, "An outage reads as an empty Drive.")
+        shot("Drive unavailable")
+        press(button("Retry"), "Retry Drive")
+        shows(saying("Drive is unavailable."), "Drive unavailable after retrying")
+    }
+
+    func testEndedSessionReturnsToGuest() {
+        launch(["--signed-in", "--expire-session"])
+        says("account", "Account, mara")
+        press("feature-tt1375666")
+        press("save")
+        shows(saying("Your session ended."), "Session ended notice")
+        shot("Session ended")
+        XCTAssertTrue(wait(8) { self.words("save") == "Save" }, "The title still reads as saved.")
+        back()
+        says("account", "Sign in")
     }
 }

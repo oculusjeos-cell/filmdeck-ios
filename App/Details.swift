@@ -122,6 +122,7 @@ struct DetailView: View {
                         Text(drive.stateLabel)
                             .font(.deck(14, .semibold, relativeTo: .subheadline))
                             .foregroundStyle(drive.failed ? Palette.live : Palette.text)
+                            .accessibilityIdentifier("drive-status")
                         if let fraction = drive.fraction {
                             DeckProgress(value: fraction).clipShape(Capsule())
                         }
@@ -132,7 +133,6 @@ struct DetailView: View {
                 .padding(.leading, 14).padding(.trailing, 6).padding(.vertical, 6)
                 .frame(minHeight: 56)
                 .background(Palette.panel, in: .rect(cornerRadius: Palette.corner))
-                .accessibilityIdentifier("drive-status")
             }
         }
         .padding(.horizontal, Palette.gutter)

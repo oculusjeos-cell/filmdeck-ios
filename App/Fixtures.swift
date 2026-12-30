@@ -123,6 +123,9 @@ final class FixtureTransport: Transport, @unchecked Sendable {
                 DriveItem(imdb: "tt15398776", mediaKey: "tt15398776", title: "Oppenheimer", year: 2023,
                           updatedAt: stamp + 3, generation: stamp + 3, status: "failed", attempt: 3,
                           reason: "sources-exhausted"),
+                DriveItem(imdb: "tt1877830", mediaKey: "tt1877830", title: "The Batman", year: 2022,
+                          updatedAt: stamp + 6, generation: stamp + 6, status: "failed", attempt: 2,
+                          reason: "incompatible-format"),
                 DriveItem(imdb: "tt1375666", mediaKey: "tt1375666", title: "Inception", year: 2010,
                           updatedAt: stamp + 4, generation: stamp + 4, status: "ready"),
                 // An older listing with no generation: it cannot be cancelled.
@@ -219,7 +222,7 @@ final class FixtureTransport: Transport, @unchecked Sendable {
             return try reply(200, ["ok": true, "user": user, "expiresAt": 1_900_000_000_000])
         case ("POST", "/api/v1/auth/login"):
             let name = body["username"] as? String ?? ""
-            if name == "limited" {
+            if name.contains("limited") {
                 return try fail(429, "rate_limited", "Too many tries.", headers: ["Retry-After": "30"])
             }
             if name.isEmpty || (body["password"] as? String) == "wrong" {

@@ -111,6 +111,11 @@ private struct Confirmation: View {
     }
 }
 
+// Fixture runs leave AutoFill out, so no system password sheet covers a test.
+private func autofill(_ type: UITextContentType, _ deck: Deck) -> UITextContentType? {
+    deck.mode == .fixture ? nil : type
+}
+
 private func hint(_ text: String) -> Text {
     Text(text).foregroundStyle(Palette.mute)
 }
@@ -138,7 +143,6 @@ private struct AuthForm: View {
     enum Field: Hashable { case username, password, email, identifier }
 
     @Environment(Deck.self) private var deck
-    @Environment(\.dismiss) private var dismiss
     @State private var mode = Mode.signIn
     @State private var username = ""
     @State private var password = ""
@@ -220,7 +224,7 @@ private struct AuthForm: View {
         if mode == .reset {
             FieldBox(focused: focus == .identifier) {
                 TextField("Username or email", text: $identifier, prompt: hint("Username or email"))
-                    .textContentType(.username)
+                    .textContentType(autofill(.username, deck))
                     .keyboardType(.emailAddress)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -232,7 +236,7 @@ private struct AuthForm: View {
         } else {
             FieldBox(focused: focus == .username) {
                 TextField("Username", text: $username, prompt: hint("Username"))
-                    .textContentType(.username)
+                    .textContentType(autofill(.username, deck))
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .submitLabel(.next)
@@ -242,7 +246,7 @@ private struct AuthForm: View {
             }
             FieldBox(focused: focus == .password) {
                 SecureField("Password", text: $password, prompt: hint("Password"))
-                    .textContentType(mode == .register ? .newPassword : .password)
+                    .textContentType(autofill(mode == .register ? .newPassword : .password, deck))
                     .submitLabel(mode == .register ? .next : .go)
                     .focused($focus, equals: .password)
                     .onSubmit {
@@ -328,17 +332,18 @@ private struct AuthForm: View {
         }
         busy = true
         focus = nil
-        let library = deck.library
+        let owner = deck
+        let library = owner.library
         let current = mode
         Task {
             do {
                 switch current {
                 case .signIn:
                     try await library.signIn(username: username, password: password)
-                    finish()
+                    finish(owner)
                 case .register:
                     try await library.register(username: username, password: password, email: email)
-                    finish()
+                    finish(owner)
                 case .reset:
                     sent = try await library.requestReset(identifier)
                 }
@@ -350,12 +355,12 @@ private struct AuthForm: View {
     }
 
     // With nothing left to decide, the sheet steps away and the app shows who is signed in.
-    private func finish() {
+    private func finish(_ owner: Deck) {
         password = ""
-        let library = deck.library
+        let library = owner.library
         guard !library.guestOffer, let name = library.account?.username else { return }
         library.notice = Notice(text: "Signed in as \(name).")
-        dismiss()
+        owner.panel = nil
     }
 }
 
@@ -556,7 +561,7 @@ private struct PasswordForm: View {
             VStack(alignment: .leading, spacing: 14) {
                 FieldBox(focused: focus == .first) {
                     SecureField("New password", text: $password, prompt: hint("New password"))
-                        .textContentType(.newPassword)
+                        .textContentType(autofill(.newPassword, deck))
                         .submitLabel(.next)
                         .focused($focus, equals: .first)
                         .onSubmit { focus = .second }
@@ -564,7 +569,7 @@ private struct PasswordForm: View {
                 }
                 FieldBox(focused: focus == .second) {
                     SecureField("Repeat new password", text: $again, prompt: hint("Repeat new password"))
-                        .textContentType(.newPassword)
+                        .textContentType(autofill(.newPassword, deck))
                         .submitLabel(.done)
                         .focused($focus, equals: .second)
                         .onSubmit { save() }
@@ -615,7 +620,6 @@ private struct PasswordForm: View {
 
 private struct DeleteForm: View {
     @Environment(Deck.self) private var deck
-    @Environment(\.dismiss) private var dismiss
     @State private var password = ""
     @State private var busy = false
     @State private var problem: String?
@@ -631,7 +635,7 @@ private struct DeleteForm: View {
                     .fixedSize(horizontal: false, vertical: true)
                 FieldBox(focused: focused) {
                     SecureField("Current password", text: $password, prompt: hint("Current password"))
-                        .textContentType(.password)
+                        .textContentType(autofill(.password, deck))
                         .submitLabel(.done)
                         .focused($focused)
                         .accessibilityIdentifier("delete-password")
@@ -666,12 +670,14 @@ private struct DeleteForm: View {
     private func remove() {
         guard !busy else { return }
         busy = true
-        let library = deck.library
+        let owner = deck
+        let library = owner.library
         Task {
             do {
                 try await library.deleteAccount(password: password)
                 busy = false
-                if library.account == nil { dismiss() }
+                // The account is gone, so its sheet closes and the app says so.
+                if library.account == nil { owner.panel = nil }
             } catch {
                 problem = AccountWords.text(error)
                 busy = false
