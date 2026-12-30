@@ -1428,6 +1428,17 @@ final class FilmDeckTests: XCTestCase {
         let bare = try JSONDecoder().decode(FeedPage.self, from: Data(#"{"group":"anime","list":null,"items":[],"end":true}"#.utf8))
         XCTAssertTrue(bare.answers(FeedKey(group: "anime", page: 2)))
         XCTAssertFalse(bare.answers(FeedKey(group: "anime", list: "top")))
+        // The service leaves the list out of a mixed page altogether, which reads the same.
+        let mixed = try JSONDecoder().decode(FeedPage.self, from: Data(#"{"group":"anime","page":0,"pages":101,"end":false,"items":[]}"#.utf8))
+        XCTAssertNil(mixed.list)
+        XCTAssertTrue(mixed.answers(FeedKey(group: "anime")))
+        XCTAssertFalse(mixed.answers(FeedKey(group: "anime", list: "top")))
+        XCTAssertFalse(mixed.answers(FeedKey(group: "documentaries")))
+        // A chart is no answer for a mixed page, and a genre list answers only its own name.
+        XCTAssertFalse(page.answers(FeedKey(group: "movies")))
+        let genre = try JSONDecoder().decode(FeedPage.self, from: Data(#"{"group":"movies","list":"genre:Sci-Fi","page":1,"items":[]}"#.utf8))
+        XCTAssertTrue(genre.answers(FeedKey(group: "movies", list: "genre:Sci-Fi", page: 1)))
+        XCTAssertFalse(genre.answers(FeedKey(group: "movies", list: "genre:Action")))
         XCTAssertNil(bare.asOf)
         XCTAssertNil(bare.freshness)
         XCTAssertTrue(bare.end)

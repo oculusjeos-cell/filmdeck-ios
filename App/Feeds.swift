@@ -75,7 +75,9 @@ struct FeedPage: Decodable, Sendable {
         window = try? box.decode(Int.self, forKey: .activityWindowDays)
     }
 
-    func answers(_ key: FeedKey) -> Bool { group == key.group && (list ?? key.list) == key.list }
+    // An answer counts only for the tab and the list it names. A mixed page names no list,
+    // so it never stands in for a chart, and a chart never stands in for a mixed page.
+    func answers(_ key: FeedKey) -> Bool { group == key.group && list == key.list }
 }
 
 // The service's newly checked titles.
