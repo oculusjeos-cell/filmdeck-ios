@@ -55,8 +55,24 @@ final class FilmDeckLiveTests: DeckCase {
         shot(name + " playing")
         XCTAssertTrue(moving, "The clock is not moving for \(name).")
 
+        // Pause is pressed while the player says it is playing, so the press
+        // can only mean pause.
+        says("player-state", engine + " playing", within: 15)
         press("player-toggle")
         says("player-state", engine + " paused", within: 15)
+        // An outside source can take a moment, or a second request, to stop.
+        // The clock has to come to rest in time, and then it must stay put.
+        let pressed = Date()
+        var rested = false
+        while !rested && Date().timeIntervalSince(pressed) < 12 {
+            let before = playerSeconds
+            Thread.sleep(forTimeInterval: 2)
+            rested = playerSeconds == before
+        }
+        note(name + " pause", "Clock at rest \(rested) after \(Int(Date().timeIntervalSince(pressed))) seconds, "
+             + "requests sent again: \(words("player-repeats")).")
+        XCTAssertTrue(rested, "The clock kept moving after pause for \(name).")
+        says("player-state", engine + " paused", within: 5)
         let held = playerSeconds
         Thread.sleep(forTimeInterval: 3)
         XCTAssertLessThanOrEqual(abs(playerSeconds - held), 1, "The clock moved while paused.")
@@ -76,6 +92,7 @@ final class FilmDeckLiveTests: DeckCase {
 
         press("player-toggle")
         says("player-state", engine + " playing", within: 30)
+        note(name + " play again", "Requests sent again so far: \(words("player-repeats")).")
         rotate(.landscapeLeft)
         shot(name + " landscape")
         rotate(.portrait)
@@ -124,6 +141,8 @@ final class FilmDeckLiveTests: DeckCase {
         exercise("Inception", engine: "native")
         press("player-close")
         says("detail-title", "Inception")
+        // The account button lives on Home.
+        back()
         says("account", "Sign in")
     }
 

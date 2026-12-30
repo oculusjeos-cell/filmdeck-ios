@@ -127,7 +127,21 @@ final class FilmDeckLookTests: DeckCase {
         tab("Search")
         shows(el("search-field"), "Search after leaving the small tab bar")
         tab("Home")
-        shows(el("feature-tt1375666"), "Home")
+        // Home keeps its place in the page, so its top is a scroll away.
+        let home = app.tabBars.buttons["Home"].firstMatch
+        let chosen = wait(3) { home.exists && home.isSelected }
+        // The film at the top of Home is only on Home, so finding it proves the tab.
+        let hero = el("feature-tt1375666")
+        var rises = 0
+        while rises < 6 && !(hero.exists && hero.isHittable) {
+            app.swipeDown()
+            rises += 1
+        }
+        note("Home after the small tab bar",
+             "Marked as chosen \(chosen), search field showing \(el("search-field").exists), top back after \(rises) scroll(s) up.")
+        shot("Home after the small tab bar")
+        shows(hero, "Top of Home")
+        XCTAssertTrue(hero.isHittable, "The top of Home did not come back after \(rises) scrolls up.")
     }
 
     func testSheetsOpenCompactGrowAndDragAway() {

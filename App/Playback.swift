@@ -413,6 +413,16 @@ final class PlayerModel {
     @ObservationIgnored private var wantsPlay = true
     @ObservationIgnored private var everPlayed = false
     @ObservationIgnored private var nudged = false
+    // The viewer paused an outside source. It stays paused until they press
+    // play, even if the source starts again by itself.
+    @ObservationIgnored private var held = false
+    @ObservationIgnored private var holdTries = 0
+    @ObservationIgnored private var lastHold: ContinuousClock.Instant?
+    // The viewer pressed play and the outside source has not started yet.
+    @ObservationIgnored private var urged = false
+    @ObservationIgnored private var urging: Task<Void, Never>?
+    // How many times pause or play had to be sent again. Test runs read it.
+    @ObservationIgnored private(set) var repeats = 0
     @ObservationIgnored private var lastSaved = 0.0
     @ObservationIgnored private var cues: [Cue] = []
     @ObservationIgnored private var timeObserver: Any?
@@ -730,7 +740,10 @@ final class PlayerModel {
             muted = silent
             clearStall()
             if paused {
-                if !everPlayed && wantsPlay && !nudged {
+                holdTries = 0
+                if urged {
+                    // Play was asked and has not taken yet.
+                } else if !everPlayed && wantsPlay && !nudged {
                     // The source is ready but did not start by itself. Ask once.
                     nudged = true
                     web?.command("play")
@@ -738,14 +751,23 @@ final class PlayerModel {
                     wantsPlay = false
                     phase = .paused
                 }
+            } else if keepHold() {
+                // Asked to stop again. The picture still shows as paused.
             } else if time > 0 || everPlayed {
+                endUrge()
                 everPlayed = true
+                wantsPlay = true
                 phase = .playing
             }
         case .playback(let paused):
             if paused {
-                if everPlayed || !wantsPlay { phase = .paused }
+                holdTries = 0
+                if !urged, everPlayed || !wantsPlay { phase = .paused }
+            } else if keepHold() {
+                // Asked to stop again.
             } else if everPlayed {
+                endUrge()
+                wantsPlay = true
                 phase = .playing
             }
         case .server:
@@ -767,6 +789,8 @@ final class PlayerModel {
         watchdog?.cancel()
         stallGuard?.cancel()
         stallGuard = nil
+        endUrge()
+        held = false
         save(ended: false)
         web?.view.pauseAllMediaPlayback(completionHandler: nil)
         player?.pause()
@@ -790,7 +814,20 @@ final class PlayerModel {
         case .web:
             let pausing = phase == .playing
             wantsPlay = !pausing
-            if confirmed { web?.command(pausing ? "pause" : "play") } else { web?.tap() }
+            held = false
+            endUrge()
+            if pausing {
+                // Held on both paths: a source that reports playing after
+                // this is asked to stop again.
+                held = true
+                holdTries = 1
+                lastHold = ContinuousClock.now
+                if confirmed { web?.command("pause") } else { web?.tap() }
+            } else if confirmed {
+                urge()
+            } else {
+                web?.tap()
+            }
             if pausing {
                 phase = .paused
                 save(ended: false)
@@ -802,6 +839,55 @@ final class PlayerModel {
         case nil:
             break
         }
+    }
+
+    // The source says it is playing while the viewer has it paused: a pause
+    // that was lost, or a source that changed its own server and started
+    // again. It is asked to stop, at most once a second. False once it has
+    // been asked enough times, and then the player shows what is really so.
+    private func keepHold() -> Bool {
+        guard held, kind == .web else { return false }
+        if let lastHold, ContinuousClock.now - lastHold < .seconds(1) { return true }
+        guard holdTries < 8 else {
+            held = false
+            return false
+        }
+        holdTries += 1
+        repeats += 1
+        lastHold = ContinuousClock.now
+        web?.command("pause")
+        return true
+    }
+
+    // A paused source reports once and then says nothing, so a play that was
+    // lost is sent again on a timer until the source starts.
+    private func urge() {
+        urged = true
+        web?.command("play")
+        let mine = run
+        urging = Task { [weak self] in
+            var tries = 0
+            while tries < 5 {
+                try? await Task.sleep(for: .milliseconds(1500))
+                guard !Task.isCancelled, let self, mine == self.run, !self.closed, self.urged else { return }
+                if tries == 4 {
+                    // It never started. The control offers play again.
+                    self.urged = false
+                    self.urging = nil
+                    if self.phase == .paused { self.wantsPlay = false }
+                    return
+                }
+                self.web?.command("play")
+                self.repeats += 1
+                tries += 1
+            }
+        }
+    }
+
+    private func endUrge() {
+        urging?.cancel()
+        urging = nil
+        urged = false
     }
 
     func seek(to target: Double) {
@@ -927,6 +1013,10 @@ final class PlayerModel {
         stallGuard?.cancel()
         ticker?.cancel()
         captionLoad?.cancel()
+        endUrge()
+        held = false
+        holdTries = 0
+        lastHold = nil
         watchdog = nil
         stallGuard = nil
         ticker = nil

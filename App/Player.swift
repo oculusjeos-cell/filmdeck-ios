@@ -82,6 +82,14 @@ struct PlayerView: View {
                         .accessibilityIdentifier("player-direct")
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                         .allowsHitTesting(false)
+                    // And how often pause or play had to be sent again.
+                    Color.clear
+                        .frame(width: 1, height: 1)
+                        .accessibilityElement()
+                        .accessibilityLabel(String(model.repeats))
+                        .accessibilityIdentifier("player-repeats")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                        .allowsHitTesting(false)
                 }
             } else {
                 ProgressView().tint(Palette.onArt)
