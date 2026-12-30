@@ -579,6 +579,8 @@ final class PlayerModel {
     @ObservationIgnored private var urging: Task<Void, Never>?
     // How many times pause or play had to be sent again. Test runs read it.
     @ObservationIgnored private(set) var repeats = 0
+    // Presses of play and pause that reached the player, for test runs.
+    private(set) var presses = 0
     @ObservationIgnored private var lastSaved = 0.0
     @ObservationIgnored private var cues: [Cue] = []
     @ObservationIgnored private var timeObserver: Any?
@@ -1112,6 +1114,7 @@ final class PlayerModel {
     // MARK: Controls
 
     func toggle() {
+        presses += 1
         switch kind {
         case .native:
             guard let player else { return }

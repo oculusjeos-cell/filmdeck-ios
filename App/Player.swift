@@ -131,6 +131,14 @@ struct PlayerView: View {
                         .accessibilityIdentifier("player-attempts")
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                         .allowsHitTesting(false)
+                    // And how many presses of play and pause reached the player.
+                    Color.clear
+                        .frame(width: 1, height: 1)
+                        .accessibilityElement()
+                        .accessibilityLabel(String(model.presses))
+                        .accessibilityIdentifier("player-presses")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                        .allowsHitTesting(false)
                 }
             } else {
                 ProgressView().tint(Palette.onArt)
@@ -316,6 +324,10 @@ struct PlayerView: View {
             GlassEffectContainer(spacing: 30) {
                 HStack(spacing: 30) {
                     jump(model, seconds: -10, symbol: "gobackward.10", name: "Back 10 seconds", id: "player-back")
+                    // The system glass button is the one thing that takes the
+                    // press, so the glass that lights and the action that
+                    // runs cannot part ways. The label fills the control,
+                    // which keeps the glass at its full 84 points.
                     Button { model.toggle(); reveal(toggle: false) } label: {
                         ZStack {
                             if model.phase == .loading || model.buffering {
@@ -323,15 +335,19 @@ struct PlayerView: View {
                             } else {
                                 Image(systemName: model.phase == .playing ? "pause.fill" : "play.fill")
                                     .font(.system(size: 34, weight: .bold))
+                                    .foregroundStyle(Palette.onArt)
                             }
                         }
-                        .frame(width: 84, height: 84)
-                        .contentShape(Circle())
-                        .glassEffect(.regular.interactive(), in: .circle)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.circle)
+                    // Plain glass like the controls beside it, never tinted.
+                    .tint(nil as Color?)
                     .disabled(model.phase == .loading && model.kind != .web)
                     .accessibilityLabel(model.phase == .playing ? "Pause" : "Play")
                     .accessibilityIdentifier("player-toggle")
+                    .frame(width: 84, height: 84)
                     jump(model, seconds: 10, symbol: "goforward.10", name: "Forward 10 seconds", id: "player-forward")
                 }
             }
@@ -457,7 +473,10 @@ struct PlayerView: View {
                     .font(.system(size: 30))
                     .foregroundStyle(Palette.onArtDim)
                     .accessibilityHidden(true)
-                Text(item.heading).font(.deck(18, .semibold, relativeTo: .headline)).multilineTextAlignment(.center)
+                Text(item.heading)
+                    .font(.deck(18, .semibold, relativeTo: .headline))
+                    .multilineTextAlignment(.center)
+                    .accessibilityIdentifier("player-title")
                 Text(words)
                     .font(.deck(15, relativeTo: .subheadline))
                     .foregroundStyle(Palette.onArtDim)

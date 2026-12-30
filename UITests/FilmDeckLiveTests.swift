@@ -82,10 +82,15 @@ final class FilmDeckLiveTests: DeckCase {
         // can only mean pause.
         says("player-state", engine + " playing", within: 15)
         press("player-toggle")
-        says("player-state", engine + " paused", within: 15)
+        // Whether the press reached the player is logged before the check,
+        // so a failure says if the press was lost or the pause was.
+        _ = wait(15) { self.playerState.contains(engine + " paused") }
+        let pressed = Date()
+        note(name + " pause press", "State \(playerState), presses the player received: \(words("player-presses")), "
+             + "requests sent again: \(words("player-repeats")).")
+        says("player-state", engine + " paused", within: 1)
         // An outside source can take a moment, or a second request, to stop.
         // The clock has to come to rest in time, and then it must stay put.
-        let pressed = Date()
         var rested = false
         while !rested && Date().timeIntervalSince(pressed) < 12 {
             let before = playerSeconds

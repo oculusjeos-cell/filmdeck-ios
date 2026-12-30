@@ -259,6 +259,36 @@ final class FilmDeckUITests: DeckCase {
         shows(el("library-tt0903747"), "Continue list after closing")
     }
 
+    // The centre control keeps its size, and every press of it reaches the
+    // player: twelve presses, twelve changes, none lost.
+    func testEveryPressOfPlayAndPauseCounts() {
+        launch()
+        press("feature-play")
+        says("player-title", "Inception")
+        says("player-state", "simulated playing")
+        let control = el("player-toggle").frame.size
+        note("Play and pause control", "\(control.width) by \(control.height) points.")
+        XCTAssertEqual(control.width, 84, accuracy: 1, "The centre control changed width.")
+        XCTAssertEqual(control.height, 84, accuracy: 1, "The centre control changed height.")
+        XCTAssertEqual(words("player-presses"), "0")
+        for turn in 1...12 {
+            press("player-toggle")
+            let want = turn % 2 == 1 ? "simulated paused" : "simulated playing"
+            let took = wait(6) { self.playerState == want }
+            let counted = words("player-presses")
+            if !took {
+                shot("Press \(turn) was lost")
+                XCTFail("Press \(turn) left the player at \"\(playerState)\". Presses the player received: \(counted).")
+                return
+            }
+            XCTAssertEqual(counted, String(turn), "The player counted a different number of presses.")
+        }
+        says("player-toggle", "Pause")
+        shot("Player after twelve presses")
+        press("player-close")
+        shows(el("feature-tt1375666"), "Home after closing")
+    }
+
     // MARK: Outside source recovery
 
     // Opens the featured film on a scripted outside source. Each load of the
