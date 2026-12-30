@@ -198,7 +198,8 @@ struct LibraryView: View {
         if let name = library.account?.username {
             words = working ? "Syncing with \(name)" : "Synced with \(name)"
         } else {
-            words = "On this iPhone"
+            // Drive holds requests for cloud copies, not films kept on the phone.
+            words = mode == .drive ? "Drive requests from this iPhone" : "On this iPhone"
         }
         return HStack(spacing: 8) {
             Image(systemName: signedIn ? "checkmark.icloud" : "iphone")
@@ -339,7 +340,9 @@ struct LibraryView: View {
                         Text(item.stateLabel)
                             .font(.deck(13, .medium, relativeTo: .footnote))
                             .foregroundStyle(item.failed ? Palette.alert : Palette.mute)
-                            .lineLimit(1)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
                         if let fraction = item.fraction {
                             DeckProgress(value: fraction).clipShape(Capsule()).padding(.top, 4)
                         }
