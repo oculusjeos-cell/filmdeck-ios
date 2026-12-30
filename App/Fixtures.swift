@@ -100,6 +100,15 @@ final class FixtureTransport: Transport, @unchecked Sendable {
     private let driveDown: Bool
     private let expireSession: Bool
     private let reportDown: Bool
+    // The service says its charts are old.
+    private let feedsStale: Bool
+    // Every list fails the second time it is asked for, then answers again.
+    private let feedsCut: Bool
+    // Every chart changes after its first answer.
+    private let feedsShift: Bool
+    // The service has only its first lists, and says nothing about their age.
+    private let feedsBare: Bool
+    private var asks: [String: Int] = [:]
     private var reports = 0
     private var library: LibraryData
     private var revision = 7
@@ -115,6 +124,10 @@ final class FixtureTransport: Transport, @unchecked Sendable {
         driveDown = arguments.contains("--drive-down")
         expireSession = arguments.contains("--expire-session")
         reportDown = arguments.contains("--report-down")
+        feedsStale = arguments.contains("--feeds-stale")
+        feedsCut = arguments.contains("--feeds-cut")
+        feedsShift = arguments.contains("--feeds-shift")
+        feedsBare = arguments.contains("--feeds-bare")
         library = Fixtures.accountLibrary(catalog)
         if arguments.contains("--drive") {
             imports = [
@@ -170,6 +183,116 @@ final class FixtureTransport: Transport, @unchecked Sendable {
             out["progress"] = progress
         }
         return out
+    }
+
+    // Gives each title a release day, the first the newest, a few days apart.
+    private static func dated(_ films: [Film], from day: Int, every step: Int) -> [Film] {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC") ?? .current
+        guard let first = calendar.date(from: DateComponents(year: 2026, month: 12, day: day)) else { return films }
+        return films.enumerated().map { index, film in
+            var copy = film
+            if let date = calendar.date(byAdding: .day, value: -index * step, to: first) {
+                let parts = calendar.dateComponents([.year, .month, .day], from: date)
+                copy.released = String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+            }
+            return copy
+        }
+    }
+
+    // One of the service's charts, in its order. Nil for a list it does not have.
+    private func chart(_ group: String, _ list: String, later: Bool) -> (films: [Film], basis: String, window: Int)? {
+        if feedsBare, list == "popular" || list == "rated" || group == "anime" || group == "documentaries" {
+            return nil
+        }
+        func row(_ id: String) -> [Film] { catalog.collection(id) }
+        func lead(_ ids: [String]) -> [Film] { ids.compactMap { films[$0] } }
+        let all = catalog.rows.filter { $0.group == group }.flatMap(\.movies)
+        switch (group, list) {
+        case ("movies", "top"):
+            // With --feeds-shift the first title leaves the chart after its first answer.
+            let pinned = lead(["tt1375666", "tt1160419", "tt0816692", "tt1877830", "tt1745960"])
+            return ((feedsShift && later ? Array(pinned.dropFirst()) : pinned) + row("trending"), "chart+activity", 2)
+        case ("movies", "new"):
+            // With --feeds-shift the newest title is not out yet on the first answer.
+            let newest = Self.dated(catalog.unique(row("newest2026")), from: 18, every: 3)
+            return (feedsShift && !later ? Array(newest.dropFirst()) : newest, "release-date", 0)
+        case ("movies", "popular"):
+            return (row("popular"), "chart+activity", 30)
+        case ("movies", "rated"):
+            return (row("toprated"), "rating", 0)
+        case ("tv", "top"):
+            return (lead(["tt0903747", "tt0944947"]) + row("tv-trending"), "chart+activity", 2)
+        case ("tv", "new"):
+            return (Self.dated(catalog.unique(row("tv-crime") + row("tv-comedy")), from: 10, every: 5), "release-date", 0)
+        case ("tv", "popular"):
+            return (row("tv-drama") + row("tv-scifi"), "chart+activity", 30)
+        case ("tv", "rated"):
+            let ranked = all.sorted { one, two in
+                let (first, second) = (one.rating ?? 0, two.rating ?? 0)
+                return first == second ? one.imdb < two.imdb : first > second
+            }
+            return (ranked, "rating", 0)
+        case ("anime", "top"):
+            return (lead(["tt0245429", "tt5311514"]) + all, "chart", 2)
+        case ("documentaries", "top"):
+            return (lead(["tt9253866"]) + all, "chart", 2)
+        default:
+            break
+        }
+        guard group == "movies" || group == "tv", list.hasPrefix("genre:") else { return nil }
+        let genre = String(list.dropFirst("genre:".count))
+        let named = [
+            "movies:Action": "action", "movies:Comedy": "comedy", "movies:Horror": "horror", "movies:Sci-Fi": "scifi",
+            "movies:Animation": "anim", "movies:Drama": "drama", "movies:Thriller": "thriller",
+            "tv:Drama": "tv-drama", "tv:Crime": "tv-crime", "tv:Comedy": "tv-comedy", "tv:Sci-Fi": "tv-scifi"
+        ]
+        if let id = named[group + ":" + genre] { return (row(id), "genre", 0) }
+        return (all.filter { $0.genres?.contains(genre) == true }, "genre", 0)
+    }
+
+    // One list, or one mixed page of a tab, in the shape the service sends.
+    private func discover(_ url: URL) -> (Int, [String: Any]) {
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let group = query.first { $0.name == "group" }?.value ?? "movies"
+        let list = query.first { $0.name == "list" }?.value
+        let page = max(Int(query.first { $0.name == "page" }?.value ?? "0") ?? 0, 0)
+        let name = group + ":" + (list ?? "") + "#\(page)"
+        let turn = (asks[name] ?? 0) + 1
+        asks[name] = turn
+
+        func envelope(_ films: [Film], size: Int) -> [String: Any] {
+            let all = catalog.unique(films)
+            let pages = max(1, (all.count + size - 1) / size)
+            let start = min(page * size, all.count)
+            let stop = min(start + size, all.count)
+            return ["group": group, "page": page, "pages": pages, "end": page + 1 >= pages,
+                    "items": plain(Array(all[start..<stop]))]
+        }
+
+        guard let list else {
+            return (200, envelope(catalog.rows.filter { $0.group == group }.flatMap(\.movies), size: 18))
+        }
+        if feedsCut && page == 0 && turn == 2 { return (503, ["error": "list unavailable"]) }
+        guard let found = chart(group, list, later: turn > 1) else { return (400, ["error": "unknown list"]) }
+        var out = envelope(found.films, size: 20)
+        out["list"] = list
+        if page == 0, var items = out["items"] as? [[String: Any]] {
+            // The newest titles are still in cinemas. That is a fact about them, and they stay listed.
+            if list == "new" {
+                for index in items.indices.prefix(2) { items[index]["recent"] = true }
+            }
+            // One entry that is not a title, which the app has to count and leave out.
+            if group == "movies" && list == "rated" { items.append(["imdb": "unlisted", "title": "Not a title"]) }
+            out["items"] = items
+        }
+        if !feedsBare {
+            out["asOf"] = feedsStale ? 1_798_400_000_000 : 1_798_637_000_000
+            out["freshness"] = feedsStale ? "stale" : "live"
+            out["basis"] = found.basis
+            out["activityWindowDays"] = found.window
+        }
+        return (200, out)
     }
 
     private func seasons(_ film: Film) -> [[String: Any]] {
@@ -316,16 +439,12 @@ final class FixtureTransport: Transport, @unchecked Sendable {
             if reportDown && reports == 1 { return try reply(503, ["error": "report-storage-unavailable"]) }
             return try reply(200, ["ok": true, "id": "2026-12-29T18:00:00.000Z-fixture\(String(format: "%05d", reports))"])
         case ("GET", "/fresh"):
-            let row = catalog.rows.first { $0.group == "movies" }
-            return try reply(200, ["items": plain(Array((row?.movies ?? []).prefix(10)))])
+            // Its own row on Home, never part of a chart.
+            let checked = Array(catalog.collection("popular").prefix(6)) + Array(catalog.collection("tv-crime").prefix(4))
+            return try reply(200, ["generatedAt": 1_798_637_000_000, "sweepActive": false, "items": plain(checked)])
         case ("GET", "/discover"):
-            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-            let group = query.first { $0.name == "group" }?.value ?? "movies"
-            let page = max(Int(query.first { $0.name == "page" }?.value ?? "1") ?? 1, 1)
-            let all = catalog.unique(catalog.rows.filter { $0.group == group }.flatMap(\.movies))
-            let start = min((page - 1) * 18, all.count)
-            let end = min(start + 18, all.count)
-            return try reply(200, ["items": plain(Array(all[start..<end])), "end": page >= 3 || end >= all.count])
+            let (status, object) = discover(url)
+            return try reply(status, object)
         case ("GET", "/live-guide"):
             return try raw(200, Data(Self.guide.utf8))
         case ("GET", "/sports"):

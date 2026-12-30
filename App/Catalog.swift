@@ -48,6 +48,8 @@ struct Film: Codable, Identifiable, Hashable {
     var rating: Double?
     var description: String?
     var seasons: [Season]?
+    // The release day, or a show's premiere, as the service gives it: 2026-12-18.
+    var released: String?
 
     var id: String { imdb }
     var isSeries: Bool { kind == "tv" }
@@ -69,6 +71,14 @@ struct Film: Codable, Identifiable, Hashable {
         parts.append(kindLabel)
         return parts.joined(separator: " \u{00B7} ")
     }
+    var releaseDate: Date? {
+        let parts = (released ?? "").split(separator: "-", omittingEmptySubsequences: false).map { Int($0) }
+        guard parts.count == 3, let year = parts[0], let month = parts[1], let day = parts[2],
+              (1900...2200).contains(year), (1...12).contains(month), (1...31).contains(day) else { return nil }
+        return Calendar.current.date(from: DateComponents(year: year, month: month, day: day))
+    }
+    // The release day in words, for rows that are ordered by it.
+    var releaseLabel: String? { releaseDate?.formatted(.dateTime.month(.abbreviated).day().year()) }
     var logo: URL? { Site.image("https://images.metahub.space/logo/medium/\(imdb)/img") }
     var backdrop: URL? { Site.image("https://images.metahub.space/background/medium/\(imdb)/img") }
     var alternatePoster: URL? { Site.image("https://images.metahub.space/poster/medium/\(imdb)/img") }
@@ -143,10 +153,20 @@ struct Catalog: Decodable {
         return films.filter { $0.valid && !excluded.contains($0.imdb) && seen.insert($0.imdb).inserted }
     }
 
-    func results(for input: String, including remote: [Film]) -> [Film] {
+    // Titles the service sent, as it sent them: each real title once, in its
+    // order. The service decides what it lists, so nothing else is left out.
+    func distinct(_ films: [Film]) -> [Film] {
+        var seen = Set<String>()
+        return films.filter { $0.valid && seen.insert($0.imdb).inserted }
+    }
+
+    func collection(_ id: String) -> [Film] { rows.first { $0.id == id }?.movies ?? [] }
+
+    // Titles this phone already knows come first, then what the service found.
+    func results(for input: String, including remote: [Film], known: [Film] = []) -> [Film] {
         let query = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        let local = rows.flatMap(\.movies).filter { $0.title.localizedStandardContains(query) }
-        let all = unique(local + remote)
+        let local = (rows.flatMap(\.movies) + known).filter { $0.title.localizedStandardContains(query) }
+        let all = distinct(local + remote)
         return all.filter { $0.title.localizedCaseInsensitiveCompare(query) == .orderedSame }
             + all.filter { $0.title.localizedCaseInsensitiveCompare(query) != .orderedSame }
     }
@@ -204,6 +224,13 @@ enum Site {
     static func get<T: Decodable>(_ path: String) async throws -> T {
         guard let url = URL(string: base + path), firstParty(url) else { throw URLError(.badURL) }
         return try await send(URLRequest(url: url))
+    }
+    // The raw answer, for lists that are read entry by entry.
+    static func data(_ path: String) async throws -> Data {
+        guard let url = URL(string: base + path), firstParty(url) else { throw URLError(.badURL) }
+        let (data, http) = try await transport.send(URLRequest(url: url))
+        guard http.statusCode == 200 else { throw APIError(data: data, response: http) }
+        return data
     }
     static func search(_ input: String) async throws -> [Film] {
         guard let text = input.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else {

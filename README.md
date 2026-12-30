@@ -1,8 +1,14 @@
 # FilmDeck for iPhone
 
-A SwiftUI client for [FilmDeck](https://movies.navideck.xyz) on iOS 26 and later. Browse the bundled catalog, search the service, pick a TV episode, manage saved titles, and check live channels and scores.
+A SwiftUI client for [FilmDeck](https://movies.navideck.xyz) on iOS 26 and later. Browse the service's own charts, search the service, pick a TV episode, manage saved titles, and check live channels and scores.
 
 Every screen is native SwiftUI: Home, Browse, My Stuff, Search, title details, Profile and the player. Nothing opens the website.
+
+## Charts
+
+Every row on Home, the feature at its top, Browse and the picks in Search are read from the service's lists and shown in the service's order with nothing added, removed or reordered. Movies and Shows have New Releases (by release day, with the day under each title), Trending Now, Popular Favorites and Top Rated, then genre rows. Docs and Anime lead with Trending Now and sort that same chart into their themed rows. A list the service does not have has no row. Titles the service has newly checked are their own Just Added row and are never mixed into a chart. A rating of zero means not rated yet and shows no score.
+
+Lists are read again when they are 15 minutes old, when the app comes back to the front, and on a pull. The last answer is saved on the phone. When the service cannot be reached the saved lists stay and the page says when they were saved. With nothing saved, only the built-in themed collections show, under a notice, and no row claims to be new, trending, popular or top rated. When the service itself says its charts are old, the page says that too.
 
 ## Profile
 
@@ -24,7 +30,7 @@ The player (also when playback fails), each title page and Profile can send a re
 
 ## Tests
 
-Unit tests in Tests cover the catalog, playback addresses, the outside source's recovery plan and the player recovering from scripted failures, the library, accounts, Drive requests, reports and themes with a recorded transport. UI tests in UITests run the app with launch arguments:
+Unit tests in Tests cover the catalog, the service's lists (order, saved copy, lists that are missing or cannot be reached), playback addresses, the outside source's recovery plan and the player recovering from scripted failures, the library, accounts, Drive requests, reports and themes with a recorded transport. UI tests in UITests run the app with launch arguments:
 
 | Argument | Effect |
 | --- | --- |
@@ -32,11 +38,14 @@ Unit tests in Tests cover the catalog, playback addresses, the outside source's 
 | `--seed-library`, `--signed-in`, `--drive` | Start with a guest library, a signed-in account, Drive requests |
 | `--offline`, `--accounts-down`, `--drive-down`, `--expire-session` | Service failures |
 | `--report-down`, `--player-down` | The first report, or the first playback start, fails |
+| `--feeds-shift` | Every chart changes after its first answer: a title leaves Trending Now and a newer release comes out |
+| `--feeds-cut` | Every list fails the second time it is asked for, then answers again |
+| `--feeds-stale`, `--feeds-bare` | The service says its charts are old, or has only its first lists and says nothing about their age |
 | `--player-outside=stuck,plays` | Play through a scripted outside source. Each load follows the next word: `plays`, `stuck`, `quiet`, `absent`, `stalls`, `wilts`, `dub` or `drops` |
 | `--theme-dark`, `--theme-light`, `--reduce-motion` | Start in a look, or with plain transitions |
 | `--ui-live` | The real service as a guest. Every change, including reports, is refused inside the app |
 
-FilmDeckUITests and FilmDeckLookTests use test data only. FilmDeckLookTests checks that every tab has the one profile button and nothing beside it, as a guest and signed in, and that its sheet closes by Done and by a drag; testProfileShrinksBackIntoItsButton does only that open and close, for watching the motion. FilmDeckUITests also plays through scripted outside sources that fail and then work: the player has to get to a moving picture by itself, keep its spot after a stall, stop at the viewer's choice when every load fails, and leave a paused or ruled out source alone. FilmDeckLiveTests play real media and never skip: Inception has to play in the native player and both episodes have to play, each with a moving clock. Every load is logged with where it failed, at the source or on the phone, and a run where the player could not recover by itself fails. These arguments exist only in debug builds.
+FilmDeckUITests and FilmDeckLookTests use test data only. FilmDeckLookTests checks that every tab has the one profile button and nothing beside it, as a guest and signed in, and that its sheet closes by Done and by a drag; testProfileShrinksBackIntoItsButton does only that open and close, for watching the motion. FilmDeckUITests also plays through scripted outside sources that fail and then work: the player has to get to a moving picture by itself, keep its spot after a stall, stop at the viewer's choice when every load fails, and leave a paused or ruled out source alone. FilmDeckUITests checks that Home's rows are the fixture charts in their order, that a pull brings the new chart and drops what left it, and that old charts, a saved copy and the built-in collections each say what they are. FilmDeckLiveTests also reads the real lists itself and checks that Home shows exactly those titles in that order, and that New Releases is in release order and really recent. FilmDeckLiveTests play real media and never skip: Inception has to play in the native player and both episodes have to play, each with a moving clock. Every load is logged with where it failed, at the source or on the phone, and a run where the player could not recover by itself fails. These arguments exist only in debug builds.
 
 Streams, availability and account sync depend on the hosted service. This repository contains no movies or signing credentials.
 

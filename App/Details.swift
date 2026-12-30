@@ -207,7 +207,7 @@ struct DetailView: View {
     private var related: [Film] {
         let genres = Set(details?.genre ?? film.genres ?? [])
         guard !genres.isEmpty else { return [] }
-        let all = deck.catalog.unique(deck.catalog.rows.flatMap(\.movies))
+        let all = deck.catalog.distinct(deck.catalog.rows.flatMap(\.movies) + deck.feeds.known)
         return Array(all.filter { $0.id != film.id && $0.isSeries == film.isSeries && !genres.isDisjoint(with: $0.genres ?? []) }
             .sorted { genres.intersection($0.genres ?? []).count > genres.intersection($1.genres ?? []).count }
             .prefix(10))

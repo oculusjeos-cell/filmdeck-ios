@@ -17,8 +17,8 @@ enum HomeSection: String, CaseIterable, Identifiable {
 
 struct HomeView: View {
     @Environment(Deck.self) private var deck
+    @Environment(\.scenePhase) private var phase
     @State private var section = HomeSection.movies
-    @State private var fresh: [Film] = []
 
     var body: some View {
         VStack(spacing: 0) {
@@ -32,50 +32,76 @@ struct HomeView: View {
         }
         .background(Palette.canvas)
         .toolbar(.hidden, for: .navigationBar)
-        .task { await refreshFresh() }
-    }
-
-    private func rows(_ kind: SectionKind) -> [Shelf] {
-        deck.catalog.rows.filter { $0.group == kind.rawValue }
-    }
-
-    private func featured(_ kind: SectionKind) -> [Film] {
-        let picks: [String]
-        switch kind {
-        case .movies: picks = ["tt1375666", "tt1160419", "tt0816692", "tt1877830", "tt1745960"]
-        case .tv: picks = ["tt0903747", "tt0944947"]
-        case .anime: picks = ["tt0245429", "tt5311514"]
-        case .documentaries: picks = ["tt9253866"]
+        .task(id: section) { await keepCurrent() }
+        .onChange(of: phase) { _, new in
+            // Back in the app: anything older than a minute is asked for again.
+            if new == .active, deck.destination == nil, let kind = section.kind {
+                Task { await deck.feeds.refresh(section: kind, olderThan: Feeds.again) }
+            }
         }
-        let all = rows(kind).flatMap(\.movies)
-        let curated = picks.compactMap { id in all.first { $0.id == id } }
-        return Array(deck.catalog.unique(curated + all).prefix(6))
+    }
+
+    // Loads the tab that is showing, then looks once a minute for lists
+    // whose answer has grown old. Nothing is fetched under the player.
+    private func keepCurrent() async {
+        guard let kind = section.kind else { return }
+        while !Task.isCancelled {
+            if deck.destination == nil { await deck.feeds.refresh(section: kind) }
+            try? await Task.sleep(for: .seconds(60))
+        }
     }
 
     private func shelves(_ kind: SectionKind) -> some View {
-        let lead = featured(kind)
+        let feeds = deck.feeds
+        let standing = feeds.standing(for: kind)
+        let waiting = standing == .waiting
+        let rows = waiting ? [] : feeds.rows(kind, catalog: deck.catalog)
+        let lead = waiting ? [] : feeds.spotlight(kind, catalog: deck.catalog)
         let watching = deck.library.data.continueWatching
-        return ScrollView {
-            LazyVStack(alignment: .leading, spacing: Palette.section) {
-                if !lead.isEmpty { Spotlight(films: lead).id(kind) }
-                if !watching.isEmpty { continueRail(watching) }
-                if deck.catalog.rows.isEmpty {
-                    StateNotice(title: "The catalog could not load", detail: "Reinstall FilmDeck to restore it.",
-                                symbol: "exclamationmark.triangle")
+        return VStack(spacing: 0) {
+            FeedNotice(standing: standing) { Task { await feeds.refresh(section: kind, olderThan: 0) } }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: Palette.section) {
+                    if !lead.isEmpty { Spotlight(films: lead).id(lead.map(\.id).joined(separator: ",")) }
+                    if !watching.isEmpty { continueRail(watching) }
+                    if waiting {
+                        ProgressView().tint(Palette.dim).frame(maxWidth: .infinity, minHeight: 240)
+                    } else if rows.isEmpty {
+                        StateNotice(title: "Nothing to show yet", symbol: "film.stack", actionTitle: "Try again") {
+                            Task { await feeds.refresh(section: kind, olderThan: 0) }
+                        }
+                    }
+                    ForEach(rows) { row in
+                        ShelfView(title: row.title, films: row.films, feed: row.feed, dated: row.dated)
+                    }
                 }
-                if kind == .movies && !fresh.isEmpty {
-                    ShelfView(title: "Just Added", films: fresh)
-                }
-                ForEach(rows(kind)) { row in
-                    ShelfView(title: row.title, films: deck.catalog.unique(row.movies))
-                }
+                .padding(.bottom, 32)
             }
-            .padding(.bottom, 32)
+            .refreshable {
+                await feeds.refresh(section: kind, olderThan: 0)
+                await deck.library.refresh()
+            }
         }
-        .refreshable {
-            await refreshFresh()
-            await deck.library.refresh()
+        .overlay(alignment: .topLeading) {
+            if deck.mode != .normal { probes(kind) }
         }
+    }
+
+    // For test runs: the rows as they stand, and how each list answered.
+    private func probes(_ kind: SectionKind) -> some View {
+        HStack(spacing: 1) {
+            Color.clear
+                .frame(width: 1, height: 1)
+                .accessibilityElement()
+                .accessibilityLabel(deck.feeds.outline(kind, catalog: deck.catalog))
+                .accessibilityIdentifier("home-rows")
+            Color.clear
+                .frame(width: 1, height: 1)
+                .accessibilityElement()
+                .accessibilityLabel(deck.feeds.report(kind))
+                .accessibilityIdentifier("home-lists")
+        }
+        .allowsHitTesting(false)
     }
 
     private func continueRail(_ records: [Record]) -> some View {
@@ -92,12 +118,47 @@ struct HomeView: View {
             .scrollIndicators(.hidden)
         }
     }
+}
 
-    private func refreshFresh() async {
-        struct Feed: Decodable { let items: [Film] }
-        if let feed: Feed = try? await Site.get("/fresh") {
-            fresh = deck.catalog.unique(feed.items.filter { !$0.isSeries })
+// Says when a page is not showing the service's current lists, and why.
+struct FeedNotice: View {
+    let standing: Feeds.Standing
+    let retry: () -> Void
+
+    var body: some View {
+        if let words = standing.words {
+            HStack(spacing: 12) {
+                Image(systemName: symbol).foregroundStyle(Palette.mute).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(words.title)
+                        .font(.deck(14, .semibold, relativeTo: .subheadline))
+                        .foregroundStyle(Palette.text)
+                    Text(words.detail)
+                        .font(.deck(13, relativeTo: .footnote))
+                        .foregroundStyle(Palette.dim)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("feed-status")
+                Spacer(minLength: 8)
+                Button("Try again", action: retry)
+                    .font(.deck(15, .semibold, relativeTo: .subheadline))
+                    .foregroundStyle(Palette.text)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .accessibilityIdentifier("feed-retry")
+            }
+            .padding(.leading, 14)
+            .padding(.trailing, 10)
+            .padding(.vertical, 6)
+            .background(Palette.panel, in: .rect(cornerRadius: Palette.corner))
+            .padding(.horizontal, Palette.gutter)
+            .padding(.bottom, 8)
         }
+    }
+
+    private var symbol: String {
+        if case .behind = standing { return "clock.arrow.circlepath" }
+        return "wifi.slash"
     }
 }
 
@@ -259,26 +320,42 @@ struct BrowseView: View {
                 .padding(.bottom, 8)
             }
             .scrollIndicators(.hidden)
-            DiscoverGrid(group: group).id(group)
+            FeedGrid(key: FeedKey(group: group.rawValue)).id(group)
         }
         .background(Palette.canvas)
         .toolbar(.hidden, for: .navigationBar)
     }
 }
 
-private struct DiscoverGrid: View {
+// A list read page by page as it scrolls. Titles keep the service's order.
+struct FeedGrid: View {
     @Environment(Deck.self) private var deck
-    let group: SectionKind
-    @State private var page = 1
-    @State private var films: [Film] = []
+    let key: FeedKey
+    // Titles already on hand, shown at once. Reading goes on after them.
+    let lead: [Film]
+    let dated: Bool
+    @State private var page: Int
+    @State private var films: [Film]
     @State private var loading = false
     @State private var failed = false
     @State private var end = false
+    // Goes up when the page starts over, so an answer to an earlier start is dropped.
+    @State private var round = 0
+    // Goes up after each load, so the next one starts while the end is in view.
+    @State private var tick = 0
+
+    init(key: FeedKey, lead: [Film] = [], dated: Bool = false) {
+        self.key = key
+        self.lead = lead
+        self.dated = dated
+        _page = State(initialValue: lead.isEmpty ? key.page : key.page + 1)
+        _films = State(initialValue: lead)
+    }
 
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 20) {
-                FilmGrid(films: films)
+                FilmGrid(films: films, dated: dated)
                 if failed && films.isEmpty {
                     StateNotice(title: "Browse is unavailable", detail: "Check your connection and try again.",
                                 symbol: "wifi.slash", actionTitle: "Try again") { Task { await load() } }
@@ -290,37 +367,53 @@ private struct DiscoverGrid: View {
                     ProgressView()
                         .tint(Palette.dim)
                         .frame(maxWidth: .infinity, minHeight: 72)
-                        .task(id: page) { await load() }
+                        .task(id: tick) { await load() }
                 }
             }
-            .padding(.top, 8)
+            .padding(.top, lead.isEmpty ? 8 : 16)
             .padding(.bottom, 32)
         }
         .refreshable { await reload() }
     }
 
     private func reload() async {
-        page = 1
+        round += 1
+        loading = false
+        page = lead.isEmpty ? key.page : key.page + 1
         end = false
         failed = false
-        films = []
+        films = lead
         await load()
     }
 
+    // Reads on until new titles arrive. Some pages hold none for this tab, so
+    // a few are read in one go, and only the service's own end stops the list.
     private func load() async {
-        struct Feed: Decodable { let items: [Film]; let end: Bool }
         guard !loading, !end else { return }
-        failed = false
+        let mine = round
         loading = true
-        defer { loading = false }
-        do {
-            let result: Feed = try await Site.get("/discover?group=\(group.rawValue)&page=\(page)")
-            films = deck.catalog.unique(films + result.items)
-            end = result.end || result.items.isEmpty
-            page += 1
-        } catch {
-            failed = !Task.isCancelled
+        failed = false
+        var added = 0
+        var tries = 0
+        while !end, added == 0, tries < 6 {
+            tries += 1
+            do {
+                let result = try await deck.feeds.page(key, page)
+                guard mine == round else { return }
+                let before = films.count
+                films = deck.catalog.distinct(films + result.films)
+                added = films.count - before
+                page += 1
+                end = result.end || (result.pages.map { page >= $0 } ?? false)
+            } catch {
+                guard mine == round else { return }
+                failed = !Task.isCancelled
+                break
+            }
         }
+        guard mine == round else { return }
+        loading = false
+        if !failed, !Task.isCancelled { tick += 1 }
     }
 }
 
@@ -341,8 +434,14 @@ struct SearchView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
                     if input.isEmpty {
+                        let standing = deck.feeds.pickStanding
+                        FeedNotice(standing: standing) { Task { await deck.feeds.refreshPicks(olderThan: 0) } }
                         SectionTitle(text: "Popular Picks").padding(.horizontal, Palette.gutter)
-                        FilmGrid(films: picks)
+                        if standing == .waiting {
+                            ProgressView().tint(Palette.dim).frame(maxWidth: .infinity, minHeight: 120)
+                        } else {
+                            FilmGrid(films: deck.feeds.picks(catalog: deck.catalog))
+                        }
                     } else {
                         results
                     }
@@ -355,12 +454,7 @@ struct SearchView: View {
         .background(Palette.canvas)
         .toolbar(.hidden, for: .navigationBar)
         .task(id: "\(input)#\(retry)") { await search() }
-    }
-
-    private var picks: [Film] {
-        deck.catalog.unique(deck.catalog.rows.filter {
-            ["popular", "tv-trending", "anime-modern-films"].contains($0.id)
-        }.flatMap { $0.movies.prefix(6) })
+        .task { await deck.feeds.refreshPicks() }
     }
 
     private var field: some View {
@@ -396,7 +490,7 @@ struct SearchView: View {
     }
 
     @ViewBuilder private var results: some View {
-        let found = deck.catalog.results(for: input, including: matches)
+        let found = deck.catalog.results(for: input, including: matches, known: deck.feeds.known)
         if failed {
             RetryNotice(text: "Online search is unavailable.") { retry += 1 }
         }

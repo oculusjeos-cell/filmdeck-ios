@@ -60,6 +60,39 @@ private final class StubTransport: Transport, @unchecked Sendable {
     }
 }
 
+// Answers list requests from a table and remembers what was asked. A list
+// with no answer is refused the way the service refuses one it does not have.
+private final class ListDesk: @unchecked Sendable {
+    private let lock = NSLock()
+    private var answers: [String: String] = [:]
+    private var asked: [String] = []
+    private var cut = false
+
+    var paths: [String] { lock.withLock { asked } }
+    // Nothing can be reached while this is on.
+    var down: Bool {
+        get { lock.withLock { cut } }
+        set { lock.withLock { cut = newValue } }
+    }
+    func set(_ key: FeedKey, _ json: String) { lock.withLock { answers[key.path()] = json } }
+    func set(path: String, _ json: String) { lock.withLock { answers[path] = json } }
+    func drop(_ key: FeedKey) { lock.withLock { answers[key.path()] = nil } }
+
+    func load(_ path: String) throws -> Data {
+        try lock.withLock {
+            asked.append(path)
+            if cut { throw URLError(.notConnectedToInternet) }
+            guard let json = answers[path] else { throw APIError(status: 400) }
+            return Data(json.utf8)
+        }
+    }
+}
+
+// A clock the test moves by hand.
+private final class Hands: @unchecked Sendable {
+    var now = Date(timeIntervalSince1970: 1_798_640_000)
+}
+
 // A small stand-in for the account service, with switches for each denial.
 private final class FakeService: @unchecked Sendable {
     typealias Answer = StubTransport.Answer
@@ -1328,5 +1361,321 @@ final class FilmDeckTests: XCTestCase {
         XCTAssertGreaterThan(upright.width, upright.height)
         XCTAssertEqual(Playback.picture(in: CGSize(width: 874, height: 402)), CGSize(width: 874, height: 402))
         XCTAssertEqual(Playback.picture(in: .zero), .zero)
+    }
+
+    // MARK: Lists from the service
+
+    private func tt(_ id: Int) -> String { "tt" + String(format: "%07d", id) }
+
+    private func film(_ id: Int, _ kind: String = "movie", genres: [String] = [], day: String? = nil) -> Film {
+        Film(imdb: tt(id), title: "Title \(id)", year: 2026, kind: kind, genres: genres, rating: 7.5, released: day)
+    }
+
+    private func chart(_ list: String) -> FeedKey { FeedKey(group: "movies", list: list) }
+
+    // One page of a list in the shape the service sends.
+    private func listing(_ group: String, _ list: String?, _ films: [Film], freshness: String? = "live",
+                         asOf: Int? = 1_798_640_000_000, basis: String = "chart", end: Bool = true) -> String {
+        let items = String(data: (try? JSONEncoder().encode(films)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
+        var text = "{\"group\":\"\(group)\",\"page\":0,\"pages\":\(end ? 1 : 3),\"end\":\(end),\"items\":\(items)"
+        text += list.map { ",\"list\":\"\($0)\"" } ?? ",\"list\":null"
+        if let freshness { text += ",\"freshness\":\"\(freshness)\"" }
+        if let asOf { text += ",\"asOf\":\(asOf)" }
+        return text + ",\"basis\":\"\(basis)\",\"activityWindowDays\":2}"
+    }
+
+    func testListAddressesAndLooseReading() throws {
+        XCTAssertEqual(FeedKey(group: "movies", list: "genre:Sci-Fi").path(),
+                       "/discover?group=movies&list=genre%3ASci%2DFi&page=0")
+        XCTAssertEqual(FeedKey(group: "anime").path(page: 2), "/discover?group=anime&page=2")
+        XCTAssertEqual(FeedKey(group: "anime", list: "top", page: 1).name, "anime:top#1")
+        XCTAssertEqual(FeedKey(group: "anime", list: "top", page: 1).path(), "/discover?group=anime&list=top&page=1")
+        XCTAssertEqual(FeedKey(group: "tv", list: "new").name, "tv:new")
+
+        let json = #"""
+        {"group":"movies","list":"new","page":0,"pages":3,"end":false,"asOf":1798647529461,"freshness":"live",
+         "basis":"release-date","activityWindowDays":0,"items":[
+          {"imdb":"tt0000001","kind":"movie","title":"First","year":2026,"released":"2026-12-25","rating":0,"recent":true},
+          {"imdb":"tt0000002","kind":"movie","title":"Second","year":2026,"released":"2026-12-23","rating":7.7},
+          {"imdb":"tt0000001","kind":"movie","title":"First again"},
+          {"imdb":"nope","title":"No real id"},
+          {"title":"No id at all"},
+          17
+         ]}
+        """#
+        let page = try JSONDecoder().decode(FeedPage.self, from: Data(json.utf8))
+        // A title still in cinemas stays listed, in the place the service gave it.
+        XCTAssertEqual(page.films.map(\.id), ["tt0000001", "tt0000002"])
+        // What is not a title is counted, never dropped without a trace.
+        XCTAssertEqual(page.rejected, 4)
+        XCTAssertEqual(page.asOf, 1_798_647_529_461)
+        XCTAssertEqual(page.freshness, "live")
+        XCTAssertEqual(page.basis, "release-date")
+        XCTAssertEqual(page.window, 0)
+        XCTAssertEqual(page.pages, 3)
+        XCTAssertFalse(page.end)
+        XCTAssertTrue(page.answers(FeedKey(group: "movies", list: "new")))
+        XCTAssertFalse(page.answers(FeedKey(group: "movies", list: "top")))
+        XCTAssertFalse(page.answers(FeedKey(group: "tv", list: "new")))
+        // A rating of zero means not rated yet, so no score is shown.
+        XCTAssertFalse(page.films[0].meta.contains("\u{2605}"))
+        XCTAssertTrue(page.films[1].meta.contains("\u{2605} 7.7"))
+        XCTAssertNotNil(page.films[0].releaseLabel)
+        XCTAssertNil(Film(imdb: "tt0000003", title: "Odd", released: "2026-13-40").releaseDate)
+        XCTAssertNil(Film(imdb: "tt0000003", title: "Odd", released: "soon").releaseLabel)
+
+        // A mixed page names no list and an older service says nothing about age.
+        let bare = try JSONDecoder().decode(FeedPage.self, from: Data(#"{"group":"anime","list":null,"items":[],"end":true}"#.utf8))
+        XCTAssertTrue(bare.answers(FeedKey(group: "anime", page: 2)))
+        XCTAssertFalse(bare.answers(FeedKey(group: "anime", list: "top")))
+        XCTAssertNil(bare.asOf)
+        XCTAssertNil(bare.freshness)
+        XCTAssertTrue(bare.end)
+    }
+
+    @MainActor
+    func testRowsAreTheServicesListsInItsOrder() async {
+        let desk = ListDesk()
+        let hands = Hands()
+        // The built-in list once left out title 3. The service ranks it, so it shows.
+        let catalog = Catalog(excluded: [tt(3)], rows: [
+            Shelf(id: "popular", title: "Popular Favorites", group: "movies", movies: [film(90)]),
+            Shelf(id: "action", title: "Action & Adventure", group: "movies", movies: [film(91)])
+        ])
+        desk.set(chart("new"), listing("movies", "new", [film(1, day: "2026-12-25"), film(2, day: "2026-12-23")],
+                                       basis: "release-date"))
+        desk.set(chart("top"), listing("movies", "top", [3, 4, 5, 6, 7, 8, 9].map { film($0) }, end: false))
+        desk.set(chart("genre:Action"), listing("movies", "genre:Action", [film(4), film(10)], basis: "genre"))
+        desk.set(path: "/fresh", "{\"generatedAt\":1,\"sweepActive\":false,\"items\":"
+                 + (String(data: (try? JSONEncoder().encode([film(20), film(21, "tv")])) ?? Data(), encoding: .utf8) ?? "[]") + "}")
+        let feeds = Feeds(load: { try desk.load($0) }, now: { hands.now })
+        XCTAssertEqual(feeds.standing(for: .movies), .waiting)
+        await feeds.refresh(section: .movies)
+        XCTAssertEqual(feeds.standing(for: .movies), .current)
+
+        let rows = feeds.rows(.movies, catalog: catalog)
+        // Popular Favorites and Top Rated have no list here, so they have no
+        // row: the built-in Popular Favorites is never put in their place.
+        XCTAssertEqual(rows.map(\.id), ["new", "added", "top", "action"])
+        XCTAssertTrue(feeds.absent.contains("movies:popular") && feeds.absent.contains("movies:rated"))
+        XCTAssertEqual(rows[0].films.map(\.id), [tt(1), tt(2)])
+        XCTAssertTrue(rows[0].dated)
+        XCTAssertNil(rows[0].feed)
+        // Newly checked titles are their own row and never part of a chart.
+        XCTAssertEqual(rows[1].films.map(\.id), [tt(20)])
+        XCTAssertEqual(rows[2].films.map(\.id), [3, 4, 5, 6, 7, 8, 9].map { tt($0) })
+        XCTAssertEqual(rows[2].feed, chart("top"))
+        XCTAssertEqual(rows[3].films.map(\.id), [tt(4), tt(10)])
+        XCTAssertEqual(feeds.spotlight(.movies, catalog: catalog).map(\.id), [3, 4, 5, 6, 7, 8].map { tt($0) })
+        XCTAssertEqual(feeds.outline(.movies, catalog: catalog).components(separatedBy: ";").first,
+                       "new=\(tt(1))@2026-12-25,\(tt(2))@2026-12-23")
+        XCTAssertTrue(feeds.report(.movies).hasPrefix("current | movies:new held 2 freshness=live basis=release-date"))
+
+        // Inside the window nothing is asked for again.
+        let asked = desk.paths.count
+        XCTAssertEqual(asked, 12)
+        await feeds.refresh(section: .movies)
+        XCTAssertEqual(desk.paths.count, asked)
+        // Coming back to the app asks again for anything older than a minute.
+        hands.now += 61
+        await feeds.refresh(section: .movies, olderThan: Feeds.again)
+        XCTAssertEqual(desk.paths.count, asked * 2)
+
+        // The service moves on: a title leaves the chart, a newer one is out,
+        // and one list is gone. The rows are exactly the new answer.
+        desk.set(chart("top"), listing("movies", "top", [film(9), film(4), film(5)]))
+        desk.set(chart("new"), listing("movies", "new", [film(11, day: "2026-12-30"), film(1, day: "2026-12-25")],
+                                       basis: "release-date"))
+        desk.drop(chart("genre:Action"))
+        hands.now += 16 * 60
+        await feeds.refresh(section: .movies)
+        let later = feeds.rows(.movies, catalog: catalog)
+        XCTAssertEqual(later.map(\.id), ["new", "added", "top"])
+        XCTAssertEqual(later[0].films.map(\.id), [tt(11), tt(1)])
+        XCTAssertEqual(later[2].films.map(\.id), [tt(9), tt(4), tt(5)])
+        XCTAssertNil(later[2].feed)
+        XCTAssertFalse(feeds.known.contains { $0.id == tt(3) || $0.id == tt(10) })
+        XCTAssertEqual(feeds.spotlight(.movies, catalog: catalog).first?.id, tt(9))
+        XCTAssertEqual(feeds.standing(for: .movies), .current)
+    }
+
+    @MainActor
+    func testDocsSortOneChartIntoTheirRows() async {
+        let desk = ListDesk()
+        let hands = Hands()
+        let catalog = Catalog(excluded: [], rows: [
+            Shelf(id: "doc-crime", title: "True Crime", group: "documentaries", movies: [film(95)])
+        ])
+        let top = FeedKey(group: "documentaries", list: "top")
+        // A service with no chart for the tab: its mixed pages are sorted instead.
+        desk.set(FeedKey(group: "documentaries"),
+                 listing("documentaries", nil, [film(41, genres: ["Crime"]), film(42, genres: ["Music"])], basis: "genre"))
+        let feeds = Feeds(load: { try desk.load($0) }, now: { hands.now })
+        await feeds.refresh(section: .documentaries)
+        XCTAssertEqual(feeds.watched(.documentaries).map(\.name), ["documentaries", "documentaries#1", "documentaries#2"])
+        XCTAssertEqual(feeds.standing(for: .documentaries), .current)
+        let first = feeds.rows(.documentaries, catalog: catalog)
+        XCTAssertEqual(first.map(\.id), ["doc-crime", "doc-music"])
+        // The built-in True Crime title is not added while the service answers.
+        XCTAssertEqual(first[0].films.map(\.id), [tt(41)])
+        XCTAssertEqual(feeds.spotlight(.documentaries, catalog: catalog).map(\.id), [tt(41), tt(42)])
+
+        // The chart arrives. It leads the page and the rows are sorted from it.
+        desk.set(top, listing("documentaries", "top",
+                              [film(43, genres: ["Music"]), film(44, "tv", genres: ["Crime"]), film(45)], end: false))
+        desk.set(FeedKey(group: "documentaries", list: "top", page: 1),
+                 listing("documentaries", "top", [film(46, genres: ["Crime"])]))
+        hands.now += 16 * 60
+        await feeds.refresh(section: .documentaries)
+        XCTAssertEqual(feeds.watched(.documentaries).map(\.name),
+                       ["documentaries:top", "documentaries:top#1", "documentaries:top#2"])
+        let rows = feeds.rows(.documentaries, catalog: catalog)
+        XCTAssertEqual(rows.map(\.id), ["top", "doc-crime", "doc-music"])
+        XCTAssertEqual(rows[0].title, "Trending Now")
+        XCTAssertEqual(rows[0].films.map(\.id), [tt(43), tt(44), tt(45)])
+        XCTAssertEqual(rows[0].feed, top)
+        XCTAssertEqual(rows[1].films.map(\.id), [tt(44), tt(46)])
+        XCTAssertEqual(rows[2].films.map(\.id), [tt(43)])
+        XCTAssertEqual(feeds.spotlight(.documentaries, catalog: catalog).first?.id, tt(43))
+    }
+
+    @MainActor
+    func testUnreachedServiceShowsTheSavedCopyThenTheBuiltInOnes() async {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("feeds-" + UUID().uuidString + ".json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let desk = ListDesk()
+        let hands = Hands()
+        let catalog = Catalog(excluded: [], rows: [
+            Shelf(id: "popular", title: "Popular Favorites", group: "movies", movies: [film(90)]),
+            Shelf(id: "action", title: "Action & Adventure", group: "movies", movies: [film(91)])
+        ])
+        desk.set(chart("top"), listing("movies", "top", [film(1), film(2)]))
+        desk.set(chart("genre:Action"), listing("movies", "genre:Action", [film(4)], basis: "genre"))
+        let first = Feeds(file: file, load: { try desk.load($0) }, now: { hands.now })
+        await first.refresh(section: .movies)
+        await first.settle()
+        let saved = hands.now
+
+        // The next launch has no connection. The saved lists show, and once
+        // the service has failed to answer the page says whose they are.
+        desk.down = true
+        hands.now += 3_600
+        let second = Feeds(file: file, load: { try desk.load($0) }, now: { hands.now })
+        XCTAssertEqual(second.rows(.movies, catalog: catalog).map(\.id), ["top", "action"])
+        await second.refresh(section: .movies)
+        guard case .saved(let date) = second.standing(for: .movies) else {
+            return XCTFail("The page does not say it is showing a saved copy: \(second.standing(for: .movies))")
+        }
+        XCTAssertEqual(date.timeIntervalSince1970, saved.timeIntervalSince1970, accuracy: 1)
+        XCTAssertEqual(second.standing(for: .movies).words?.title, "Could not reach FilmDeck")
+        XCTAssertEqual(second.standing(for: .movies).words?.detail.hasPrefix("Showing titles saved "), true)
+        let kept = second.rows(.movies, catalog: catalog)
+        XCTAssertEqual(kept.map(\.id), ["top", "action"])
+        XCTAssertEqual(kept[0].films.map(\.id), [tt(1), tt(2)])
+        XCTAssertEqual(kept[1].films.map(\.id), [tt(4)])
+        XCTAssertTrue(second.report(.movies).contains("movies:top saved 2"))
+
+        // A failed list is tried again after a minute, not before.
+        let asked = desk.paths.count
+        hands.now += 30
+        await second.refresh(section: .movies)
+        XCTAssertEqual(desk.paths.count, asked)
+        hands.now += 31
+        desk.down = false
+        await second.refresh(section: .movies)
+        XCTAssertGreaterThan(desk.paths.count, asked)
+        XCTAssertEqual(second.standing(for: .movies), .current)
+        await second.settle()
+
+        // No connection and nothing saved: only the built-in collections, and
+        // no row that claims to be new, trending, popular or top rated.
+        desk.down = true
+        let third = Feeds(load: { try desk.load($0) }, now: { hands.now })
+        await third.refresh(section: .movies)
+        XCTAssertEqual(third.standing(for: .movies), .builtIn)
+        XCTAssertEqual(third.standing(for: .movies).words?.detail, "Showing the built-in collections.")
+        let builtIn = third.rows(.movies, catalog: catalog)
+        XCTAssertEqual(builtIn.map(\.id), ["action"])
+        XCTAssertEqual(builtIn[0].films.map(\.id), [tt(91)])
+        XCTAssertEqual(third.spotlight(.movies, catalog: catalog).map(\.id), [tt(91)])
+        await third.refreshPicks()
+        XCTAssertEqual(third.pickStanding, .builtIn)
+        XCTAssertEqual(third.picks(catalog: catalog).map(\.id), [tt(90)])
+
+        // A copy saved more than thirty days ago is not shown.
+        hands.now += 31 * 24 * 3_600
+        let fourth = Feeds(file: file, load: { try desk.load($0) }, now: { hands.now })
+        XCTAssertTrue(fourth.entries.isEmpty)
+    }
+
+    @MainActor
+    func testStaleChartsAndWrongAnswersAreNamed() async {
+        let desk = ListDesk()
+        let hands = Hands()
+        desk.set(chart("top"), listing("movies", "top", [film(1)], freshness: "stale", asOf: 1_798_400_000_000))
+        let feeds = Feeds(load: { try desk.load($0) }, now: { hands.now })
+        await feeds.refresh([chart("top")])
+        XCTAssertEqual(feeds.standing([chart("top")]), .behind(Date(timeIntervalSince1970: 1_798_400_000)))
+        XCTAssertEqual(feeds.standing([chart("top")]).words?.title, "Charts are behind")
+        XCTAssertTrue(feeds.report(.movies).contains("movies:top held 1 freshness=stale basis=chart asOf=1798400000000 rejected=0"))
+
+        // Partly refreshed is still the service's current answer.
+        desk.set(chart("popular"), listing("movies", "popular", [film(2)], freshness: "partial"))
+        await feeds.refresh([chart("popular")])
+        XCTAssertEqual(feeds.standing([chart("popular")]), .current)
+
+        // An answer for some other list is not taken as this one.
+        desk.set(chart("new"), listing("movies", "top", [film(3)]))
+        await feeds.refresh([chart("new")])
+        XCTAssertNil(feeds.entries["movies:new"])
+        XCTAssertTrue(feeds.unreached.contains("movies:new"))
+        do {
+            _ = try await feeds.page(chart("new"), 0)
+            XCTFail("A page of another list was accepted.")
+        } catch {}
+
+        // A list the service stops keeping is dropped, with nothing left of it.
+        desk.drop(chart("top"))
+        hands.now += 16 * 60
+        await feeds.refresh([chart("top")])
+        XCTAssertNil(feeds.entries["movies:top"])
+        XCTAssertTrue(feeds.absent.contains("movies:top"))
+        XCTAssertFalse(feeds.known.contains { $0.id == tt(1) })
+    }
+
+    func testHomePlansMatchTheBuiltInCollections() throws {
+        let catalog = try Catalog.bundled()
+        for kind in SectionKind.allCases {
+            let plans = Lineup.plans(kind)
+            XCTAssertEqual(plans.count, Set(plans.map(\.id)).count)
+            for plan in plans {
+                switch plan.source {
+                case .chart:
+                    break
+                case .list(let name) where !name.hasPrefix("genre:"):
+                    break
+                default:
+                    // Each themed row has a built-in collection of the same name for when nothing can be reached.
+                    let row = catalog.rows.first { $0.id == plan.id }
+                    XCTAssertEqual(row?.title, plan.title, plan.id)
+                    XCTAssertEqual(row?.group, kind.rawValue, plan.id)
+                }
+            }
+        }
+        for kind in [SectionKind.movies, .tv] {
+            XCTAssertEqual(Lineup.plans(kind).prefix(4).map(\.title),
+                           ["New Releases", "Trending Now", "Popular Favorites", "Top Rated"])
+            XCTAssertEqual(Lineup.keys(kind).prefix(4).map(\.name), ["new", "top", "popular", "rated"].map { kind.rawValue + ":" + $0 })
+        }
+        XCTAssertEqual(Lineup.plans(.movies).first?.dated, true)
+        XCTAssertEqual(Lineup.keys(.anime).map(\.name), ["anime:top", "anime:top#1", "anime:top#2"])
+        XCTAssertEqual(Lineup.plans(.documentaries).first?.title, "Trending Now")
+
+        // A title the service lists can be found by name, built in or not.
+        XCTAssertEqual(catalog.results(for: "Title 77", including: [], known: [film(77)]).map(\.id), [tt(77)])
+        // The built-in list once left some titles out. The service decides now.
+        let left = try XCTUnwrap(catalog.excluded.sorted().first)
+        XCTAssertEqual(catalog.distinct([Film(imdb: left, title: "Listed", kind: "movie")]).count, 1)
+        XCTAssertEqual(catalog.unique([Film(imdb: left, title: "Listed", kind: "movie")]).count, 0)
     }
 }

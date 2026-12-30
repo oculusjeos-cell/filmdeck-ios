@@ -39,7 +39,31 @@ class DeckCase: XCTestCase {
         fresh.launchArguments = [live ? "--ui-live" : "--ui-test"] + flags
         fresh.launch()
         app = fresh
-        XCTAssertTrue(el("feature-tt1375666").waitForExistence(timeout: 30), "Home did not appear.")
+        // The fixture chart opens on Inception. A live or offline run opens on
+        // whatever the page has, so it waits for the feature itself.
+        let known = !live && !flags.contains("--offline")
+        XCTAssertTrue(el(known ? "feature-tt1375666" : "feature-play").waitForExistence(timeout: 30),
+                      "Home did not appear.")
+    }
+
+    // Home's rows as the app holds them: each row's first titles, in order.
+    // A row ordered by release day gives each title's day too.
+    func homeRows() -> [(id: String, titles: [String], days: [String])] {
+        words("home-rows").components(separatedBy: ";").compactMap { part -> (id: String, titles: [String], days: [String])? in
+            let sides = part.components(separatedBy: "=")
+            guard sides.count == 2, !sides[0].isEmpty else { return nil }
+            let pairs = sides[1].components(separatedBy: ",").filter { !$0.isEmpty }
+                .map { $0.components(separatedBy: "@") }
+            return (id: sides[0], titles: pairs.map { $0[0] }, days: pairs.compactMap { $0.count > 1 ? $0[1] : nil })
+        }
+    }
+
+    // Pulls the page down from its top, the way a finger asks for a fresh copy.
+    func pull() {
+        let window = app.windows.firstMatch
+        let from = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
+        let to = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.92))
+        from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .default, thenHoldForDuration: 0.4)
     }
 
     func el(_ id: String) -> XCUIElement {

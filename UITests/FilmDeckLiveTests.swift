@@ -144,7 +144,8 @@ final class FilmDeckLiveTests: DeckCase {
     func testIsolatedGuestPlayback() {
         launch(live: true)
         says("profile", "signed out")
-        press("feature-tt1375666")
+        // Home leads with whatever is on the chart today, so the title is found by name.
+        openFromSearch("Inception", id: "tt1375666")
         says("detail-title", "Inception")
         press("play")
         says("player-title", "Inception")
@@ -215,6 +216,158 @@ final class FilmDeckLiveTests: DeckCase {
         press("play")
         watchEpisode("King of the Hill S1 E1", heading: "King of the Hill \u{00B7} S1 E1")
         shows(el("play"), "Details after closing")
+    }
+
+    // MARK: Charts
+
+    // One list as the service sends it right now, read by the test itself.
+    private struct Listed {
+        var status = 0
+        var ids: [String] = []
+        var days: [String: String] = [:]
+        var freshness = "none"
+        var basis = "none"
+        var asOf = 0.0
+        var failure = "no answer"
+    }
+
+    private final class Slot: @unchecked Sendable { var value = Listed() }
+
+    private static let charts = ["new", "top", "popular", "rated"]
+
+    // A plain read of one public list, with nothing sent but its address.
+    private func read(_ group: String, _ list: String) -> Listed {
+        var address = URLComponents(string: "https://movies.navideck.xyz/discover")
+        address?.queryItems = [URLQueryItem(name: "group", value: group), URLQueryItem(name: "list", value: list),
+                               URLQueryItem(name: "page", value: "0")]
+        let slot = Slot()
+        guard let url = address?.url else { return slot.value }
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        let done = DispatchSemaphore(value: 0)
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            defer { done.signal() }
+            var found = Listed()
+            found.status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            found.failure = error.map { String(describing: $0) } ?? "status \(found.status)"
+            if let data, let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let items = (object["items"] as? [[String: Any]]) ?? []
+                var seen = Set<String>()
+                for item in items {
+                    guard let id = item["imdb"] as? String, seen.insert(id).inserted else { continue }
+                    found.ids.append(id)
+                    if let day = item["released"] as? String { found.days[id] = day }
+                }
+                found.freshness = (object["freshness"] as? String) ?? "none"
+                found.basis = (object["basis"] as? String) ?? "none"
+                found.asOf = (object["asOf"] as? NSNumber)?.doubleValue ?? 0
+            }
+            slot.value = found
+        }.resume()
+        _ = done.wait(timeout: .now() + 40)
+        return slot.value
+    }
+
+    private func day(_ offset: Int) -> String {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.timeZone = TimeZone(identifier: "UTC")
+        format.dateFormat = "yyyy-MM-dd"
+        return format.string(from: Date().addingTimeInterval(Double(offset) * 86_400))
+    }
+
+    // Checks the showing tab of Home against the service's own lists. The
+    // lists are read once before the app's rows are read and once after, so a
+    // chart that changed in between is not held against the app.
+    private func checkCharts(_ group: String) {
+        let ready = wait(60) {
+            let lists = self.words("home-lists")
+            return lists.contains(group + ":new") && !lists.hasPrefix("waiting") && !lists.contains(" waiting")
+        }
+        let first = Dictionary(uniqueKeysWithValues: Self.charts.map { ($0, self.read(group, $0)) })
+        let lists = words("home-lists")
+        let rows = homeRows()
+        let second = Dictionary(uniqueKeysWithValues: Self.charts.map { ($0, self.read(group, $0)) })
+        note(group + " lists in the app", lists)
+        note(group + " rows in the app", words("home-rows"))
+        XCTAssertTrue(ready, "Home never finished reading the \(group) lists: \(lists)")
+        XCTAssertTrue(lists.hasPrefix("current") || lists.hasPrefix("behind"),
+                      "Home is not showing the service's own answer for \(group): \(lists)")
+        var stale = false
+        for list in Self.charts {
+            let name = group + " " + list
+            guard let one = first[list], let two = second[list] else { continue }
+            for (when, served) in [("first read", one), ("second read", two)] {
+                let head = served.ids.prefix(5).map { $0 + (served.days[$0].map { " " + $0 } ?? "") }
+                note(name + " from the service, " + when,
+                     "status \(served.status), \(served.ids.count) titles, freshness \(served.freshness), "
+                     + "basis \(served.basis), asOf \(Int(served.asOf)), first: \(head.joined(separator: ", "))")
+            }
+            if one.status != 200 && two.status != 200 {
+                if two.status == 400 {
+                    // The service does not keep this list. The app must not make one up.
+                    note(name, "The service has no such list.")
+                    XCTAssertFalse(rows.contains { $0.id == list }, "Home shows \(name) though the service has no such list.")
+                } else {
+                    note(name + " remote failure", "first: \(one.failure), second: \(two.failure)")
+                    XCTFail("The service did not send \(name) to the test: \(two.failure). "
+                            + "That is the service or the network, not the app.")
+                }
+                continue
+            }
+            let served = two.status == 200 ? two : one
+            stale = stale || served.freshness == "stale"
+            // The service's clock may run a few minutes ahead of this one.
+            XCTAssertLessThanOrEqual(served.asOf, Date().timeIntervalSince1970 * 1000 + 300_000,
+                                     "\(name) says it was worked out in the future.")
+            if list == "new" {
+                let days = served.ids.map { served.days[$0] ?? "" }
+                XCTAssertFalse(days.contains { $0.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) == nil },
+                               "\(name) has titles with no release day.")
+                XCTAssertEqual(days, days.sorted(by: >), "\(name) is not in release order on the service.")
+                XCTAssertLessThanOrEqual(days.first ?? "", day(1), "\(name) leads with a title that is not out yet.")
+                if served.freshness != "stale" {
+                    XCTAssertGreaterThanOrEqual(days.first ?? "", day(-45),
+                                                "\(name) has nothing from the last 45 days: newest is \(days.first ?? "none").")
+                }
+            }
+            guard let row = rows.first(where: { $0.id == list }) else {
+                XCTFail("Home has no \(name) row though the service has the list.")
+                continue
+            }
+            XCTAssertFalse(row.titles.isEmpty, "Home's \(name) row is empty.")
+            let same = [one, two].contains { answer in
+                answer.status == 200 && Array(answer.ids.prefix(row.titles.count)) == row.titles
+            }
+            XCTAssertTrue(same, "Home's \(name) row is not the service's list in its order. App: \(row.titles). "
+                          + "Service: \(Array(served.ids.prefix(row.titles.count))).")
+            if list == "new" {
+                let mine = [one, two].contains { answer in
+                    answer.status == 200 && row.titles.map { answer.days[$0] ?? "" } == row.days
+                }
+                XCTAssertTrue(mine, "Home's \(name) days are not the service's: \(row.days)")
+            }
+        }
+        if stale {
+            says("feed-status", "Charts are behind")
+        } else {
+            note(group + " notice", el("feed-status").exists ? words("feed-status") : "none")
+        }
+    }
+
+    // Home's charts are the service's own, in its order, and New Releases is
+    // in release order with days that are really recent. The test only reads
+    // the same public lists the app reads.
+    func testHomeChartsAreTheServicesOwn() {
+        launch(live: true)
+        checkCharts("movies")
+        shot("Live Home movies")
+        reach(button("See all New Releases"))
+        shot("Live New Releases")
+        press("category-tv")
+        checkCharts("tv")
+        shot("Live Home shows")
+        reach(button("See all New Releases"))
+        shot("Live New Releases for shows")
     }
 
     // A live run can open the report form but never sends one.

@@ -15,6 +15,9 @@ enum Destination: Identifiable {
 struct ShelfRoute: Hashable {
     let title: String
     let films: [Film]
+    // The list these titles are the first page of, when the page can read on.
+    var feed: FeedKey?
+    var dated = false
 }
 
 @MainActor @Observable
@@ -26,6 +29,7 @@ final class Deck {
     let mode: Mode
     let catalog: Catalog
     let titles: [String: Film]
+    let feeds: Feeds
     let library: Library
     let store: WKWebsiteDataStore
     var destination: Destination?
@@ -49,6 +53,12 @@ final class Deck {
         catalog = loaded
         titles = Dictionary(loaded.rows.flatMap(\.movies).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let persistent = chosen == .normal
+        // The last lists the service sent stay on the phone. Test runs keep nothing.
+        let lists = persistent
+            ? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+                .appendingPathComponent("feeds-v1.json")
+            : nil
+        feeds = Feeds(file: lists)
         let data: WKWebsiteDataStore = persistent ? .default() : .nonPersistent()
         store = data
         preferences = persistent ? UserDefaults.standard : nil
@@ -422,10 +432,14 @@ struct Poster: View {
 struct FilmGrid: View {
     @Environment(Deck.self) private var deck
     let films: [Film]
+    // Shows each title's release day, for a list ordered by it.
+    var dated = false
     var body: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 104, maximum: 172), spacing: Palette.gap)],
                   alignment: .leading, spacing: 20) {
-            ForEach(films) { film in Poster(item: deck.library.resume(film)) }
+            ForEach(films) { film in
+                Poster(item: deck.library.resume(film), subtitle: dated ? film.releaseLabel : nil)
+            }
         }
         .padding(.horizontal, Palette.gutter)
     }
@@ -435,13 +449,15 @@ struct ShelfView: View {
     @Environment(Deck.self) private var deck
     let title: String
     let films: [Film]
+    var feed: FeedKey?
+    var dated = false
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline) {
                 SectionTitle(text: title)
                 Spacer(minLength: 8)
                 if films.count > 3 {
-                    NavigationLink(value: ShelfRoute(title: title, films: films)) {
+                    NavigationLink(value: ShelfRoute(title: title, films: films, feed: feed, dated: dated)) {
                         Text("See all")
                             .font(.deck(14, .semibold, relativeTo: .subheadline))
                             .foregroundStyle(Palette.dim)
@@ -456,7 +472,8 @@ struct ShelfView: View {
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: Palette.gap) {
                     ForEach(films.prefix(24)) { film in
-                        Poster(item: deck.library.resume(film)).frame(width: 152)
+                        Poster(item: deck.library.resume(film), subtitle: dated ? film.releaseLabel : nil)
+                            .frame(width: 152)
                     }
                 }
                 .padding(.horizontal, Palette.gutter)
@@ -469,8 +486,14 @@ struct ShelfView: View {
 struct ShelfPage: View {
     let route: ShelfRoute
     var body: some View {
-        ScrollView {
-            FilmGrid(films: route.films).padding(.vertical, 16)
+        Group {
+            if let feed = route.feed {
+                FeedGrid(key: feed, lead: route.films, dated: route.dated)
+            } else {
+                ScrollView {
+                    FilmGrid(films: route.films, dated: route.dated).padding(.vertical, 16)
+                }
+            }
         }
         .background(Palette.canvas)
         .navigationTitle(route.title)

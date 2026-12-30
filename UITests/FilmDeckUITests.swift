@@ -18,9 +18,10 @@ final class FilmDeckUITests: DeckCase {
         Thread.sleep(forTimeInterval: 2)
         shot("Home")
 
+        // Just Added is its own row under New Releases, so it is scrolled to.
         let all = button("See all Just Added")
+        reach(all)
         if all.waitForExistence(timeout: 8) {
-            reach(all)
             shot("Home rows")
             all.tap()
             shows(app.navigationBars["Just Added"], "Just Added page")
@@ -89,6 +90,7 @@ final class FilmDeckUITests: DeckCase {
         launch()
         tab("Search")
         shows(saying("Popular Picks"), "Popular Picks")
+        shows(el("poster-tt1375666"), "The top of the movie chart in Popular Picks")
         shot("Search start")
         type("Breaking Bad", into: "search-field")
         shows(el("poster-tt0903747"), "Breaking Bad result")
@@ -104,6 +106,120 @@ final class FilmDeckUITests: DeckCase {
         shot("Search unavailable")
         press(button("Retry"), "Retry search")
         shows(saying("Online search is unavailable."), "Search unavailable after retry")
+    }
+
+    // MARK: Charts
+
+    func testHomeRowsAreTheServicesChartsInOrder() {
+        launch()
+        says("home-rows", "thriller=", within: 20)
+        let rows = homeRows()
+        note("Home rows", words("home-rows"))
+        note("Home lists", words("home-lists"))
+        XCTAssertEqual(rows.map { $0.id }, ["new", "added", "top", "popular", "rated", "action", "comedy", "horror",
+                                        "scifi", "anim", "drama", "thriller"])
+        let top = rows.first { $0.id == "top" }?.titles ?? []
+        XCTAssertEqual(Array(top.prefix(5)), ["tt1375666", "tt1160419", "tt0816692", "tt1877830", "tt1745960"],
+                       "Trending Now is not in the order the service sent.")
+        let days = rows.first { $0.id == "new" }?.days ?? []
+        XCTAssertEqual(days.count, 12, "New Releases does not carry a release day for each title.")
+        XCTAssertEqual(days.first, "2026-12-18")
+        XCTAssertEqual(days, days.sorted(by: >), "New Releases is not in release order.")
+        says("home-lists", "current")
+        let lists = words("home-lists")
+        XCTAssertTrue(lists.contains("movies:new held 20 freshness=live basis=release-date"), lists)
+        // An entry that is not a title is counted and left out, never shown.
+        XCTAssertTrue(lists.contains("movies:rated held 9 freshness=live basis=rating asOf=1798637000000 rejected=1"),
+                      lists)
+        XCTAssertFalse(el("feed-status").exists, "A notice shows though every chart is current.")
+
+        let newest = button("See all New Releases")
+        shows(newest, "See all New Releases")
+        shows(saying("Dec 18, 2026"), "The release day under the newest title")
+        shot("Home new releases")
+        press(newest, "See all New Releases")
+        shows(app.navigationBars["New Releases"], "New Releases page")
+        shows(saying("Dec 18, 2026"), "The release day on the New Releases page")
+        shot("New Releases page")
+        back()
+
+        let trending = button("See all Trending Now")
+        reach(trending)
+        press(trending, "See all Trending Now")
+        shows(app.navigationBars["Trending Now"], "Trending Now page")
+        // The page reads on past the titles Home already had.
+        let later = el("poster-tt32642706")
+        reach(later, tries: 16)
+        shows(later, "A title from the next page of the chart")
+        shot("Trending Now page reading on")
+        back()
+    }
+
+    func testPullBringsNewChartsAndDropsWhatLeft() {
+        launch(["--feeds-shift"])
+        says("home-rows", "top=tt1375666", within: 20)
+        says("home-rows", "new=tt32333324@2026-12-15")
+        shot("Home before pulling")
+        pull()
+        says("home-rows", "top=tt1160419", within: 20)
+        says("home-rows", "new=tt34564059@2026-12-18")
+        note("Home rows after pulling", words("home-rows"))
+        let top = homeRows().first { $0.id == "top" }?.titles ?? []
+        XCTAssertFalse(top.contains("tt1375666"), "A title the chart dropped is still in Trending Now.")
+        shows(el("feature-tt1160419"), "The new first title in the feature")
+        leaves(el("feature-tt1375666"), "The dropped title in the feature")
+        XCTAssertFalse(el("feed-status").exists, "A notice shows though the charts are current.")
+        shot("Home after pulling")
+    }
+
+    func testChartsBehindAndUnreachedServiceSaySo() {
+        launch(["--feeds-stale"])
+        says("feed-status", "Charts are behind")
+        says("feed-status", "FilmDeck last updated them")
+        says("home-lists", "behind")
+        shot("Home charts behind")
+        tab("Search")
+        shows(saying("Popular Picks"), "Popular Picks")
+        says("feed-status", "Charts are behind")
+        shot("Search charts behind")
+        app.terminate()
+
+        // Every list answers once, fails on the pull, and answers again after.
+        launch(["--feeds-cut"])
+        says("home-rows", "thriller=", within: 20)
+        XCTAssertFalse(el("feed-status").exists, "A notice shows before anything went wrong.")
+        pull()
+        says("feed-status", "Could not reach FilmDeck", within: 20)
+        says("feed-status", "Showing titles saved")
+        says("home-lists", "saved")
+        says("home-rows", "top=tt1375666")
+        shows(el("feature-tt1375666"), "The saved feature")
+        shot("Home saved copy")
+        press("feed-retry")
+        leaves(el("feed-status"), "The notice after the service answered", within: 20)
+        says("home-lists", "current")
+        shot("Home current again")
+    }
+
+    func testServiceWithOnlyItsFirstListsShowsNoMadeUpRows() {
+        launch(["--feeds-bare"])
+        says("home-rows", "thriller=", within: 20)
+        let rows = homeRows().map { $0.id }
+        XCTAssertEqual(Array(rows.prefix(3)), ["new", "added", "top"])
+        XCTAssertFalse(rows.contains("popular") || rows.contains("rated"),
+                       "A chart the service does not have was filled in by the app: \(rows)")
+        let lists = words("home-lists")
+        note("Home lists", lists)
+        XCTAssertTrue(lists.hasPrefix("current"), lists)
+        XCTAssertTrue(lists.contains("movies:popular absent") && lists.contains("movies:rated absent"), lists)
+        XCTAssertTrue(lists.contains("movies:top held 20 freshness=none basis=none asOf=none"), lists)
+        XCTAssertFalse(el("feed-status").exists, "A notice shows though the service answered.")
+        shot("Home first lists only")
+        press("category-documentaries")
+        says("home-lists", "documentaries held", within: 20)
+        XCTAssertFalse(homeRows().contains { $0.id == "top" }, "Docs shows a chart the service does not have.")
+        shows(el("feature-play"), "Docs feature")
+        shot("Docs without a chart")
     }
 
     // MARK: Details
@@ -767,8 +883,16 @@ final class FilmDeckUITests: DeckCase {
 
     func testOfflineStatesAndRecoveryActions() {
         launch(["--offline"])
+        says("feed-status", "Could not reach FilmDeck")
+        says("feed-status", "Showing the built-in collections.")
+        // With no answer and nothing saved, no row claims to be new or trending.
+        let rows = homeRows().map { $0.id }
+        XCTAssertTrue(rows.contains("action"), "The built-in collections are missing: \(rows)")
+        for ranked in ["new", "added", "top", "popular", "rated"] {
+            XCTAssertFalse(rows.contains(ranked), "The app filled in the \(ranked) chart by itself.")
+        }
         shot("Home offline")
-        press("feature-tt1375666")
+        press("feature-info")
         shows(saying("Could not load full details."), "Details unavailable")
         shows(el("play"), "Play while offline")
         shot("Details offline")
