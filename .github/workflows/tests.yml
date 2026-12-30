@@ -18,6 +18,10 @@ concurrency:
 
 jobs:
   test:
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [screens, account, appearance, playback]
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 120
     steps:
@@ -49,6 +53,7 @@ jobs:
           xcrun simctl boot "$udid"
           echo "udid=$udid" >> "$GITHUB_OUTPUT"
       - name: Build for iPhone (unsigned)
+        if: matrix.suite == 'screens'
         run: |
           set -euo pipefail
           xcodebuild -project FilmDeck.xcodeproj -scheme FilmDeck -configuration Release -destination 'generic/platform=iOS' \
@@ -70,7 +75,7 @@ jobs:
           [ $status -eq 0 ] || exit $status
           xcrun simctl bootstatus "$SIMULATOR" -b
       - name: Unit tests
-        if: ${{ !cancelled() && steps.compiled.outcome == 'success' }}
+        if: ${{ matrix.suite == 'screens' && !cancelled() && steps.compiled.outcome == 'success' }}
         env:
           SIMULATOR: ${{ steps.simulator.outputs.udid }}
         run: |
@@ -89,9 +94,26 @@ jobs:
         env:
           SIMULATOR: ${{ steps.simulator.outputs.udid }}
         run: |
+          # Run each test in one suite. Screens includes new cases by default.
+          extra=(FilmDeckUITests/FilmDeckLookTests FilmDeckUITests/FilmDeckLiveTests)
+          account=()
+          while read -r name; do
+            account+=("FilmDeckUITests/FilmDeckUITests/$name")
+          done < <(awk '/func test(SignIn|Accounts|Guest|EndedSession|DeleteAccount|CreateAccount|Library|Drive|EmptyLibrary)/ {sub(/[(].*/, "", $2); print $2}' UITests/FilmDeckUITests.swift)
+          test "${#account[@]}" -gt 0
+          selectors=()
+          case "${{ matrix.suite }}" in
+            screens)
+              selectors+=(-only-testing:FilmDeckUITests)
+              for test in "${extra[@]}" "${account[@]}"; do selectors+=("-skip-testing:$test"); done ;;
+            account)
+              for test in "${account[@]}"; do selectors+=("-only-testing:$test"); done ;;
+            appearance) selectors+=("-only-testing:${extra[0]}") ;;
+            playback) selectors+=("-only-testing:${extra[1]}") ;;
+          esac
           xcodebuild -project FilmDeck.xcodeproj -scheme FilmDeck -destination "platform=iOS Simulator,id=$SIMULATOR" \
             -derivedDataPath DerivedData/simulator -resultBundlePath DerivedData/UI.xcresult \
-            -only-testing:FilmDeckUITests -parallel-testing-enabled NO -retry-tests-on-failure -test-iterations 2 \
+            "${selectors[@]}" -parallel-testing-enabled NO -retry-tests-on-failure -test-iterations 2 \
             -test-timeouts-enabled YES -default-test-execution-time-allowance 300 \
             CODE_SIGNING_ALLOWED=NO test-without-building > "$RUNNER_TEMP/ui.log" 2>&1 && status=0 || status=$?
           echo "::group::Failures"
@@ -104,11 +126,15 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/shots"
           xcrun xcresulttool export attachments --path DerivedData/UI.xcresult --output-path "$RUNNER_TEMP/shots" || true
+          if [ -f "$RUNNER_TEMP/ui.log" ]; then
+            grep -E "Test Case .* (passed|skipped|failed)|FILMDECK-TEST |: error: -|Executed [0-9]+ tests" "$RUNNER_TEMP/ui.log" | tee "$RUNNER_TEMP/shots/results.txt"
+            grep -q "Test Case .* passed" "$RUNNER_TEMP/ui.log"
+          fi
       - name: Upload screenshots
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: screenshots
+          name: screenshots-${{ matrix.suite }}
           path: ${{ runner.temp }}/shots
           retention-days: 7
           if-no-files-found: error

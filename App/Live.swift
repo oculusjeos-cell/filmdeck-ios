@@ -58,6 +58,7 @@ private struct Scores: Decodable {
 // Live channels and scores. Shown inside Home under the Live category.
 struct LiveView: View {
     @Environment(Deck.self) private var deck
+    @Namespace private var space
     @State private var guide: Guide?
     @State private var scores: Scores?
     @State private var failed = false
@@ -160,7 +161,7 @@ struct LiveView: View {
     private func row(_ channel: Channel) -> some View {
         let facts = channel.now?.title ?? [channel.country, channel.quality].compactMap { $0 }
             .filter { !$0.isEmpty }.joined(separator: " \u{00B7} ")
-        return Button { deck.destination = .live(channel) } label: {
+        return Button { deck.watch(channel, from: Origin(id: "channel-" + channel.id, space: space)) } label: {
             HStack(spacing: 14) {
                 ZStack {
                     Palette.panel
@@ -174,6 +175,7 @@ struct LiveView: View {
                 }
                 .frame(width: 80, height: 52)
                 .clipShape(.rect(cornerRadius: Palette.small))
+                .matchedTransitionSource(id: "channel-" + channel.id, in: space)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(channel.name)
                         .font(.deck(16, .semibold, relativeTo: .headline))
@@ -289,9 +291,10 @@ struct LivePlayer: View {
             HStack(spacing: 8) {
                 Button { dismiss() } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 18, weight: .semibold))
-                        .frame(width: 48, height: 48)
-                        .contentShape(Rectangle())
+                        .font(.system(size: 17, weight: .semibold))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                        .glassEffect(.regular.interactive(), in: .circle)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Close")
@@ -307,7 +310,8 @@ struct LivePlayer: View {
                     .accessibilityHidden(true)
                 Spacer(minLength: 8)
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
             ZStack {
                 if failed {
                     StateNotice(title: "Channel unavailable", detail: "This channel is not responding right now.",
@@ -315,13 +319,13 @@ struct LivePlayer: View {
                 } else if let player {
                     VideoPlayer(player: player)
                 } else {
-                    ProgressView().controlSize(.large).tint(Palette.text)
+                    ProgressView().controlSize(.large).tint(Palette.onArt)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(Color.black.ignoresSafeArea())
-        .foregroundStyle(Palette.text)
+        .foregroundStyle(Palette.onArt)
         .onDisappear { player?.pause() }
         .task(id: retry) { await run() }
     }

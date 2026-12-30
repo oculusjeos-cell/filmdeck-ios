@@ -2,8 +2,16 @@ import SwiftUI
 
 // Account and Settings open as a native sheet. Nothing here loads a web page.
 struct PanelView: View {
+    @Environment(Deck.self) private var deck
     @Environment(\.dismiss) private var dismiss
     let start: Panel
+    @State private var detent: PresentationDetent
+
+    // Settings opens compact. Account opens tall, with room for the keyboard.
+    init(start: Panel) {
+        self.start = start
+        _detent = State(initialValue: start == .settings ? .medium : .large)
+    }
 
     var body: some View {
         NavigationStack {
@@ -23,7 +31,10 @@ struct PanelView: View {
         }
         .tint(Palette.text)
         .overlay(alignment: .bottom) { NoticeBar().padding(.bottom, 12) }
-        .presentationBackground(Palette.canvas)
+        .environment(\.theme, deck.theme)
+        .environment(\.grow) { detent = .large }
+        .preferredColorScheme(deck.theme.scheme)
+        .presentationDetents([.medium, .large], selection: $detent)
         .presentationDragIndicator(.visible)
     }
 }
@@ -71,7 +82,6 @@ enum AccountWords {
 private struct FieldBox<Content: View>: View {
     let focused: Bool
     @ViewBuilder var content: () -> Content
-    @Environment(\.accent) private var accent
 
     var body: some View {
         content()
@@ -79,9 +89,9 @@ private struct FieldBox<Content: View>: View {
             .foregroundStyle(Palette.text)
             .padding(.horizontal, 14)
             .frame(minHeight: 52)
-            .background(Palette.raised, in: .rect(cornerRadius: Palette.corner))
+            .background(Palette.tile, in: .rect(cornerRadius: Palette.corner))
             .overlay(RoundedRectangle(cornerRadius: Palette.corner)
-                .strokeBorder(focused ? accent : Palette.strongLine, lineWidth: focused ? 1.5 : 1))
+                .strokeBorder(focused ? Palette.text : Palette.strongLine, lineWidth: focused ? 1.5 : 1))
     }
 }
 
@@ -93,7 +103,7 @@ private struct Problem: View {
             Text(text).fixedSize(horizontal: false, vertical: true)
         }
         .font(.deck(14, .medium, relativeTo: .subheadline))
-        .foregroundStyle(Palette.live)
+        .foregroundStyle(Palette.alert)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -102,7 +112,7 @@ private struct Confirmation: View {
     let text: String
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: "checkmark.circle.fill").foregroundStyle(.tint).accessibilityHidden(true)
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(Palette.text).accessibilityHidden(true)
             Text(text).fixedSize(horizontal: false, vertical: true)
         }
         .font(.deck(14, .medium, relativeTo: .subheadline))
@@ -131,10 +141,8 @@ struct AccountView: View {
                 AuthForm()
             }
         }
-        .background(Palette.canvas)
         .navigationTitle("Account")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(Palette.canvas, for: .navigationBar)
     }
 }
 
@@ -197,7 +205,7 @@ private struct AuthForm: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(14)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Palette.panel, in: .rect(cornerRadius: Palette.corner))
+                        .background(Palette.tile, in: .rect(cornerRadius: Palette.corner))
                         .accessibilityIdentifier("auth-unavailable")
                 }
                 fields
@@ -379,7 +387,7 @@ private struct SignedInView: View {
                         .font(.deck(22, .bold, relativeTo: .title2))
                         .foregroundStyle(Palette.onLamp)
                         .frame(width: 56, height: 56)
-                        .background(Circle().fill(.tint))
+                        .background(Palette.lamp, in: Circle())
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(account.username)
@@ -398,7 +406,7 @@ private struct SignedInView: View {
                     if working {
                         ProgressView().tint(Palette.dim)
                     } else {
-                        Image(systemName: "checkmark.icloud").foregroundStyle(.tint).accessibilityHidden(true)
+                        Image(systemName: "checkmark.icloud").foregroundStyle(Palette.text).accessibilityHidden(true)
                     }
                     Text(working ? "Opening your library" : "Your library is synced.")
                         .font(.deck(14, .medium, relativeTo: .subheadline))
@@ -408,7 +416,7 @@ private struct SignedInView: View {
                 }
                 .padding(.horizontal, 14)
                 .frame(minHeight: 52)
-                .background(Palette.panel, in: .rect(cornerRadius: Palette.corner))
+                .background(Palette.tile, in: .rect(cornerRadius: Palette.corner))
                 if library.guestOffer { GuestOfferCard() }
                 VStack(spacing: 0) {
                     NavigationLink { EmailForm(current: account.email ?? "") } label: {
@@ -422,7 +430,7 @@ private struct SignedInView: View {
                     .accessibilityIdentifier("account-edit-password")
                 }
                 .buttonStyle(.plain)
-                .background(Palette.panel, in: .rect(cornerRadius: Palette.corner))
+                .background(Palette.tile, in: .rect(cornerRadius: Palette.corner))
                 Button {
                     leaving = true
                     Task {
@@ -439,7 +447,7 @@ private struct SignedInView: View {
                 NavigationLink { DeleteForm() } label: {
                     Text("Delete account")
                         .font(.deck(15, .semibold, relativeTo: .subheadline))
-                        .foregroundStyle(Palette.live)
+                        .foregroundStyle(Palette.alert)
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .contentShape(Rectangle())
                 }
@@ -521,7 +529,6 @@ private struct EmailForm: View {
             .padding(.horizontal, Palette.gutter)
             .padding(.top, 16)
         }
-        .background(Palette.canvas)
         .navigationTitle("Email")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -591,7 +598,6 @@ private struct PasswordForm: View {
             .padding(.horizontal, Palette.gutter)
             .padding(.top, 16)
         }
-        .background(Palette.canvas)
         .navigationTitle("Password")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -648,7 +654,7 @@ private struct DeleteForm: View {
                         confirming = true
                     }
                 } label: {
-                    if busy { ProgressView().tint(Palette.text) } else { Text("Delete account").foregroundStyle(Palette.live) }
+                    if busy { ProgressView().tint(Palette.text) } else { Text("Delete account").foregroundStyle(Palette.alert) }
                 }
                 .buttonStyle(QuietButtonStyle())
                 .disabled(busy)
@@ -658,7 +664,6 @@ private struct DeleteForm: View {
             .padding(.horizontal, Palette.gutter)
             .padding(.top, 16)
         }
-        .background(Palette.canvas)
         .navigationTitle("Delete account")
         .navigationBarTitleDisplayMode(.inline)
         .confirmationDialog("Delete your account?", isPresented: $confirming, titleVisibility: .visible) {
@@ -701,15 +706,20 @@ struct SettingsView: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("settings-account")
                 }
-                VStack(alignment: .leading, spacing: 12) {
-                    label("Accent color")
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 5), spacing: 14) {
-                        ForEach(Accent.all) { choice in
-                            swatch(choice)
+                group("Appearance") {
+                    ForEach(Theme.all) { choice in
+                        themeRow(choice)
+                        if choice != Theme.all.last {
+                            Rectangle().fill(Palette.line).frame(height: 1).padding(.leading, 50)
                         }
                     }
-                    .padding(14)
-                    .background(Palette.panel, in: .rect(cornerRadius: Palette.corner))
+                }
+                group("Help") {
+                    NavigationLink { ReportView(subject: .app) } label: {
+                        SettingRow(symbol: "exclamationmark.bubble", title: "Report a problem")
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("settings-report")
                 }
                 group("About") {
                     SettingRow(symbol: "info.circle", title: "Version", value: Self.version, chevron: false)
@@ -721,10 +731,8 @@ struct SettingsView: View {
             .padding(.top, 16)
             .padding(.bottom, 40)
         }
-        .background(Palette.canvas)
         .navigationTitle("Settings")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(Palette.canvas, for: .navigationBar)
     }
 
     private static var version: String {
@@ -745,31 +753,36 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 12) {
             label(title)
             VStack(spacing: 0) { content() }
-                .background(Palette.panel, in: .rect(cornerRadius: Palette.corner))
+                .background(Palette.tile, in: .rect(cornerRadius: Palette.corner))
         }
     }
 
-    private func swatch(_ choice: Accent) -> some View {
-        let selected = deck.accent == choice
+    private func themeRow(_ choice: Theme) -> some View {
+        let selected = deck.theme == choice
+        let symbol = choice.bright ? "sun.max" : (choice.id == "midnight" ? "moon.stars" : "moon")
         return Button { deck.choose(choice) } label: {
-            Circle()
-                .fill(choice.color)
-                .frame(width: 40, height: 40)
-                .overlay {
-                    if selected {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 15, weight: .heavy))
-                            .foregroundStyle(Palette.onLamp)
-                    }
+            HStack(spacing: 12) {
+                Image(systemName: symbol)
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(Palette.dim)
+                    .frame(width: 24)
+                    .accessibilityHidden(true)
+                Text(choice.name).font(.deckBody).foregroundStyle(Palette.text)
+                Spacer(minLength: 8)
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(Palette.text)
+                        .accessibilityHidden(true)
                 }
-                .padding(4)
-                .overlay(Circle().strokeBorder(selected ? Palette.text : Color.clear, lineWidth: 2))
-                .frame(minWidth: 48, minHeight: 48)
-                .contentShape(Rectangle())
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 52)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(choice.name)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityIdentifier("accent-" + choice.id)
+        .accessibilityIdentifier("theme-" + choice.id)
     }
 }

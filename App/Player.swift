@@ -32,17 +32,19 @@ private struct WebSurface: UIViewRepresentable {
 
 // The one player. FilmDeck's own media plays through AVFoundation. Outside
 // sources play in a locked video-only surface. Both sit under the same native
-// controls, and no web page is ever shown.
+// glass controls, and no web page is ever shown.
 struct PlayerView: View {
     @Environment(Deck.self) private var deck
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scene
-    @Environment(\.accent) private var accent
+    @Namespace private var space
     let item: Selection
     @State private var model: PlayerModel?
     @State private var chrome = true
     @State private var scrub: Double?
+    @State private var dragging = false
     @State private var touched = 0
+    @State private var reporting: ReportSubject?
 
     var body: some View {
         ZStack {
@@ -82,15 +84,21 @@ struct PlayerView: View {
                         .allowsHitTesting(false)
                 }
             } else {
-                ProgressView().tint(Palette.text)
+                ProgressView().tint(Palette.onArt)
             }
         }
-        .foregroundStyle(Palette.text)
+        .foregroundStyle(Palette.onArt)
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
+        .sheet(item: $reporting) { subject in
+            ReportSheet(subject: subject, origin: Origin(id: "report", space: space))
+        }
         .task {
             guard model == nil else { return }
             let fresh = PlayerModel(item: item, library: deck.library, store: deck.store, simulated: deck.mode == .fixture)
+            #if DEBUG
+            if deck.mode == .fixture, ProcessInfo.processInfo.arguments.contains("--player-down") { fresh.stumbles = 1 }
+            #endif
             model = fresh
             await fresh.start()
         }
@@ -98,7 +106,7 @@ struct PlayerView: View {
             // Controls step back while the picture plays. Test runs keep them up.
             guard deck.mode == .normal else { return }
             try? await Task.sleep(for: .seconds(4))
-            if !Task.isCancelled, model?.phase == .playing, scrub == nil { chrome = false }
+            if !Task.isCancelled, model?.phase == .playing, scrub == nil, reporting == nil { chrome = false }
         }
         .onChange(of: model?.phase) { _, new in
             if new != .playing { chrome = true } else { touched += 1 }
@@ -144,7 +152,7 @@ struct PlayerView: View {
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 .background(Color.black.opacity(0.62), in: .rect(cornerRadius: 6))
                 .padding(.horizontal, 24)
-                .padding(.bottom, chrome ? 96 : 28)
+                .padding(.bottom, chrome ? 104 : 28)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                 .allowsHitTesting(false)
                 .accessibilityIdentifier("player-caption")
@@ -156,85 +164,139 @@ struct PlayerView: View {
         dismiss()
     }
 
+    // The picture holds while the report form is up.
+    private func report(_ model: PlayerModel) {
+        model.pause()
+        chrome = true
+        reporting = model.reportSubject
+    }
+
+    private var closeButton: some View {
+        Button(action: close) {
+            Image(systemName: "xmark")
+                .font(.system(size: 17, weight: .semibold))
+                .frame(width: 48, height: 48)
+                .contentShape(Circle())
+                .glassEffect(.regular.interactive(), in: .circle)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Close")
+        .accessibilityIdentifier("player-close")
+    }
+
+    private func reportButton(_ model: PlayerModel) -> some View {
+        Button { report(model) } label: {
+            Image(systemName: "exclamationmark.bubble")
+                .font(.system(size: 16, weight: .medium))
+                .frame(width: 46, height: 48)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Report a problem")
+        .accessibilityIdentifier("player-report")
+    }
+
     private func controls(_ model: PlayerModel) -> some View {
         VStack(spacing: 0) {
-            HStack(spacing: 4) {
-                Button(action: close) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 18, weight: .semibold))
-                        .frame(width: 48, height: 48)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("Close")
-                .accessibilityIdentifier("player-close")
-                Text(item.heading)
-                    .font(.deck(16, .semibold, relativeTo: .headline))
-                    .lineLimit(1)
-                    .accessibilityIdentifier("player-title")
+            HStack(spacing: 12) {
+                closeButton
                 Spacer(minLength: 8)
-                if model.kind == .web { serverMenu(model) }
-                if !model.tracks.isEmpty { captionMenu(model) }
-                Button { model.toggleMute(); reveal(toggle: false) } label: {
-                    Image(systemName: model.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                        .font(.system(size: 17, weight: .medium))
-                        .frame(width: 48, height: 48)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel(model.muted ? "Turn sound on" : "Mute")
-                .accessibilityIdentifier("player-mute")
-            }
-            .padding(.horizontal, 8)
-            .padding(.top, 4)
-            Spacer(minLength: 0)
-            HStack(spacing: 36) {
-                jump(model, seconds: -10, symbol: "gobackward.10", name: "Back 10 seconds", id: "player-back")
-                Button { model.toggle(); reveal(toggle: false) } label: {
-                    ZStack {
-                        if model.phase == .loading || model.buffering {
-                            ProgressView().controlSize(.large).tint(Palette.text)
-                        } else {
-                            Image(systemName: model.phase == .playing ? "pause.fill" : "play.fill")
-                                .font(.system(size: 38, weight: .bold))
-                        }
+                // One glass capsule holds the small choices, so the picture stays clear.
+                HStack(spacing: 0) {
+                    if model.kind == .web { serverMenu(model) }
+                    if !model.tracks.isEmpty { captionMenu(model) }
+                    Button { model.toggleMute(); reveal(toggle: false) } label: {
+                        Image(systemName: model.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            .font(.system(size: 16, weight: .medium))
+                            .frame(width: 46, height: 48)
+                            .contentShape(Rectangle())
                     }
-                    .frame(width: 84, height: 84)
-                    .contentShape(Rectangle())
+                    .accessibilityLabel(model.muted ? "Turn sound on" : "Mute")
+                    .accessibilityIdentifier("player-mute")
+                    reportButton(model)
                 }
-                .disabled(model.phase == .loading && model.kind != .web)
-                .accessibilityLabel(model.phase == .playing ? "Pause" : "Play")
-                .accessibilityIdentifier("player-toggle")
-                jump(model, seconds: 10, symbol: "goforward.10", name: "Forward 10 seconds", id: "player-forward")
+                .padding(.horizontal, 6)
+                .glassEffect(.regular.interactive(), in: .capsule)
+                .matchedTransitionSource(id: "report", in: space)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            Text(item.heading)
+                .font(.deck(16, .semibold, relativeTo: .headline))
+                .lineLimit(1)
+                .shadow(color: .black.opacity(0.6), radius: 6, y: 1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20)
+                .padding(.top, 10)
+                .accessibilityIdentifier("player-title")
+            Spacer(minLength: 0)
+            GlassEffectContainer(spacing: 30) {
+                HStack(spacing: 30) {
+                    jump(model, seconds: -10, symbol: "gobackward.10", name: "Back 10 seconds", id: "player-back")
+                    Button { model.toggle(); reveal(toggle: false) } label: {
+                        ZStack {
+                            if model.phase == .loading || model.buffering {
+                                ProgressView().controlSize(.large).tint(Palette.onArt)
+                            } else {
+                                Image(systemName: model.phase == .playing ? "pause.fill" : "play.fill")
+                                    .font(.system(size: 34, weight: .bold))
+                            }
+                        }
+                        .frame(width: 84, height: 84)
+                        .contentShape(Circle())
+                        .glassEffect(.regular.interactive(), in: .circle)
+                    }
+                    .disabled(model.phase == .loading && model.kind != .web)
+                    .accessibilityLabel(model.phase == .playing ? "Pause" : "Play")
+                    .accessibilityIdentifier("player-toggle")
+                    jump(model, seconds: 10, symbol: "goforward.10", name: "Forward 10 seconds", id: "player-forward")
+                }
             }
             Spacer(minLength: 0)
             HStack(spacing: 12) {
                 Text(Playback.clock(scrub ?? model.elapsed))
                     .accessibilityIdentifier("player-elapsed")
-                Slider(value: Binding(get: { scrub ?? model.elapsed }, set: { scrub = $0 }),
+                // A drag seeks once, when the finger lifts. A change with no drag,
+                // such as a VoiceOver step, seeks at once.
+                Slider(value: Binding(get: { scrub ?? model.elapsed },
+                                      set: { value in
+                                          if dragging {
+                                              scrub = value
+                                          } else {
+                                              model.seek(to: value)
+                                              scrub = nil
+                                              touched += 1
+                                          }
+                                      }),
                        in: 0...max(model.duration, 1),
                        onEditingChanged: { editing in
+                           dragging = editing
                            if !editing, let target = scrub {
                                model.seek(to: target)
                                scrub = nil
                                touched += 1
                            }
                        })
-                .tint(accent)
+                .tint(Palette.onArt)
                 .disabled(!model.seekable)
                 .accessibilityLabel("Position")
                 .accessibilityIdentifier("player-scrubber")
                 Text(model.duration > 0 ? Playback.clock(model.duration) : "--:--")
             }
             .font(.deck(13, .medium, relativeTo: .footnote).monospacedDigit())
-            .padding(.horizontal, 20)
+            .padding(.horizontal, 18)
+            .frame(minHeight: 52)
+            .glassEffect(.regular, in: .capsule)
+            .padding(.horizontal, 16)
             .padding(.bottom, 10)
         }
         .buttonStyle(.plain)
         .background {
             LinearGradient(stops: [
-                .init(color: .black.opacity(0.72), location: 0),
-                .init(color: .black.opacity(0.1), location: 0.3),
-                .init(color: .black.opacity(0.1), location: 0.68),
-                .init(color: .black.opacity(0.78), location: 1)
+                .init(color: .black.opacity(0.5), location: 0),
+                .init(color: .black.opacity(0.05), location: 0.28),
+                .init(color: .black.opacity(0.05), location: 0.72),
+                .init(color: .black.opacity(0.5), location: 1)
             ], startPoint: .top, endPoint: .bottom)
             .ignoresSafeArea()
             .allowsHitTesting(false)
@@ -244,12 +306,13 @@ struct PlayerView: View {
     private func jump(_ model: PlayerModel, seconds: Double, symbol: String, name: String, id: String) -> some View {
         Button { model.skip(seconds); reveal(toggle: false) } label: {
             Image(systemName: symbol)
-                .font(.system(size: 28, weight: .medium))
-                .frame(width: 56, height: 56)
-                .contentShape(Rectangle())
+                .font(.system(size: 24, weight: .medium))
+                .frame(width: 58, height: 58)
+                .contentShape(Circle())
+                .glassEffect(.regular.interactive(), in: .circle)
         }
         .disabled(!model.seekable)
-        .opacity(model.seekable ? 1 : 0.35)
+        .opacity(model.seekable ? 1 : 0.4)
         .accessibilityLabel(name)
         .accessibilityIdentifier(id)
     }
@@ -270,8 +333,8 @@ struct PlayerView: View {
             }
         } label: {
             Image(systemName: model.caption == nil ? "captions.bubble" : "captions.bubble.fill")
-                .font(.system(size: 17, weight: .medium))
-                .frame(width: 48, height: 48)
+                .font(.system(size: 16, weight: .medium))
+                .frame(width: 46, height: 48)
                 .contentShape(Rectangle())
         }
         .accessibilityLabel("Subtitles")
@@ -289,8 +352,8 @@ struct PlayerView: View {
             }
         } label: {
             Image(systemName: "server.rack")
-                .font(.system(size: 16, weight: .medium))
-                .frame(width: 48, height: 48)
+                .font(.system(size: 15, weight: .medium))
+                .frame(width: 46, height: 48)
                 .contentShape(Rectangle())
         }
         .accessibilityLabel("Server")
@@ -300,29 +363,21 @@ struct PlayerView: View {
     private func failure(_ model: PlayerModel, words: String) -> some View {
         VStack(spacing: 0) {
             HStack {
-                Button(action: close) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 18, weight: .semibold))
-                        .frame(width: 48, height: 48)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Close")
-                .accessibilityIdentifier("player-close")
+                closeButton
                 Spacer()
             }
-            .padding(.horizontal, 8)
-            .padding(.top, 4)
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
             Spacer(minLength: 0)
             VStack(spacing: 14) {
                 Image(systemName: "play.slash")
                     .font(.system(size: 30))
-                    .foregroundStyle(Palette.mute)
+                    .foregroundStyle(Palette.onArtDim)
                     .accessibilityHidden(true)
                 Text(item.heading).font(.deck(18, .semibold, relativeTo: .headline)).multilineTextAlignment(.center)
                 Text(words)
                     .font(.deck(15, relativeTo: .subheadline))
-                    .foregroundStyle(Palette.dim)
+                    .foregroundStyle(Palette.onArtDim)
                     .multilineTextAlignment(.center)
                     .accessibilityIdentifier("player-error")
                 HStack(spacing: 12) {
@@ -337,6 +392,15 @@ struct PlayerView: View {
                 }
                 .frame(maxWidth: 360)
                 .padding(.top, 6)
+                Button("Report a problem") { report(model) }
+                    .font(.deck(15, .semibold, relativeTo: .subheadline))
+                    .foregroundStyle(Palette.onArt)
+                    .frame(minHeight: 44)
+                    .padding(.horizontal, 18)
+                    .glassEffect(.regular.interactive(), in: .capsule)
+                    .matchedTransitionSource(id: "report", in: space)
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("player-report")
             }
             .padding(.horizontal, 28)
             Spacer(minLength: 0)

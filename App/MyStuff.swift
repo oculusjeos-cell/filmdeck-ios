@@ -2,14 +2,15 @@ import SwiftUI
 
 struct PillButtonStyle: ButtonStyle {
     var danger = false
+    @Environment(\.theme) private var theme
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.deck(14, .semibold, relativeTo: .subheadline))
-            .foregroundStyle(danger ? Palette.live : Palette.text)
+            .foregroundStyle(danger ? theme.alert : theme.text)
             .lineLimit(1)
             .padding(.horizontal, 14)
             .frame(minHeight: 36)
-            .background(Color.white.opacity(configuration.isPressed ? 0.2 : 0.1), in: Capsule())
+            .background(theme.text.opacity(configuration.isPressed ? 0.2 : 0.1), in: Capsule())
             .frame(minHeight: 44)
             .contentShape(Rectangle())
     }
@@ -29,7 +30,7 @@ struct DriveActions: View {
             if library.busyImports.contains(item.mediaKey) {
                 ProgressView().tint(Palette.text).frame(width: 44, height: 44)
             } else if item.ready {
-                Button { deck.destination = .play(selection) } label: {
+                Button { deck.play(selection) } label: {
                     Image(systemName: "play.fill")
                         .font(.system(size: 16, weight: .bold))
                         .foregroundStyle(Palette.text)
@@ -292,7 +293,7 @@ struct LibraryView: View {
             .buttonStyle(.plain)
             .accessibilityLabel(item.heading)
             .accessibilityIdentifier("library-" + item.film.id)
-            Button { deck.destination = .play(item) } label: {
+            Button { deck.play(item) } label: {
                 Image(systemName: "play.fill")
                     .font(.system(size: 16, weight: .bold))
                     .foregroundStyle(Palette.text)
@@ -337,7 +338,7 @@ struct LibraryView: View {
                             .multilineTextAlignment(.leading)
                         Text(item.stateLabel)
                             .font(.deck(13, .medium, relativeTo: .footnote))
-                            .foregroundStyle(item.failed ? Palette.live : Palette.mute)
+                            .foregroundStyle(item.failed ? Palette.alert : Palette.mute)
                             .lineLimit(1)
                         if let fraction = item.fraction {
                             DeckProgress(value: fraction).clipShape(Capsule()).padding(.top, 4)

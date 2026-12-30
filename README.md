@@ -2,7 +2,36 @@
 
 A SwiftUI client for [FilmDeck](https://movies.navideck.xyz) on iOS 26 and later. Browse the bundled catalog, search the service, pick a TV episode, manage saved titles, and check live channels and scores.
 
-The app uses AVKit for live HLS and an isolated WebKit view for the FilmDeck movie player, account controls and Drive requests. Save to Drive requests a cloud copy. It does not store a movie on the phone. Streams, availability and account sync depend on the hosted service. This repository contains no movies or signing credentials.
+Every screen is native SwiftUI: Home, Browse, My Stuff, Search, title details, Account, Settings and the player. Account sign-in, sign-up, password reset, sync and sign-out happen in a native sheet. Nothing opens the website.
+
+## Playback
+
+FilmDeck's own media plays through AVFoundation. Outside sources play in a locked, video-only WebKit surface that shows no page, accepts no touches and cannot open links or popups. Both sit under one set of native glass controls: close, play and pause, 10 second jumps, scrubber, sound, subtitles, server choice and Report a problem. Live channels use AVKit for HLS. Save to Drive requests a cloud copy. It does not store a movie on the phone.
+
+## Appearance
+
+Settings offers exactly three monochrome looks: Midnight (pure black, the default), Dark (neutral charcoal) and Light. The choice is kept on the phone. There is no accent color. Red is used only for errors and the live badge. Controls that float over content, the tab bar and sheets use the system Liquid Glass. The tab bar shrinks while a page scrolls down. Sheets grow from the control that opened them, offer a compact and a tall size, and can be dragged away. Reduce Motion replaces the zoom with the plain system transition.
+
+## Report a problem
+
+The player (also when playback fails), each title page and Settings can send a report. A report is sent only when Send report is pressed, to the service's report address as JSON with no cookie. It holds the title, year and exact episode when there is one, the chosen reason, the words typed (up to 1,000 characters), the source name, a short line of player state and the app version. It never holds an account name, a device ID or an address. The form lists what will be sent, shows the receipt when the service stores the report, and keeps the words when sending fails.
+
+## Tests
+
+Unit tests in Tests cover the catalog, playback addresses, the library, accounts, Drive requests, reports and themes with a recorded transport. UI tests in UITests run the app with launch arguments:
+
+| Argument | Effect |
+| --- | --- |
+| `--ui-test` | Test data for every request, no saved state, a simulated player |
+| `--seed-library`, `--signed-in`, `--drive` | Start with a guest library, a signed-in account, Drive requests |
+| `--offline`, `--accounts-down`, `--drive-down`, `--expire-session` | Service failures |
+| `--report-down`, `--player-down` | The first report, or the first playback start, fails |
+| `--theme-dark`, `--theme-light`, `--reduce-motion` | Start in a look, or with plain transitions |
+| `--ui-live` | The real service as a guest. Every change, including reports, is refused inside the app |
+
+FilmDeckUITests and FilmDeckLookTests use test data only. FilmDeckLiveTests play real media and skip with a logged reason when a remote source is down. These arguments exist only in debug builds.
+
+Streams, availability and account sync depend on the hosted service. This repository contains no movies or signing credentials.
 
 ## Run on a Mac
 

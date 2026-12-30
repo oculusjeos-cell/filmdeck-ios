@@ -1,17 +1,16 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
 <defs>
-<radialGradient id="base" cx=".47" cy=".3" r=".78"><stop stop-color="#1d1a33"/><stop offset=".55" stop-color="#11111c"/><stop offset="1" stop-color="#0b0b12"/></radialGradient>
-<linearGradient id="front" x1=".18" y1=".05" x2=".66" y2="1"><stop stop-color="#cdbffd"/><stop offset=".35" stop-color="#a78bfa"/><stop offset=".72" stop-color="#8b5cf6"/><stop offset="1" stop-color="#6d3fe0"/></linearGradient>
-<linearGradient id="back" x1="0" y1="0" x2=".1" y2="1"><stop stop-color="#8b5cf6"/><stop offset=".5" stop-color="#5b34c4"/><stop offset="1" stop-color="#2a1a66"/></linearGradient>
-<linearGradient id="top" x1="0" y1="0" x2=".26" y2=".85"><stop stop-color="#ffffff"/><stop offset="1" stop-color="#ece8fb"/></linearGradient>
-<linearGradient id="rim" x1=".25" y1="0" x2=".5" y2=".8"><stop stop-color="#e4dcff"/><stop offset="1" stop-color="#a78bfa" stop-opacity="0"/></linearGradient>
+<radialGradient id="base" cx=".47" cy=".3" r=".78"><stop stop-color="#1c1c1e"/><stop offset=".55" stop-color="#0a0a0a"/><stop offset="1" stop-color="#000000"/></radialGradient>
+<linearGradient id="front" x1=".18" y1=".05" x2=".66" y2="1"><stop stop-color="#ffffff"/><stop offset=".45" stop-color="#f2f2f2"/><stop offset="1" stop-color="#c9c9cc"/></linearGradient>
+<linearGradient id="back" x1="0" y1="0" x2=".1" y2="1"><stop stop-color="#8e8e93"/><stop offset=".5" stop-color="#55555a"/><stop offset="1" stop-color="#242426"/></linearGradient>
+<linearGradient id="rim" x1=".25" y1="0" x2=".5" y2=".8"><stop stop-color="#ffffff"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/></linearGradient>
 <path id="card" d="M365 247 Q365 147 453 197 L852 438 Q973 511 852 586 L453 827 Q365 877 365 777Z"/>
 <filter id="soft" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="24"/></filter>
 </defs>
 <path fill="url(#base)" d="M0 0H1024V1024H0Z"/>
-<use href="#card" transform="translate(-148 97) scale(.81)" fill="url(#back)" opacity=".7"/>
-<use href="#card" transform="translate(-87 56) scale(.89)" fill="url(#back)" stroke="#9d7bf7" stroke-width="4"/>
-<use href="#card" transform="translate(-54 23) scale(.96)" fill="#0b0b12" opacity=".8" filter="url(#soft)"/>
+<use href="#card" transform="translate(-148 97) scale(.81)" fill="url(#back)" opacity=".55"/>
+<use href="#card" transform="translate(-87 56) scale(.89)" fill="url(#back)" stroke="#a1a1a6" stroke-width="4"/>
+<use href="#card" transform="translate(-54 23) scale(.96)" fill="#000000" opacity=".8" filter="url(#soft)"/>
 <use href="#card" transform="translate(-33 0)" fill="url(#front)" stroke="url(#rim)" stroke-width="5"/>
-<path d="M470 392 Q470 353 504 373 L694 489 Q732 512 694 535 L504 651 Q470 671 470 632Z" fill="url(#top)"/>
+<path d="M470 392 Q470 353 504 373 L694 489 Q732 512 694 535 L504 651 Q470 671 470 632Z" fill="#0a0a0a"/>
 </svg>

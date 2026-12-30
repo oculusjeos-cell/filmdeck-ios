@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import FilmDeck
 
@@ -725,5 +726,120 @@ final class FilmDeckTests: XCTestCase {
         XCTAssertEqual(library.notice, Notice(text: "That request already changed.", error: true))
         XCTAssertEqual(library.imports.first?.generation, 8)
         XCTAssertEqual(stub.sent("GET", "/api/v1/my-imports").count, 2)
+    }
+
+    // MARK: Reports
+
+    func testReportNamesTheExactTitleEpisodeOrApp() {
+        let movie = Report(subject: ReportSubject(item: Selection(inception), provider: "drive",
+                                                  context: "player=native, state=playing, position=42s"),
+                           reason: "Will not play", notes: "  Black screen.  ")
+        XCTAssertEqual(movie.fields["type"] as? String, "broken")
+        XCTAssertEqual(movie.fields["title"] as? String, "Inception")
+        XCTAssertEqual(movie.fields["imdb"] as? String, "tt1375666")
+        XCTAssertEqual(movie.fields["kind"] as? String, "movie")
+        XCTAssertEqual(movie.fields["year"] as? Int, 2010)
+        XCTAssertEqual(movie.fields["reason"] as? String, "Will not play")
+        XCTAssertEqual(movie.fields["notes"] as? String, "Black screen.")
+        XCTAssertEqual(movie.fields["provider"] as? String, "drive")
+        XCTAssertEqual(movie.fields["details"] as? String, "player=native, state=playing, position=42s")
+        XCTAssertNil(movie.fields["season"])
+        XCTAssertNil(movie.fields["episode"])
+        let client = movie.fields["ua"] as? String ?? ""
+        XCTAssertNotNil(client.range(of: #"^FilmDeck iOS \S+ \(\S+\)$"#, options: .regularExpression), client)
+
+        let episode = Report(subject: ReportSubject(item: Selection(series, season: 2, episode: 3)),
+                             reason: "Wrong movie or episode", notes: "")
+        XCTAssertEqual(episode.fields["title"] as? String, "Breaking Bad")
+        XCTAssertEqual(episode.fields["kind"] as? String, "tv")
+        XCTAssertEqual(episode.fields["season"] as? Int, 2)
+        XCTAssertEqual(episode.fields["episode"] as? Int, 3)
+        XCTAssertNil(episode.fields["provider"])
+        XCTAssertNil(episode.fields["details"])
+
+        let app = Report(subject: .app, reason: "Something looks wrong", notes: "Search is empty.")
+        XCTAssertEqual(app.fields["title"] as? String, "FilmDeck for iPhone")
+        XCTAssertNil(app.fields["imdb"])
+        XCTAssertNil(app.fields["kind"])
+        XCTAssertNil(app.fields["season"])
+        XCTAssertEqual(app.summary.map(\.name), ["About", "Problem", "App"])
+    }
+
+    func testReportSendsNoCookieAccountOrAddress() throws {
+        let long = String(repeating: "n", count: 1_400)
+        let subject = ReportSubject(item: Selection(inception), provider: "Cine/Src?x=1",
+                                    context: "direct=https://media.example/secret/file.mp4?token=abc")
+        let report = Report(subject: subject, reason: String(repeating: "r", count: 200), notes: long)
+        let request = try Reports.request(report)
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.url?.absoluteString, Site.base + "/report")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Origin"), Site.base)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        XCTAssertFalse(request.httpShouldHandleCookies)
+        XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
+        XCTAssertNil(request.value(forHTTPHeaderField: "X-FilmDeck-Client"))
+        let body = try XCTUnwrap(request.httpBody)
+        let sent = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let allowed: Set<String> = ["type", "title", "reason", "notes", "ua", "imdb", "kind", "year", "season",
+                                    "episode", "provider", "details"]
+        XCTAssertTrue(Set(sent.keys).isSubset(of: allowed), "\(sent.keys.sorted())")
+        XCTAssertEqual((sent["notes"] as? String)?.count, Report.noteLimit)
+        XCTAssertEqual((sent["reason"] as? String)?.count, 80)
+        XCTAssertEqual(sent["provider"] as? String, "cinesrcx1")
+        let details = try XCTUnwrap(sent["details"] as? String)
+        XCTAssertFalse(details.contains("/"))
+        XCTAssertFalse(details.contains("?"))
+        let text = String(decoding: body, as: UTF8.self)
+        XCTAssertFalse(text.contains("://"))
+        XCTAssertFalse(text.contains("session"))
+    }
+
+    func testReportReceiptAndEveryFailure() async {
+        let report = Report(subject: ReportSubject(item: Selection(inception)), reason: "Will not play", notes: "")
+        func outcome(_ answer: StubTransport.Answer?, readOnly: Bool = false) async -> (Result<String, ReportFailure>, StubTransport) {
+            let stub = StubTransport { _ in answer }
+            do {
+                return (.success(try await Reports.send(report, transport: stub, readOnly: readOnly)), stub)
+            } catch let failure as ReportFailure {
+                return (.failure(failure), stub)
+            } catch {
+                return (.failure(.refused), stub)
+            }
+        }
+        let (stored, stub) = await outcome(StubTransport.Answer(json: #"{"ok":true,"id":"2026-12-29T18:00:00.000Z-ab12cd34ef56"}"#))
+        XCTAssertEqual(stored, .success("2026-12-29T18:00:00.000Z-ab12cd34ef56"))
+        let call = stub.sent("POST", "/report").first
+        XCTAssertEqual(stub.log.count, 1)
+        XCTAssertEqual(call?.header("Origin"), Site.base)
+        XCTAssertNil(call?.header("Cookie"))
+        XCTAssertEqual(call?.json["type"] as? String, "broken")
+        XCTAssertEqual(call?.json["imdb"] as? String, "tt1375666")
+
+        let (repeated, _) = await outcome(StubTransport.Answer(json: #"{"ok":true,"id":"r-1","duplicate":true}"#))
+        XCTAssertEqual(repeated, .success("r-1"))
+        let (unstored, _) = await outcome(StubTransport.Answer(json: #"{"ok":false}"#))
+        XCTAssertEqual(unstored, .failure(.unavailable))
+        let (busy, _) = await outcome(StubTransport.Answer(status: 429, json: #"{"error":"rate-limit"}"#))
+        XCTAssertEqual(busy, .failure(.busy))
+        let (down, _) = await outcome(StubTransport.Answer(status: 503, json: #"{"error":"report-storage-unavailable"}"#))
+        XCTAssertEqual(down, .failure(.unavailable))
+        let (refused, _) = await outcome(StubTransport.Answer(status: 403, json: #"{"error":"origin-not-allowed"}"#))
+        XCTAssertEqual(refused, .failure(.refused))
+        let (offline, _) = await outcome(nil)
+        XCTAssertEqual(offline, .failure(.offline))
+        let (held, quiet) = await outcome(StubTransport.Answer(json: #"{"ok":true,"id":"r-2"}"#), readOnly: true)
+        XCTAssertEqual(held, .failure(.readOnly))
+        XCTAssertTrue(quiet.log.isEmpty, "A read-only run must not send a report.")
+    }
+
+    // MARK: Appearance
+
+    func testExactlyThreeThemesWithMidnightFirst() {
+        XCTAssertEqual(Theme.all.map(\.id), ["midnight", "dark", "light"])
+        XCTAssertEqual(Theme.all.map(\.name), ["Midnight", "Dark", "Light"])
+        XCTAssertEqual(Theme.all.map(\.scheme), [.dark, .dark, .light])
+        XCTAssertEqual(Theme.named(nil), .midnight)
+        XCTAssertEqual(Theme.named("violet"), .midnight)
+        XCTAssertEqual(Theme.named("light"), .light)
     }
 }

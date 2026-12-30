@@ -103,12 +103,66 @@ class DeckCase: XCTestCase {
     func type(_ text: String, into id: String, file: StaticString = #filePath, line: UInt = #line) {
         let field = el(id)
         shows(field, id, file: file, line: line)
+        if !field.isHittable { reach(field) }
         field.tap()
         field.typeText(text)
     }
 
+    // The tab bar shrinks while a page scrolls down. Scrolling back up, or a
+    // tap on what is left of it, brings every tab back.
     func tab(_ name: String, file: StaticString = #filePath, line: UInt = #line) {
-        press(app.tabBars.buttons[name].firstMatch, name + " tab", file: file, line: line)
+        let target = app.tabBars.buttons[name].firstMatch
+        if !(target.exists && target.isHittable) { restoreTabs() }
+        shows(target, name + " tab", file: file, line: line)
+        target.tap()
+    }
+
+    func tabReachable(_ name: String) -> Bool {
+        let target = app.tabBars.buttons[name].firstMatch
+        return target.exists && target.isHittable
+    }
+
+    func restoreTabs() {
+        let other = ["Home", "Browse", "My Stuff", "Search"]
+        func open() -> Bool { other.allSatisfy { self.tabReachable($0) } }
+        var tries = 3
+        while tries > 0 && !open() {
+            app.swipeDown(velocity: .slow)
+            tries -= 1
+        }
+        let bar = app.tabBars.firstMatch
+        if !open() && bar.exists {
+            bar.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            _ = wait(3) { open() }
+        }
+    }
+
+    // Pulls a compact sheet up to its tall size by its title bar.
+    func expandSheet(_ title: String, file: StaticString = #filePath, line: UInt = #line) {
+        let bar = app.navigationBars[title].firstMatch
+        shows(bar, title + " title bar", file: file, line: line)
+        let start = bar.frame.minY
+        let window = app.windows.firstMatch
+        let from = bar.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let to = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.06))
+        from.press(forDuration: 0.1, thenDragTo: to)
+        _ = wait(3) { bar.frame.minY < start - 60 || start < window.frame.height * 0.2 }
+        Thread.sleep(forTimeInterval: 0.5)
+    }
+
+    // Drags a sheet off the bottom of the screen by its title bar.
+    func dragSheetAway(_ title: String, file: StaticString = #filePath, line: UInt = #line) {
+        let bar = app.navigationBars[title].firstMatch
+        shows(bar, title + " title bar", file: file, line: line)
+        let window = app.windows.firstMatch
+        var tries = 2
+        while tries > 0 && bar.exists {
+            let from = bar.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            let to = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.99))
+            from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .fast, thenHoldForDuration: 0)
+            _ = wait(2) { !bar.exists }
+            tries -= 1
+        }
     }
 
     func back(file: StaticString = #filePath, line: UInt = #line) {
@@ -152,6 +206,24 @@ class DeckCase: XCTestCase {
         let element = el("player-state")
         guard element.exists, let text = element.value as? String else { return -1 }
         return Int(text) ?? -1
+    }
+
+    // Moves the scrubber the way a finger does and returns how it was done.
+    // The system slider adjustment is tried first, then a plain press and drag
+    // from the thumb. Nothing is skipped: the caller checks where it landed.
+    func scrub(to target: CGFloat, landing: ClosedRange<Int>) -> String {
+        let slider = app.sliders["player-scrubber"].firstMatch
+        if slider.waitForExistence(timeout: 5) {
+            slider.adjust(toNormalizedSliderPosition: target)
+            if wait(4, until: { landing.contains(self.playerSeconds) }) { return "slider adjustment" }
+        }
+        let bar = slider.exists ? slider : el("player-scrubber")
+        let thumb = slider.exists ? slider.normalizedSliderPosition : 0.5
+        let from = bar.coordinate(withNormalizedOffset: CGVector(dx: min(max(thumb, 0.03), 0.97), dy: 0.5))
+        let to = bar.coordinate(withNormalizedOffset: CGVector(dx: target, dy: 0.5))
+        from.press(forDuration: 0.3, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.3)
+        _ = wait(4, until: { landing.contains(self.playerSeconds) })
+        return "press and drag"
     }
 
     func rotate(_ orientation: UIDeviceOrientation, file: StaticString = #filePath, line: UInt = #line) {

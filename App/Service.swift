@@ -112,7 +112,8 @@ final class WebCookieJar: CookieJar {
     let store: WKWebsiteDataStore
     // Keeps WebKit's cookie store awake before any video has loaded.
     private let anchor: WKWebView
-    init(store: WKWebsiteDataStore = .default()) {
+    init(store chosen: WKWebsiteDataStore? = nil) {
+        let store = chosen ?? .default()
         self.store = store
         let config = WKWebViewConfiguration()
         config.websiteDataStore = store

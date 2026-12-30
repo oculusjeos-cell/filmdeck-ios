@@ -103,7 +103,6 @@ struct HomeView: View {
 
 private struct CategoryBar: View {
     @Binding var section: HomeSection
-    @Environment(\.accent) private var accent
 
     var body: some View {
         ScrollView(.horizontal) {
@@ -116,7 +115,7 @@ private struct CategoryBar: View {
                             .foregroundStyle(active ? Palette.text : Palette.dim)
                             .frame(minWidth: 44, minHeight: 44)
                             .overlay(alignment: .bottom) {
-                                Capsule().fill(active ? accent : Color.clear).frame(height: 3)
+                                Capsule().fill(active ? Palette.text : Color.clear).frame(height: 3)
                             }
                             .contentShape(Rectangle())
                     }
@@ -132,14 +131,17 @@ private struct CategoryBar: View {
     }
 }
 
-// A title's logo art, with its name as the fallback.
+// A title's logo art, with its name as the fallback. Logo art is drawn for
+// dark pictures, so a light page shows the name instead.
 struct LogoArt: View {
     let film: Film
     var height: CGFloat = 96
     var size: CGFloat = 34
+    var onArt = false
 
     var body: some View {
-        AsyncImage(url: film.logo) { phase in
+        let logo = onArt || !Palette.theme.bright ? film.logo : nil
+        AsyncImage(url: logo) { phase in
             switch phase {
             case .success(let image):
                 image.resizable().scaledToFit()
@@ -147,7 +149,7 @@ struct LogoArt: View {
             case .failure:
                 name
             default:
-                if film.logo == nil { name } else { Color.clear.frame(height: height * 0.6) }
+                if logo == nil { name } else { Color.clear.frame(height: height * 0.6) }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -159,7 +161,7 @@ struct LogoArt: View {
     private var name: some View {
         Text(film.title)
             .font(.deck(size, .heavy, relativeTo: .largeTitle))
-            .foregroundStyle(Palette.text)
+            .foregroundStyle(onArt ? Palette.onArt : Palette.text)
             .lineLimit(2)
             .minimumScaleFactor(0.7)
             .multilineTextAlignment(.leading)
@@ -183,7 +185,7 @@ private struct Spotlight: View {
         .overlay(alignment: .topTrailing) {
             Text("\(index + 1) / \(films.count)")
                 .font(.deck(12, .semibold, relativeTo: .caption).monospacedDigit())
-                .foregroundStyle(Palette.text)
+                .foregroundStyle(Palette.onArt)
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 .background(Palette.scrim, in: Capsule())
                 .padding(.top, 12).padding(.trailing, Palette.gutter)
@@ -198,11 +200,11 @@ private struct Spotlight: View {
             Spacer(minLength: 0)
             NavigationLink(value: item) {
                 VStack(alignment: .leading, spacing: 10) {
-                    LogoArt(film: film)
+                    LogoArt(film: film, onArt: true)
                     if !film.meta.isEmpty {
                         Text(film.meta)
                             .font(.deck(14, .medium, relativeTo: .subheadline))
-                            .foregroundStyle(Palette.dim)
+                            .foregroundStyle(Palette.onArtDim)
                             .lineLimit(1)
                     }
                 }
@@ -222,19 +224,21 @@ private struct Spotlight: View {
             }
         }
         .padding(.horizontal, Palette.gutter)
-        .padding(.bottom, 8)
+        .padding(.bottom, Palette.theme.bright ? 20 : 8)
         .background {
             Art(url: film.backdrop, fallback: film.artwork(width: 720))
                 .overlay {
                     LinearGradient(stops: [
-                        .init(color: Palette.canvas.opacity(0.35), location: 0),
-                        .init(color: Palette.canvas.opacity(0.05), location: 0.3),
-                        .init(color: Palette.canvas.opacity(0.82), location: 0.7),
-                        .init(color: Palette.canvas, location: 1)
+                        .init(color: Palette.artFade.opacity(0.35), location: 0),
+                        .init(color: Palette.artFade.opacity(0.05), location: 0.3),
+                        .init(color: Palette.artFade.opacity(0.82), location: 0.7),
+                        .init(color: Palette.artFade, location: 1)
                     ], startPoint: .top, endPoint: .bottom)
                 }
         }
         .clipped()
+        // The feature sits on its picture, so its controls stay light on dark.
+        .environment(\.theme, .midnight)
     }
 }
 

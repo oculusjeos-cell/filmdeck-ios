@@ -230,14 +230,15 @@ final class FilmDeckUITests: DeckCase {
         press(button("Off"), "Subtitles off")
         leaves(el("player-caption"), "Subtitle line")
 
-        let scrubber = el("player-scrubber")
-        shows(scrubber, "Scrubber")
-        XCTExpectFailure("Dragging the scrubber from a test is not proven on this runner.", options: .nonStrict()) {
-            scrubber.adjust(toNormalizedSliderPosition: 0.75)
-            let moved = wait(4) { (6_000...7_400).contains(self.playerSeconds) }
-            note("Scrubber", "Seconds after dragging to three quarters: \(playerSeconds)")
-            XCTAssertTrue(moved, "Scrubbing did not land near three quarters.")
-        }
+        shows(el("player-scrubber"), "Scrubber")
+        // Three quarters of 2:28:00 is 1:51:00, or 6,660 seconds.
+        let landing = 5_800...7_500
+        let method = scrub(to: 0.75, landing: landing)
+        note("Scrubber", "Moved by \(method) to \(playerSeconds) seconds.")
+        if !landing.contains(playerSeconds) { shot("Scrubber did not move") }
+        XCTAssertTrue(landing.contains(playerSeconds), "Scrubbing landed at \(playerSeconds) seconds, not near 6,660.")
+        says("player-state", "simulated paused")
+        shot("Player after scrubbing")
 
         press("player-toggle")
         says("player-state", "simulated playing")
@@ -579,24 +580,46 @@ final class FilmDeckUITests: DeckCase {
         shot("Account deleted")
     }
 
-    func testSettingsAccentAndVersion() {
+    func testSettingsAppearanceAndVersion() {
         launch()
         press("settings")
         shows(el("settings-account"), "Account row")
-        XCTAssertTrue(el("accent-violet").isSelected, "Violet is not the starting accent.")
-        shot("Settings")
-        press("accent-blue")
-        XCTAssertTrue(wait(4) { self.el("accent-blue").isSelected }, "Blue was not selected.")
-        XCTAssertFalse(el("accent-violet").isSelected)
+        XCTAssertTrue(wait(4) { self.el("theme-midnight").isSelected }, "Midnight is not the starting look.")
+        let looks = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "theme-"))
+        XCTAssertEqual(looks.count, 3, "Appearance should offer exactly Midnight, Dark and Light.")
+        let colors = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "accent-"))
+        XCTAssertEqual(colors.count, 0, "A color picker is still showing.")
+        shot("Settings Midnight")
+        expandSheet("Settings")
+
+        press("theme-dark")
+        XCTAssertTrue(wait(4) { self.el("theme-dark").isSelected }, "Dark was not selected.")
+        XCTAssertFalse(el("theme-midnight").isSelected)
+        Thread.sleep(forTimeInterval: 0.6)
+        shot("Settings Dark")
+        press("theme-light")
+        XCTAssertTrue(wait(4) { self.el("theme-light").isSelected }, "Light was not selected.")
+        XCTAssertFalse(el("theme-dark").isSelected)
+        Thread.sleep(forTimeInterval: 0.6)
+        shot("Settings Light")
         says("settings-version", "Version")
-        shot("Settings blue accent")
+
         press("settings-account")
         says("auth-heading", "Your films, on every device")
+        shot("Account Light")
         back()
         press("panel-done")
         leaves(el("settings-account"), "Settings sheet")
         Thread.sleep(forTimeInterval: 1)
-        shot("Home blue accent")
+        shot("Home Light")
+
+        press("settings")
+        press("theme-midnight")
+        XCTAssertTrue(wait(4) { self.el("theme-midnight").isSelected }, "Midnight was not selected again.")
+        press("panel-done")
+        leaves(el("settings-account"), "Settings sheet")
+        Thread.sleep(forTimeInterval: 1)
+        shot("Home Midnight again")
     }
 
     // MARK: Service states

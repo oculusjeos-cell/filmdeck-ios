@@ -35,8 +35,11 @@ final class Deck {
     let store: WKWebsiteDataStore
     var destination: Destination?
     var panel: Panel?
-    private(set) var accent: Accent
+    // The control that opened the player or a sheet, so each shrinks back to it.
+    private(set) var origin: Origin?
+    private(set) var panelOrigin: Origin?
     private let preferences: UserDefaults?
+    var theme: Theme { Palette.theme }
 
     init() {
         var chosen = Mode.normal
@@ -65,15 +68,36 @@ final class Deck {
         api.readOnly = chosen == .live
         let shelf = Library(defaults: persistent ? UserDefaults.standard : nil, api: api)
         library = shelf
-        accent = Accent.named(persistent ? UserDefaults.standard.string(forKey: "accent") : nil)
+        var look = Theme.named(persistent ? UserDefaults.standard.string(forKey: "theme") : nil)
         #if DEBUG
         if chosen == .fixture, arguments.contains("--seed-library") { shelf.storeGuest(Fixtures.guestLibrary(loaded)) }
+        if chosen != .normal {
+            if arguments.contains("--theme-light") { look = .light }
+            if arguments.contains("--theme-dark") { look = .dark }
+            Palette.box.still = arguments.contains("--reduce-motion")
+        }
         #endif
+        Palette.box.theme = look
     }
 
-    func choose(_ accent: Accent) {
-        self.accent = accent
-        preferences?.set(accent.id, forKey: "accent")
+    func choose(_ theme: Theme) {
+        Palette.box.theme = theme
+        preferences?.set(theme.id, forKey: "theme")
+    }
+
+    func play(_ item: Selection, from origin: Origin? = nil) {
+        self.origin = origin
+        destination = .play(item)
+    }
+
+    func watch(_ channel: Channel, from origin: Origin? = nil) {
+        self.origin = origin
+        destination = .live(channel)
+    }
+
+    func show(_ panel: Panel, from origin: Origin? = nil) {
+        panelOrigin = origin
+        self.panel = panel
     }
 
     func selection(_ record: Record) -> Selection {
@@ -106,20 +130,29 @@ struct ContentView: View {
             Tab("My Stuff", systemImage: "bookmark.fill") { Root { LibraryView() } }
             Tab("Search", systemImage: "magnifyingglass") { Root { SearchView() } }
         }
+        .tabBarMinimizeBehavior(.onScrollDown)
         .overlay(alignment: .bottom) { NoticeBar().padding(.bottom, 62) }
         .fullScreenCover(item: $state.destination, onDismiss: { Task { await deck.library.refreshLibrary() } }) { destination in
-            switch destination {
-            case .play(let item): PlayerView(item: item)
-            case .live(let channel): LivePlayer(channel: channel)
+            Group {
+                switch destination {
+                case .play(let item): PlayerView(item: item)
+                case .live(let channel): LivePlayer(channel: channel)
+                }
             }
+            // Video is always shown on black with light controls.
+            .environment(\.theme, .midnight)
+            .environment(\.colorScheme, .dark)
+            .tint(Palette.onArt)
+            .modifier(Zoom(origin: deck.origin))
         }
         .sheet(item: $state.panel) { panel in
             PanelView(start: panel)
+                .modifier(Zoom(origin: deck.panelOrigin))
         }
         .environment(deck)
-        .environment(\.accent, deck.accent.color)
-        .tint(deck.accent.color)
-        .preferredColorScheme(.dark)
+        .environment(\.theme, deck.theme)
+        .tint(Palette.text)
+        .preferredColorScheme(deck.theme.scheme)
         .task {
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
             await deck.prepare()
@@ -150,6 +183,7 @@ struct Root<Content: View>: View {
 // control and Settings. The account control opens a native sheet at once.
 struct DeckHeader: View {
     @Environment(Deck.self) private var deck
+    @Namespace private var space
     var title: String?
 
     var body: some View {
@@ -166,43 +200,51 @@ struct DeckHeader: View {
                     .accessibilityIdentifier("wordmark")
             }
             Spacer(minLength: 8)
-            Button { deck.panel = .account } label: {
-                HStack(spacing: 6) {
-                    if deck.library.account != nil {
-                        Image(systemName: "person.crop.circle.fill").foregroundStyle(.tint)
+            // The two controls are system glass and each sheet grows out of its own.
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button { deck.show(.account, from: Origin(id: "account", space: space)) } label: {
+                        HStack(spacing: 6) {
+                            if deck.library.account != nil {
+                                Image(systemName: "person.crop.circle.fill")
+                            }
+                            Text(deck.library.account?.username ?? "Sign in")
+                                .font(.deck(14, .semibold, relativeTo: .subheadline))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(Palette.text)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 40)
+                        .frame(maxWidth: 170)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .glassEffect(.regular.interactive(), in: .capsule)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
-                    Text(deck.library.account?.username ?? "Sign in")
-                        .font(.deck(14, .semibold, relativeTo: .subheadline))
-                        .lineLimit(1)
+                    .buttonStyle(.plain)
+                    .matchedTransitionSource(id: "account", in: space)
+                    .accessibilityLabel(deck.library.account.map { "Account, " + $0.username } ?? "Sign in")
+                    .accessibilityIdentifier("account")
+                    Button { deck.show(.settings, from: Origin(id: "settings", space: space)) } label: {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 18, weight: .medium))
+                            .foregroundStyle(Palette.text)
+                            .frame(width: 40, height: 40)
+                            .glassEffect(.regular.interactive(), in: .circle)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .matchedTransitionSource(id: "settings", in: space)
+                    .accessibilityLabel("Settings")
+                    .accessibilityIdentifier("settings")
                 }
-                .foregroundStyle(Palette.text)
-                .padding(.horizontal, 14)
-                .frame(minHeight: 36)
-                .frame(maxWidth: 170)
-                .fixedSize(horizontal: true, vertical: false)
-                .background(Color.white.opacity(0.1), in: Capsule())
-                .overlay(Capsule().strokeBorder(Palette.strongLine))
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(deck.library.account.map { "Account, " + $0.username } ?? "Sign in")
-            .accessibilityIdentifier("account")
-            Button { deck.panel = .settings } label: {
-                Image(systemName: "gearshape")
-                    .font(.system(size: 19, weight: .medium))
-                    .foregroundStyle(Palette.text)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Settings")
-            .accessibilityIdentifier("settings")
         }
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         .padding(.horizontal, Palette.gutter)
         .frame(minHeight: 52)
-        .background(Palette.canvas.opacity(0.94))
+        .background(Palette.canvas)
     }
 }
 
@@ -218,12 +260,12 @@ struct NoticeBar: View {
                     Spacer(minLength: 8)
                     Button("Undo") { Task { await library.undoRemoval() } }
                         .font(.deck(15, .bold, relativeTo: .subheadline))
-                        .foregroundStyle(.tint)
+                        .foregroundStyle(Palette.text)
                         .frame(minWidth: 44, minHeight: 44)
                         .accessibilityIdentifier("undo")
                 }
                 .padding(.leading, 16).padding(.trailing, 8)
-                .background(Palette.lifted, in: .rect(cornerRadius: Palette.corner))
+                .glassEffect(.regular, in: .rect(cornerRadius: Palette.large))
                 .task(id: undo.label) {
                     try? await Task.sleep(for: .seconds(7))
                     if !Task.isCancelled { library.dismissUndo() }
@@ -232,14 +274,14 @@ struct NoticeBar: View {
             if let notice = library.notice {
                 HStack(spacing: 10) {
                     Image(systemName: notice.error ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
-                        .foregroundStyle(notice.error ? AnyShapeStyle(Palette.live) : AnyShapeStyle(.tint))
+                        .foregroundStyle(notice.error ? Palette.alert : Palette.text)
                         .accessibilityHidden(true)
                     Text(notice.text).font(.deck(14, .medium, relativeTo: .subheadline))
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 16).padding(.vertical, 13)
-                .background(Palette.lifted, in: .rect(cornerRadius: Palette.corner))
+                .glassEffect(.regular, in: .rect(cornerRadius: Palette.large))
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("notice")
                 .onTapGesture { library.notice = nil }
@@ -308,9 +350,9 @@ struct SaveButton: View {
                 Button(action: toggle) {
                     Image(systemName: saved ? "checkmark" : "plus")
                         .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(saved ? AnyShapeStyle(.tint) : AnyShapeStyle(Palette.text))
+                        .foregroundStyle(Palette.text)
                         .frame(width: 52, height: 52)
-                        .background(Color.white.opacity(0.12), in: .rect(cornerRadius: Palette.corner))
+                        .background(Palette.text.opacity(0.1), in: .rect(cornerRadius: Palette.corner))
                         .overlay(RoundedRectangle(cornerRadius: Palette.corner).strokeBorder(Palette.strongLine))
                 }
                 .buttonStyle(.plain)
@@ -320,7 +362,6 @@ struct SaveButton: View {
                         Text(saved ? "Saved" : "Save")
                     } icon: {
                         Image(systemName: saved ? "checkmark" : "plus")
-                            .foregroundStyle(saved ? AnyShapeStyle(.tint) : AnyShapeStyle(Palette.text))
                     }
                 }
                 .buttonStyle(QuietButtonStyle())
@@ -337,15 +378,17 @@ struct SaveButton: View {
 
 struct PlayButton: View {
     @Environment(Deck.self) private var deck
+    @Namespace private var space
     let item: Selection
     var id = "play"
     var body: some View {
         let progress = deck.library.progress(item) ?? 0
         let label = (progress > 0 ? "Resume" : "Play") + (item.film.isSeries ? " " + item.label : "")
-        Button { deck.destination = .play(item) } label: {
+        Button { deck.play(item, from: Origin(id: "play", space: space)) } label: {
             Label(label, systemImage: "play.fill")
         }
         .buttonStyle(LampButtonStyle())
+        .matchedTransitionSource(id: "play", in: space)
         .accessibilityIdentifier(id)
     }
 }
@@ -439,22 +482,24 @@ struct ShelfPage: View {
 // A wide card with a progress line, for titles in progress.
 struct ContinueCard: View {
     @Environment(Deck.self) private var deck
+    @Namespace private var space
     let record: Record
     var body: some View {
         let item = deck.selection(record)
-        Button { deck.destination = .play(item) } label: {
+        Button { deck.play(item, from: Origin(id: "card", space: space)) } label: {
             VStack(alignment: .leading, spacing: 6) {
                 Art(url: item.film.backdrop, fallback: item.film.artwork(width: 720), label: item.film.title)
                     .aspectRatio(16 / 9, contentMode: .fit)
                     .overlay {
                         Image(systemName: "play.fill")
                             .font(.system(size: 18, weight: .bold))
-                            .foregroundStyle(Palette.text)
+                            .foregroundStyle(Palette.onArt)
                             .frame(width: 48, height: 48)
                             .background(Palette.scrim, in: Circle())
                     }
-                    .overlay(alignment: .bottom) { DeckProgress(value: record.progress ?? 0) }
+                    .overlay(alignment: .bottom) { DeckProgress(value: record.progress ?? 0, onArt: true) }
                     .clipShape(.rect(cornerRadius: Palette.corner))
+                    .matchedTransitionSource(id: "card", in: space)
                 Text(item.film.title)
                     .font(.deck(14, .semibold, relativeTo: .subheadline))
                     .foregroundStyle(Palette.text).lineLimit(1)

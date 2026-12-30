@@ -10,22 +10,89 @@ extension Color {
     }
 }
 
-// FilmDeck's default surface and text tokens. The accent is a cue only: the
-// active tab line, progress, checks and focus. It never fills a main button.
+// One of FilmDeck's three looks. All are monochrome: emphasis comes from
+// weight and contrast, never from a brand color.
+struct Theme: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let bright: Bool
+    let canvas: Color
+    let panel: Color
+    let raised: Color
+    let lifted: Color
+    let text: Color
+    let dim: Color
+    let mute: Color
+    let line: Color
+    let strongLine: Color
+    let lamp: Color
+    let onLamp: Color
+    let alert: Color
+
+    var scheme: ColorScheme { bright ? .light : .dark }
+    static func == (first: Theme, second: Theme) -> Bool { first.id == second.id }
+
+    // Pure black for OLED screens.
+    static let midnight = Theme(
+        id: "midnight", name: "Midnight", bright: false,
+        canvas: Color(hex: 0x000000), panel: Color(hex: 0x0F0F0F), raised: Color(hex: 0x181818),
+        lifted: Color(hex: 0x222222), text: Color(hex: 0xF5F5F5), dim: Color(hex: 0xB8B8B8),
+        mute: Color(hex: 0x8C8C8C), line: Color.white.opacity(0.08), strongLine: Color.white.opacity(0.16),
+        lamp: Color(hex: 0xF5F5F5), onLamp: Color(hex: 0x000000), alert: Color(hex: 0xF44F5D))
+    // Neutral charcoal.
+    static let dark = Theme(
+        id: "dark", name: "Dark", bright: false,
+        canvas: Color(hex: 0x1C1C1E), panel: Color(hex: 0x262628), raised: Color(hex: 0x303032),
+        lifted: Color(hex: 0x3A3A3C), text: Color(hex: 0xF5F5F5), dim: Color(hex: 0xBDBDC0),
+        mute: Color(hex: 0x98989D), line: Color.white.opacity(0.08), strongLine: Color.white.opacity(0.16),
+        lamp: Color(hex: 0xF5F5F5), onLamp: Color(hex: 0x1C1C1E), alert: Color(hex: 0xF4606C))
+    static let light = Theme(
+        id: "light", name: "Light", bright: true,
+        canvas: Color(hex: 0xFFFFFF), panel: Color(hex: 0xF2F2F4), raised: Color(hex: 0xE8E8EB),
+        lifted: Color(hex: 0xDEDEE2), text: Color(hex: 0x111113), dim: Color(hex: 0x48484D),
+        mute: Color(hex: 0x68686E), line: Color.black.opacity(0.08), strongLine: Color.black.opacity(0.18),
+        lamp: Color(hex: 0x111113), onLamp: Color(hex: 0xFFFFFF), alert: Color(hex: 0xC62536))
+
+    static let all: [Theme] = [midnight, dark, light]
+    static func named(_ id: String?) -> Theme { all.first { $0.id == id } ?? midnight }
+}
+
+// Holds the chosen theme. Screens that read a Palette color follow it.
+@Observable
+final class ThemeBox: @unchecked Sendable {
+    var theme = Theme.midnight
+    // Test runs can ask for plain transitions, as Reduce Motion does.
+    var still = false
+}
+
 enum Palette {
-    static let canvas = Color(hex: 0x0B0B12)
-    static let panel = Color(hex: 0x14141D)
-    static let raised = Color(hex: 0x1C1C2A)
-    static let lifted = Color(hex: 0x26263A)
-    static let text = Color(hex: 0xF5F5FA)
-    static let dim = Color(hex: 0xB4B4C4)
-    static let mute = Color(hex: 0x8A8A9E)
-    static let line = Color.white.opacity(0.07)
-    static let strongLine = Color.white.opacity(0.14)
-    static let lamp = Color(hex: 0xF5F5FA)
-    static let onLamp = Color(hex: 0x0B0B12)
+    static let box = ThemeBox()
+    static var theme: Theme { box.theme }
+
+    static var canvas: Color { theme.canvas }
+    static var panel: Color { theme.panel }
+    static var raised: Color { theme.raised }
+    static var lifted: Color { theme.lifted }
+    static var text: Color { theme.text }
+    static var dim: Color { theme.dim }
+    static var mute: Color { theme.mute }
+    static var line: Color { theme.line }
+    static var strongLine: Color { theme.strongLine }
+    static var lamp: Color { theme.lamp }
+    static var onLamp: Color { theme.onLamp }
+    // Errors and failed states. The only color besides the live mark.
+    static var alert: Color { theme.alert }
+    // Rows and fields inside a sheet: a soft fill that lets the system glass show.
+    static var tile: Color { theme.text.opacity(0.07) }
+    // Where a picture fades out. Light pages keep the picture's own dark edge.
+    static var artFade: Color { theme.bright ? Color(hex: 0x0A0A0A) : theme.canvas }
+
+    // Words and marks that sit on a picture or on video stay light in every theme.
+    static let onArt = Color(hex: 0xF5F5F5)
+    static let onArtDim = Color(hex: 0xF5F5F5, opacity: 0.72)
     static let live = Color(hex: 0xF44F5D)
-    static let scrim = Color(hex: 0x0B0B12, opacity: 0.78)
+    static let scrim = Color.black.opacity(0.62)
+
     static let gutter: CGFloat = 20
     static let gap: CGFloat = 12
     static let section: CGFloat = 36
@@ -34,35 +101,47 @@ enum Palette {
     static let large: CGFloat = 14
 }
 
-struct Accent: Identifiable, Equatable {
-    let id: String
-    let name: String
-    let hex: UInt32
-    var color: Color { Color(hex: hex) }
-
-    static let all: [Accent] = [
-        Accent(id: "violet", name: "Violet", hex: 0xA78BFA),
-        Accent(id: "red", name: "Red", hex: 0xE50914),
-        Accent(id: "blue", name: "Blue", hex: 0x1A98FF),
-        Accent(id: "green", name: "Green", hex: 0x1CE783),
-        Accent(id: "gold", name: "Gold", hex: 0xFACC15),
-        Accent(id: "magenta", name: "Magenta", hex: 0xD946EF),
-        Accent(id: "cyan", name: "Cyan", hex: 0x22D3EE),
-        Accent(id: "orange", name: "Orange", hex: 0xF97316),
-        Accent(id: "rose", name: "Rose", hex: 0xF43F5E),
-        Accent(id: "lime", name: "Lime", hex: 0xA3E635)
-    ]
-    static func named(_ id: String?) -> Accent { all.first { $0.id == id } ?? all[0] }
-}
-
-private struct AccentKey: EnvironmentKey {
-    static let defaultValue = Accent.all[0].color
+private struct ThemeKey: EnvironmentKey {
+    static let defaultValue = Theme.midnight
 }
 
 extension EnvironmentValues {
-    var accent: Color {
-        get { self[AccentKey.self] }
-        set { self[AccentKey.self] = newValue }
+    // Button styles read the theme here. A dark surface such as the player
+    // sets Midnight for its own controls whatever the app's theme is.
+    var theme: Theme {
+        get { self[ThemeKey.self] }
+        set { self[ThemeKey.self] = newValue }
+    }
+}
+
+private struct GrowKey: EnvironmentKey {
+    static let defaultValue: (() -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    // Lets a form inside a sheet ask for the tall size when typing starts.
+    var grow: (() -> Void)? {
+        get { self[GrowKey.self] }
+        set { self[GrowKey.self] = newValue }
+    }
+}
+
+// Where a sheet or the player grew from, so it can shrink back there.
+struct Origin {
+    let id: String
+    let space: Namespace.ID
+}
+
+struct Zoom: ViewModifier {
+    let origin: Origin?
+    @Environment(\.accessibilityReduceMotion) private var still
+
+    func body(content: Content) -> some View {
+        if let origin, !still, !Palette.box.still {
+            content.navigationTransition(.zoom(sourceID: origin.id, in: origin.space))
+        } else {
+            content
+        }
     }
 }
 
@@ -89,12 +168,13 @@ extension Font {
 // The main action: near white with dark text, 52 points tall.
 struct LampButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
+    @Environment(\.theme) private var theme
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.deckControl)
-            .foregroundStyle(Palette.onLamp)
+            .foregroundStyle(theme.onLamp)
             .frame(maxWidth: .infinity, minHeight: 52)
-            .background(Palette.lamp.opacity(enabled ? (configuration.isPressed ? 0.82 : 1) : 0.45),
+            .background(theme.lamp.opacity(enabled ? (configuration.isPressed ? 0.82 : 1) : 0.45),
                         in: .rect(cornerRadius: Palette.corner))
             .contentShape(.rect(cornerRadius: Palette.corner))
     }
@@ -103,14 +183,15 @@ struct LampButtonStyle: ButtonStyle {
 struct QuietButtonStyle: ButtonStyle {
     var fill = true
     @Environment(\.isEnabled) private var enabled
+    @Environment(\.theme) private var theme
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.deckControl)
-            .foregroundStyle(Palette.text.opacity(enabled ? 1 : 0.5))
+            .foregroundStyle(theme.text.opacity(enabled ? 1 : 0.5))
             .frame(maxWidth: fill ? .infinity : nil, minHeight: 52)
             .padding(.horizontal, fill ? 0 : 18)
-            .background(Color.white.opacity(configuration.isPressed ? 0.2 : 0.12), in: .rect(cornerRadius: Palette.corner))
-            .overlay(RoundedRectangle(cornerRadius: Palette.corner).strokeBorder(Palette.strongLine))
+            .background(theme.text.opacity(configuration.isPressed ? 0.2 : 0.1), in: .rect(cornerRadius: Palette.corner))
+            .overlay(RoundedRectangle(cornerRadius: Palette.corner).strokeBorder(theme.strongLine))
             .contentShape(.rect(cornerRadius: Palette.corner))
     }
 }
@@ -150,15 +231,17 @@ struct StateNotice: View {
     var symbol = "film.stack"
     var actionTitle: String?
     var action: (() -> Void)?
+    // Read from the surroundings, so the same block is right on a dark player.
+    @Environment(\.theme) private var theme
     var body: some View {
         VStack(spacing: 10) {
             Image(systemName: symbol)
                 .font(.system(size: 30, weight: .regular))
-                .foregroundStyle(Palette.mute)
+                .foregroundStyle(theme.mute)
                 .accessibilityHidden(true)
-            Text(title).font(.deck(18, .semibold, relativeTo: .headline)).foregroundStyle(Palette.text)
+            Text(title).font(.deck(18, .semibold, relativeTo: .headline)).foregroundStyle(theme.text)
             if let detail, !detail.isEmpty {
-                Text(detail).font(.deck(14, relativeTo: .subheadline)).foregroundStyle(Palette.dim)
+                Text(detail).font(.deck(14, relativeTo: .subheadline)).foregroundStyle(theme.dim)
                     .multilineTextAlignment(.center)
             }
             if let actionTitle, let action {
@@ -194,12 +277,14 @@ struct RetryNotice: View {
 
 struct DeckProgress: View {
     let value: Double
-    @Environment(\.accent) private var accent
+    // On a picture the bar stays light in every theme.
+    var onArt = false
     var body: some View {
+        let fill = onArt ? Palette.onArt : Palette.text
         GeometryReader { geo in
             ZStack(alignment: .leading) {
-                Rectangle().fill(Color.white.opacity(0.22))
-                Rectangle().fill(accent).frame(width: geo.size.width * min(max(value, 0), 1))
+                Rectangle().fill(fill.opacity(0.26))
+                Rectangle().fill(fill).frame(width: geo.size.width * min(max(value, 0), 1))
             }
         }
         .frame(height: 3)

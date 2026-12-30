@@ -99,6 +99,8 @@ final class FixtureTransport: Transport, @unchecked Sendable {
     private let accountsDown: Bool
     private let driveDown: Bool
     private let expireSession: Bool
+    private let reportDown: Bool
+    private var reports = 0
     private var library: LibraryData
     private var revision = 7
     private var imports: [DriveItem] = []
@@ -112,6 +114,7 @@ final class FixtureTransport: Transport, @unchecked Sendable {
         accountsDown = arguments.contains("--accounts-down")
         driveDown = arguments.contains("--drive-down")
         expireSession = arguments.contains("--expire-session")
+        reportDown = arguments.contains("--report-down")
         library = Fixtures.accountLibrary(catalog)
         if arguments.contains("--drive") {
             imports = [
@@ -291,6 +294,27 @@ final class FixtureTransport: Transport, @unchecked Sendable {
                 $0.mediaKey == key && $0.failed && $0.generation == generation && $0.updatedAt == failedAt
             }
             return try reply(200, ["ok": true, "acknowledged": imports.count < before])
+        case ("POST", "/report"):
+            // The same checks the service makes, plus one of the app's own
+            // rules: a report never carries the session cookie.
+            guard request.value(forHTTPHeaderField: "Origin") == Site.base else {
+                return try reply(403, ["error": "origin-not-allowed"])
+            }
+            guard request.value(forHTTPHeaderField: "Content-Type")?.hasPrefix("application/json") == true else {
+                return try reply(415, ["error": "unsupported-media-type"])
+            }
+            guard request.value(forHTTPHeaderField: "Cookie") == nil, !request.httpShouldHandleCookies else {
+                return try reply(400, ["error": "cookie-sent"])
+            }
+            guard body["type"] as? String == "broken" else { return try reply(400, ["error": "invalid-type"]) }
+            guard let title = body["title"] as? String, !title.isEmpty, title.count <= 240,
+                  ((body["notes"] as? String) ?? "").count <= 1_000 else {
+                return try reply(400, ["error": "invalid-report"])
+            }
+            reports += 1
+            // With --report-down the first try fails, so a retry can be shown.
+            if reportDown && reports == 1 { return try reply(503, ["error": "report-storage-unavailable"]) }
+            return try reply(200, ["ok": true, "id": "2026-12-29T18:00:00.000Z-fixture\(String(format: "%05d", reports))"])
         case ("GET", "/fresh"):
             let row = catalog.rows.first { $0.group == "movies" }
             return try reply(200, ["items": plain(Array((row?.movies ?? []).prefix(10)))])

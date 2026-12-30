@@ -395,6 +395,8 @@ final class PlayerModel {
     @ObservationIgnored private var ticker: Task<Void, Never>?
     @ObservationIgnored private var captionLoad: Task<Void, Never>?
     @ObservationIgnored private(set) var directFailure: String?
+    // Test runs can make the first start fail, to show the failure screen.
+    @ObservationIgnored var stumbles = 0
 
     init(item: Selection, library: Library, store: WKWebsiteDataStore, simulated: Bool) {
         self.item = item
@@ -421,6 +423,33 @@ final class PlayerModel {
         return remote ? ShellEvent.words(for: reason) : "The player did not start. Try again."
     }
 
+    // What a report from this player says: the exact title or episode, where
+    // the picture came from and what the player was doing. Never an address.
+    var reportSubject: ReportSubject {
+        var facts = ["player=" + (kind?.rawValue ?? "resolving")]
+        switch phase {
+        case .loading: facts.append("state=loading")
+        case .playing: facts.append("state=playing")
+        case .paused: facts.append("state=paused")
+        case .failed(let reason, let remote): facts.append("state=failed " + (remote ? "remote" : "local") + " " + reason)
+        }
+        if kind == .web { facts.append("server=" + server.rawValue) }
+        if let directFailure { facts.append("direct=" + directFailure) }
+        facts.append("position=\(Int(elapsed))s")
+        let provider: String?
+        switch kind {
+        case .native: provider = "drive"
+        case .web: provider = "cinesrc"
+        case .simulated, nil: provider = nil
+        }
+        return ReportSubject(item: item, provider: provider, context: facts.joined(separator: ", "))
+    }
+
+    // Holds the picture while another screen is on top.
+    func pause() {
+        if phase == .playing { toggle() }
+    }
+
     // MARK: Start
 
     func start() async {
@@ -433,6 +462,12 @@ final class PlayerModel {
         let resume = library.position(item) ?? 0
         elapsed = resume
         if simulated {
+            if stumbles > 0 {
+                stumbles -= 1
+                kind = .simulated
+                phase = .failed(reason: "source-down", remote: true)
+                return
+            }
             startSimulated(resume)
             return
         }

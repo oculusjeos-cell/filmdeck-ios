@@ -2,7 +2,8 @@ import SwiftUI
 
 struct DetailView: View {
     @Environment(Deck.self) private var deck
-    @Environment(\.accent) private var accent
+    @Namespace private var space
+    @State private var reporting: ReportSubject?
     @State private var details: Details?
     @State private var failed = false
     @State private var driveRequest: Selection?
@@ -51,6 +52,7 @@ struct DetailView: View {
                 if let by = details?.director ?? details?.creator, !by.isEmpty {
                     credit(details?.director == nil ? "Created by" : "Directed by", by)
                 }
+                reportRow
                 let similar = related
                 if !similar.isEmpty { ShelfView(title: "More Like This", films: similar) }
             }
@@ -70,6 +72,9 @@ struct DetailView: View {
             Button("Cancel", role: .cancel) {}
         } message: { selection in
             Text(selection.heading)
+        }
+        .sheet(item: $reporting) { subject in
+            ReportSheet(subject: subject, origin: Origin(id: "report", space: space))
         }
         .task(id: retry) {
             failed = false
@@ -121,7 +126,7 @@ struct DetailView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(drive.stateLabel)
                             .font(.deck(14, .semibold, relativeTo: .subheadline))
-                            .foregroundStyle(drive.failed ? Palette.live : Palette.text)
+                            .foregroundStyle(drive.failed ? Palette.alert : Palette.text)
                             .accessibilityIdentifier("drive-status")
                         if let fraction = drive.fraction {
                             DeckProgress(value: fraction).clipShape(Capsule())
@@ -170,6 +175,21 @@ struct DetailView: View {
         .disabled(blocked)
         .accessibilityLabel(title)
         .accessibilityIdentifier("download")
+    }
+
+    // Names the exact movie or the episode picked above.
+    private var reportRow: some View {
+        Button { reporting = ReportSubject(item: selected) } label: {
+            Label("Report a problem", systemImage: "exclamationmark.bubble")
+                .font(.deck(14, .semibold, relativeTo: .subheadline))
+                .foregroundStyle(Palette.dim)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .matchedTransitionSource(id: "report", in: space)
+        .padding(.horizontal, Palette.gutter)
+        .accessibilityIdentifier("detail-report")
     }
 
     private func save(_ selection: Selection) async {
@@ -253,7 +273,7 @@ struct DetailView: View {
         return HStack(alignment: .top, spacing: 0) {
             Button {
                 episode = row.n
-                deck.destination = .play(choice)
+                deck.play(choice, from: Origin(id: "episode-\(row.n)", space: space))
             } label: {
                 HStack(alignment: .top, spacing: 12) {
                     Art(url: Site.image(row.thumbnail), fallback: film.backdrop)
@@ -261,14 +281,15 @@ struct DetailView: View {
                         .overlay {
                             Image(systemName: "play.fill")
                                 .font(.system(size: 12, weight: .bold))
-                                .foregroundStyle(Palette.text)
+                                .foregroundStyle(Palette.onArt)
                                 .frame(width: 32, height: 32)
                                 .background(Palette.scrim, in: Circle())
                         }
                         .overlay(alignment: .bottom) {
-                            if percent > 0 { DeckProgress(value: percent) }
+                            if percent > 0 { DeckProgress(value: percent, onArt: true) }
                         }
                         .clipShape(.rect(cornerRadius: Palette.small))
+                        .matchedTransitionSource(id: "episode-\(row.n)", in: space)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(name)
                             .font(.deck(15, .semibold, relativeTo: .subheadline))
@@ -277,7 +298,7 @@ struct DetailView: View {
                             .multilineTextAlignment(.leading)
                         Text(facts)
                             .font(.deck(12, .medium, relativeTo: .caption))
-                            .foregroundStyle(episode == row.n ? accent : Palette.mute)
+                            .foregroundStyle(episode == row.n ? Palette.text : Palette.mute)
                         if let overview = row.overview, !overview.isEmpty {
                             Text(overview)
                                 .font(.deck(13, relativeTo: .footnote))
@@ -296,7 +317,7 @@ struct DetailView: View {
             Menu {
                 Button("Play", systemImage: "play.fill") {
                     episode = row.n
-                    deck.destination = .play(choice)
+                    deck.play(choice)
                 }
                 Button("Save to Drive", systemImage: "arrow.down.to.line") { driveRequest = choice }
                 Button("Select \(choice.label)", systemImage: "checkmark.circle") { episode = row.n }
