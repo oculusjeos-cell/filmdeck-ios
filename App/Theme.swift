@@ -118,11 +118,21 @@ private struct GrowKey: EnvironmentKey {
     static let defaultValue: (() -> Void)? = nil
 }
 
+private struct ShutKey: EnvironmentKey {
+    static let defaultValue: (() -> Void)? = nil
+}
+
 extension EnvironmentValues {
     // Lets a form inside a sheet ask for the tall size when typing starts.
     var grow: (() -> Void)? {
         get { self[GrowKey.self] }
         set { self[GrowKey.self] = newValue }
+    }
+
+    // Closes the whole sheet from any page inside it.
+    var shut: (() -> Void)? {
+        get { self[ShutKey.self] }
+        set { self[ShutKey.self] = newValue }
     }
 }
 

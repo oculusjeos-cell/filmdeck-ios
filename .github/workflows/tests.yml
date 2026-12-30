@@ -8,6 +8,10 @@ on:
         type: choice
         options: [macos-26, macos-15]
         default: macos-26
+      record_profile:
+        description: Save the simulator animation from the Profile fixture test
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -111,11 +115,41 @@ jobs:
             appearance) selectors+=("-only-testing:${extra[0]}") ;;
             playback) selectors+=("-only-testing:${extra[1]}") ;;
           esac
+          # Observe only the synthetic Profile test. No real accounts are used.
+          if [[ "${{ matrix.suite }}" == appearance && "${{ inputs.record_profile }}" == true ]]; then
+            export NSUnbufferedIO=YES
+            capture() {
+              local log="$RUNNER_TEMP/ui.log" name="testProfileShrinksBackIntoItsButton"
+              while ! grep -F " $name]' started" "$log" >/dev/null 2>&1; do
+                [[ ! -e "$RUNNER_TEMP/ui-finished" ]] || return 0
+                sleep 0.25
+              done
+              xcrun simctl io "$SIMULATOR" recordVideo --codec=h264 "$RUNNER_TEMP/profile.mp4" &
+              local video=$!
+              while [[ ! -e "$RUNNER_TEMP/ui-finished" ]] && kill -0 "$video" 2>/dev/null; do
+                if grep -E " $name\]' (passed|failed|skipped)" "$log" >/dev/null; then break; fi
+                sleep 0.25
+              done
+              kill -INT "$video" 2>/dev/null || true
+              for _ in {1..40}; do
+                kill -0 "$video" 2>/dev/null || break
+                sleep 0.25
+              done
+              if kill -0 "$video" 2>/dev/null; then kill -TERM "$video" 2>/dev/null || true; fi
+              wait "$video" || true
+            }
+            capture &
+            recorder=$!
+          fi
           xcodebuild -project FilmDeck.xcodeproj -scheme FilmDeck -destination "platform=iOS Simulator,id=$SIMULATOR" \
             -derivedDataPath DerivedData/simulator -resultBundlePath DerivedData/UI.xcresult \
             "${selectors[@]}" -parallel-testing-enabled NO -retry-tests-on-failure -test-iterations 2 \
             -test-timeouts-enabled YES -default-test-execution-time-allowance 300 \
             CODE_SIGNING_ALLOWED=NO test-without-building > "$RUNNER_TEMP/ui.log" 2>&1 && status=0 || status=$?
+          if [[ -n "${recorder:-}" ]]; then
+            touch "$RUNNER_TEMP/ui-finished"
+            wait "$recorder" || true
+          fi
           echo "::group::Failures"
           grep -nE "error: -\[|: error:|Assertion Failure|XCTAssert|failed \(|Failed to" "$RUNNER_TEMP/ui.log" | head -60 || true
           echo "::endgroup::"
@@ -126,6 +160,9 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/shots"
           xcrun xcresulttool export attachments --path DerivedData/UI.xcresult --output-path "$RUNNER_TEMP/shots" || true
+          if [ -s "$RUNNER_TEMP/profile.mp4" ]; then
+            cp "$RUNNER_TEMP/profile.mp4" "$RUNNER_TEMP/shots/"
+          fi
           if [ -f "$RUNNER_TEMP/ui.log" ]; then
             grep -E "Test Case .* (passed|skipped|failed)|FILMDECK-TEST |: error: -|Executed [0-9]+ tests" "$RUNNER_TEMP/ui.log" | tee "$RUNNER_TEMP/shots/results.txt"
             grep -q "Test Case .* passed" "$RUNNER_TEMP/ui.log"

@@ -2,7 +2,11 @@
 
 A SwiftUI client for [FilmDeck](https://movies.navideck.xyz) on iOS 26 and later. Browse the bundled catalog, search the service, pick a TV episode, manage saved titles, and check live channels and scores.
 
-Every screen is native SwiftUI: Home, Browse, My Stuff, Search, title details, Account, Settings and the player. Account sign-in, sign-up, password reset, sync and sign-out happen in a native sheet. Nothing opens the website.
+Every screen is native SwiftUI: Home, Browse, My Stuff, Search, title details, Profile and the player. Nothing opens the website.
+
+## Profile
+
+Each main page has one control in its top right: the profile button, a person mark for a guest and the account's initial once signed in. It opens one native sheet, Profile, with the account, Appearance, Report a problem and the version. Sign-in, sign-up, password reset, sync, email and password changes, sign-out and account deletion all happen inside that sheet. The sheet grows out of the button on the page that is showing and shrinks back into the same button when it is closed with Done or dragged down.
 
 ## Playback
 
@@ -10,11 +14,11 @@ FilmDeck's own media plays through AVFoundation. Outside sources play in a locke
 
 ## Appearance
 
-Settings offers exactly three monochrome looks: Midnight (pure black, the default), Dark (neutral charcoal) and Light. The choice is kept on the phone. There is no accent color. Red is used only for errors and the live badge. Controls that float over content, the tab bar and sheets use the system Liquid Glass. The tab bar shrinks while a page scrolls down. Sheets grow from the control that opened them, offer a compact and a tall size, and can be dragged away. Reduce Motion replaces the zoom with the plain system transition.
+Profile offers exactly three monochrome looks: Midnight (pure black, the default), Dark (neutral charcoal) and Light. The choice is kept on the phone. There is no accent color. Red is used only for errors and the live badge. Controls that float over content, the tab bar and sheets use the system Liquid Glass. The tab bar shrinks while a page scrolls down. Sheets grow from the control that opened them, offer a compact and a tall size, and can be dragged away. Reduce Motion replaces the zoom with the plain system transition.
 
 ## Report a problem
 
-The player (also when playback fails), each title page and Settings can send a report. A report is sent only when Send report is pressed, to the service's report address as JSON with no cookie. It holds the title, year and exact episode when there is one, the chosen reason, the words typed (up to 1,000 characters), the source name, a short line of player state and the app version. It never holds an account name, a device ID or an address. The form lists what will be sent, shows the receipt when the service stores the report, and keeps the words when sending fails.
+The player (also when playback fails), each title page and Profile can send a report. A report is sent only when Send report is pressed, to the service's report address as JSON with no cookie. It holds the title, year and exact episode when there is one, the chosen reason, the words typed (up to 1,000 characters), the source name, a short line of player state and the app version. It never holds an account name, a device ID or an address. The form lists what will be sent, shows the receipt when the service stores the report, and keeps the words when sending fails.
 
 ## Tests
 
@@ -29,7 +33,7 @@ Unit tests in Tests cover the catalog, playback addresses, the library, accounts
 | `--theme-dark`, `--theme-light`, `--reduce-motion` | Start in a look, or with plain transitions |
 | `--ui-live` | The real service as a guest. Every change, including reports, is refused inside the app |
 
-FilmDeckUITests and FilmDeckLookTests use test data only. FilmDeckLiveTests play real media and skip with a logged reason when a remote source is down. These arguments exist only in debug builds.
+FilmDeckUITests and FilmDeckLookTests use test data only. FilmDeckLookTests checks that every tab has the one profile button and nothing beside it, as a guest and signed in, and that its sheet closes by Done and by a drag; testProfileShrinksBackIntoItsButton does only that open and close, for watching the motion. FilmDeckLiveTests play real media and skip with a logged reason when a remote source is down. These arguments exist only in debug builds.
 
 Streams, availability and account sync depend on the hosted service. This repository contains no movies or signing credentials.
 

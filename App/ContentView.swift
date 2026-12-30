@@ -12,11 +12,6 @@ enum Destination: Identifiable {
     }
 }
 
-enum Panel: String, Identifiable {
-    case account, settings
-    var id: String { rawValue }
-}
-
 struct ShelfRoute: Hashable {
     let title: String
     let films: [Film]
@@ -34,10 +29,8 @@ final class Deck {
     let library: Library
     let store: WKWebsiteDataStore
     var destination: Destination?
-    var panel: Panel?
-    // The control that opened the player or a sheet, so each shrinks back to it.
+    // The control that opened the player, so it shrinks back to it.
     private(set) var origin: Origin?
-    private(set) var panelOrigin: Origin?
     private let preferences: UserDefaults?
     var theme: Theme { Palette.theme }
 
@@ -101,11 +94,6 @@ final class Deck {
         destination = .live(channel)
     }
 
-    func show(_ panel: Panel, from origin: Origin? = nil) {
-        panelOrigin = origin
-        self.panel = panel
-    }
-
     func selection(_ record: Record) -> Selection {
         Selection(titles[record.imdb] ?? record.film, season: record.season ?? 1, episode: record.episode ?? 1)
     }
@@ -155,10 +143,6 @@ struct ContentView: View {
             .tint(Palette.onArt)
             .modifier(Zoom(origin: deck.origin))
         }
-        .sheet(item: $state.panel) { panel in
-            PanelView(start: panel)
-                .modifier(Zoom(origin: deck.panelOrigin))
-        }
         .environment(deck)
         .environment(\.theme, deck.theme)
         .tint(Palette.text)
@@ -189,14 +173,18 @@ struct Root<Content: View>: View {
     }
 }
 
-// The top of every main page: the wordmark or a page name, the account
-// control and Settings. The account control opens a native sheet at once.
+// The top of every main page: the wordmark or a page name, and the one
+// profile control. Each tab has its own header, so the sheet is presented by
+// the button on the page that is showing and closes back into that button.
 struct DeckHeader: View {
     @Environment(Deck.self) private var deck
     @Namespace private var space
+    @State private var open = false
     var title: String?
+    private static let source = "profile"
 
     var body: some View {
+        let account = deck.library.account
         HStack(spacing: 8) {
             if let title {
                 Text(title).font(.deck(28, .bold, relativeTo: .title)).foregroundStyle(Palette.text)
@@ -210,51 +198,52 @@ struct DeckHeader: View {
                     .accessibilityIdentifier("wordmark")
             }
             Spacer(minLength: 8)
-            // The two controls are system glass and each sheet grows out of its own.
-            GlassEffectContainer(spacing: 8) {
-                HStack(spacing: 8) {
-                    Button { deck.show(.account, from: Origin(id: "account", space: space)) } label: {
-                        HStack(spacing: 6) {
-                            if deck.library.account != nil {
-                                Image(systemName: "person.crop.circle.fill")
-                            }
-                            Text(deck.library.account?.username ?? "Sign in")
-                                .font(.deck(14, .semibold, relativeTo: .subheadline))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(Palette.text)
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: 40)
-                        .frame(maxWidth: 170)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .glassEffect(.regular.interactive(), in: .capsule)
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+            Button { open = true } label: {
+                ProfileMark(name: account?.username)
+                    // Profile grows out of this circle and shrinks back into it.
+                    .matchedTransitionSource(id: Self.source, in: space) { source in
+                        source.clipShape(RoundedRectangle(cornerRadius: 20))
                     }
-                    .buttonStyle(.plain)
-                    .matchedTransitionSource(id: "account", in: space)
-                    .accessibilityLabel(deck.library.account.map { "Account, " + $0.username } ?? "Sign in")
-                    .accessibilityIdentifier("account")
-                    Button { deck.show(.settings, from: Origin(id: "settings", space: space)) } label: {
-                        Image(systemName: "gearshape")
-                            .font(.system(size: 18, weight: .medium))
-                            .foregroundStyle(Palette.text)
-                            .frame(width: 40, height: 40)
-                            .glassEffect(.regular.interactive(), in: .circle)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .matchedTransitionSource(id: "settings", in: space)
-                    .accessibilityLabel("Settings")
-                    .accessibilityIdentifier("settings")
-                }
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel(account.map { "Profile, " + $0.username } ?? "Profile, signed out")
+            .accessibilityIdentifier("profile")
         }
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         .padding(.horizontal, Palette.gutter)
         .frame(minHeight: 52)
         .background(Palette.canvas)
+        .sheet(isPresented: $open) {
+            ProfileSheet()
+                .modifier(Zoom(origin: Origin(id: Self.source, space: space)))
+        }
+    }
+}
+
+// Who is using the app, in one glass circle: an initial once signed in.
+struct ProfileMark: View {
+    let name: String?
+
+    var body: some View {
+        Group {
+            if let name {
+                Text(AccountWords.initial(name))
+                    .font(.deck(15, .bold, relativeTo: .subheadline))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                    .foregroundStyle(Palette.onLamp)
+                    .frame(width: 30, height: 30)
+                    .background(Palette.lamp, in: Circle())
+            } else {
+                Image(systemName: "person.fill")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(Palette.text)
+            }
+        }
+        .frame(width: 40, height: 40)
+        .glassEffect(.regular.interactive(), in: .circle)
     }
 }
 

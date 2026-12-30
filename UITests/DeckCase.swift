@@ -267,9 +267,62 @@ class DeckCase: XCTestCase {
         Thread.sleep(forTimeInterval: 1)
     }
 
+    // MARK: Profile
+
+    // The sheet behind the one profile button.
+    func openProfile(file: StaticString = #filePath, line: UInt = #line) {
+        press("profile", file: file, line: line)
+        shows(el("profile-account"), "Profile", file: file, line: line)
+    }
+
+    // Profile, then its first row: the sign-in form for a guest, the account otherwise.
+    func openAccount(file: StaticString = #filePath, line: UInt = #line) {
+        openProfile(file: file, line: line)
+        press("profile-account", file: file, line: line)
+        // The sheet grows to its tall size as the page comes in.
+        Thread.sleep(forTimeInterval: 0.6)
+    }
+
     func signIn(_ name: String = "mara", password: String = "fixture") {
-        press("account")
+        openAccount()
         type(name, into: "auth-username")
         type(password + "\n", into: "auth-password")
+    }
+
+    // The top of a main page holds one control, in the top right. Every button
+    // on its row is read from one picture of the screen, so a gear or a second
+    // account button fails here by name.
+    func onlyProfileButton(_ place: String, file: StaticString = #filePath, line: UInt = #line) {
+        shows(el("profile"), "Profile button on " + place, file: file, line: line)
+        XCTAssertEqual(app.buttons.matching(identifier: "profile").count, 1,
+                       "\(place) does not have exactly one profile button.", file: file, line: line)
+        for old in ["account", "settings"] {
+            XCTAssertFalse(el(old).exists, "\(place) still has the old \(old) button.", file: file, line: line)
+        }
+        guard let tree = try? app.snapshot() else {
+            XCTFail("The screen could not be read on \(place).", file: file, line: line)
+            return
+        }
+        var buttons: [XCUIElementSnapshot] = []
+        var waiting: [XCUIElementSnapshot] = [tree]
+        while let node = waiting.popLast() {
+            if node.elementType == .button { buttons.append(node) }
+            waiting.append(contentsOf: node.children)
+        }
+        guard let mine = buttons.first(where: { $0.identifier == "profile" }) else {
+            XCTFail("The profile button is missing from \(place).", file: file, line: line)
+            return
+        }
+        let spot = mine.frame
+        let row = buttons.filter { !$0.frame.isEmpty && $0.frame.midY > spot.minY && $0.frame.midY < spot.maxY }
+        let names = row.map { $0.identifier.isEmpty ? $0.label : $0.identifier }
+        note("Top row on " + place, "\(names) with the profile button at \(spot)")
+        XCTAssertEqual(names, ["profile"], "\(place) has more than the profile button in its top row.",
+                       file: file, line: line)
+        let screen = app.windows.firstMatch.frame
+        XCTAssertGreaterThan(spot.midX, screen.width * 0.75, "The profile button is not on the right on \(place).",
+                             file: file, line: line)
+        XCTAssertLessThan(spot.maxY, screen.height * 0.2, "The profile button is not at the top on \(place).",
+                          file: file, line: line)
     }
 }

@@ -1,41 +1,40 @@
 import SwiftUI
 
-// Account and Settings open as a native sheet. Nothing here loads a web page.
-struct PanelView: View {
+// Profile is the one sheet behind the profile button: the account, the three
+// looks, reports and the version. Nothing here loads a web page.
+struct ProfileSheet: View {
     @Environment(Deck.self) private var deck
     @Environment(\.dismiss) private var dismiss
-    let start: Panel
-    @State private var detent: PresentationDetent
-
-    // Settings opens compact. Account opens tall, with room for the keyboard.
-    init(start: Panel) {
-        self.start = start
-        _detent = State(initialValue: start == .settings ? .medium : .large)
-    }
+    // Opens compact. Typing and the account pages ask for the tall size.
+    @State private var detent = PresentationDetent.medium
 
     var body: some View {
         NavigationStack {
-            Group {
-                switch start {
-                case .account: AccountView()
-                case .settings: SettingsView()
-                }
-            }
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                        .font(.deck(16, .semibold))
-                        .accessibilityIdentifier("panel-done")
-                }
-            }
+            ProfileView()
         }
         .tint(Palette.text)
         .overlay(alignment: .bottom) { NoticeBar().padding(.bottom, 12) }
         .environment(\.theme, deck.theme)
         .environment(\.grow, { detent = .large })
+        .environment(\.shut, { dismiss() })
         .preferredColorScheme(deck.theme.scheme)
         .presentationDetents([.medium, .large], selection: $detent)
         .presentationDragIndicator(.visible)
+    }
+}
+
+// Done closes the whole sheet from the page that shows it.
+private struct DoneButton: ViewModifier {
+    @Environment(\.shut) private var shut
+
+    func body(content: Content) -> some View {
+        content.toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Done") { shut?() }
+                    .font(.deck(16, .semibold))
+                    .accessibilityIdentifier("profile-done")
+            }
+        }
     }
 }
 
@@ -60,6 +59,12 @@ enum AccountWords {
         }
         if error is URLError { return "Check your connection and try again." }
         return "Something went wrong. Try again."
+    }
+
+    // The mark for an account: its first letter or number.
+    static func initial(_ name: String) -> String {
+        guard let mark = name.first(where: { $0.isLetter || $0.isNumber }) ?? name.first else { return "" }
+        return String(mark).uppercased()
     }
 
     static func usernameProblem(_ name: String) -> String? {
@@ -132,6 +137,7 @@ private func hint(_ text: String) -> Text {
 
 struct AccountView: View {
     @Environment(Deck.self) private var deck
+    @Environment(\.grow) private var grow
 
     var body: some View {
         Group {
@@ -143,6 +149,9 @@ struct AccountView: View {
         }
         .navigationTitle("Account")
         .navigationBarTitleDisplayMode(.inline)
+        .modifier(DoneButton())
+        // Typing and the account's own pages need the tall size.
+        .onAppear { grow?() }
     }
 }
 
@@ -151,6 +160,7 @@ private struct AuthForm: View {
     enum Field: Hashable { case username, password, email, identifier }
 
     @Environment(Deck.self) private var deck
+    @Environment(\.shut) private var shut
     @State private var mode = Mode.signIn
     @State private var username = ""
     @State private var password = ""
@@ -368,7 +378,7 @@ private struct AuthForm: View {
         let library = owner.library
         guard !library.guestOffer, let name = library.account?.username else { return }
         library.notice = Notice(text: "Signed in as \(name).")
-        owner.panel = nil
+        shut?()
     }
 }
 
@@ -383,7 +393,7 @@ private struct SignedInView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 HStack(spacing: 14) {
-                    Text(String(account.username.prefix(1)).uppercased())
+                    Text(AccountWords.initial(account.username))
                         .font(.deck(22, .bold, relativeTo: .title2))
                         .foregroundStyle(Palette.onLamp)
                         .frame(width: 56, height: 56)
@@ -626,6 +636,7 @@ private struct PasswordForm: View {
 
 private struct DeleteForm: View {
     @Environment(Deck.self) private var deck
+    @Environment(\.shut) private var shut
     @State private var password = ""
     @State private var busy = false
     @State private var problem: String?
@@ -682,7 +693,7 @@ private struct DeleteForm: View {
                 try await library.deleteAccount(password: password)
                 busy = false
                 // The account is gone, so its sheet closes and the app says so.
-                if library.account == nil { owner.panel = nil }
+                if library.account == nil { shut?() }
             } catch {
                 problem = AccountWords.text(error)
                 busy = false
@@ -691,21 +702,18 @@ private struct DeleteForm: View {
     }
 }
 
-struct SettingsView: View {
+struct ProfileView: View {
     @Environment(Deck.self) private var deck
 
     var body: some View {
+        let account = deck.library.account
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
-                group("Account") {
-                    NavigationLink { AccountView() } label: {
-                        SettingRow(symbol: "person.crop.circle",
-                                   title: deck.library.account?.username ?? "Sign in",
-                                   value: deck.library.account == nil ? nil : "Signed in")
-                    }
+                NavigationLink { AccountView() } label: { identity(account) }
                     .buttonStyle(.plain)
-                    .accessibilityIdentifier("settings-account")
-                }
+                    .background(Palette.tile, in: .rect(cornerRadius: Palette.corner))
+                    .accessibilityLabel(account.map { "Account, " + $0.username } ?? "Sign in")
+                    .accessibilityIdentifier("profile-account")
                 group("Appearance") {
                     ForEach(Theme.all) { choice in
                         themeRow(choice)
@@ -719,20 +727,65 @@ struct SettingsView: View {
                         SettingRow(symbol: "exclamationmark.bubble", title: "Report a problem")
                     }
                     .buttonStyle(.plain)
-                    .accessibilityIdentifier("settings-report")
+                    .accessibilityIdentifier("profile-report")
                 }
                 group("About") {
                     SettingRow(symbol: "info.circle", title: "Version", value: Self.version, chevron: false)
                         .accessibilityElement(children: .combine)
-                        .accessibilityIdentifier("settings-version")
+                        .accessibilityIdentifier("profile-version")
                 }
             }
             .padding(.horizontal, Palette.gutter)
             .padding(.top, 16)
             .padding(.bottom, 40)
         }
-        .navigationTitle("Settings")
+        .navigationTitle("Profile")
         .navigationBarTitleDisplayMode(.inline)
+        .modifier(DoneButton())
+    }
+
+    // Who is signed in, or the way to sign in.
+    private func identity(_ account: Account?) -> some View {
+        HStack(spacing: 14) {
+            Group {
+                if let account {
+                    Text(AccountWords.initial(account.username))
+                        .font(.deck(18, .bold, relativeTo: .title3))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                        .foregroundStyle(Palette.onLamp)
+                        .frame(width: 44, height: 44)
+                        .background(Palette.lamp, in: Circle())
+                } else {
+                    Image(systemName: "person.fill")
+                        .font(.system(size: 19, weight: .medium))
+                        .foregroundStyle(Palette.dim)
+                        .frame(width: 44, height: 44)
+                        .background(Palette.line, in: Circle())
+                }
+            }
+            .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(account?.username ?? "Sign in")
+                    .font(.deck(17, .semibold, relativeTo: .headline))
+                    .foregroundStyle(Palette.text)
+                    .lineLimit(1)
+                if account != nil {
+                    Text("Signed in")
+                        .font(.deck(14, relativeTo: .subheadline))
+                        .foregroundStyle(Palette.dim)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 8)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Palette.mute)
+                .accessibilityHidden(true)
+        }
+        .padding(.horizontal, 14)
+        .frame(minHeight: 68)
+        .contentShape(Rectangle())
     }
 
     private static var version: String {

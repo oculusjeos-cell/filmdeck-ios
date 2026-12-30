@@ -11,8 +11,8 @@ final class FilmDeckUITests: DeckCase {
         let brand = el("wordmark")
         shows(brand, "FilmDeck wordmark")
         XCTAssertGreaterThan(brand.frame.width, 60)
-        says("account", "Sign in")
-        shows(el("settings"), "Settings control")
+        says("profile", "signed out")
+        onlyProfileButton("Home")
         shows(el("feature-play"), "Featured Play")
         // Give remote art a moment to paint. Nothing below depends on it.
         Thread.sleep(forTimeInterval: 2)
@@ -384,7 +384,7 @@ final class FilmDeckUITests: DeckCase {
 
     func testSignInErrorsAndReset() {
         launch()
-        press("account")
+        openAccount()
         says("auth-heading", "Your films, on every device")
         shows(el("auth-register"), "Create account link")
         shows(el("auth-forgot"), "Forgot password link")
@@ -411,14 +411,14 @@ final class FilmDeckUITests: DeckCase {
         shot("Reset sent")
         press("auth-signin")
         says("auth-heading", "Your films, on every device")
-        press("panel-done")
+        press("profile-done")
         leaves(el("auth-heading"), "Account sheet")
-        says("account", "Sign in")
+        says("profile", "signed out")
     }
 
     func testCreateAccount() {
         launch()
-        press("account")
+        openAccount()
         press("auth-register")
         says("auth-heading", "Make an account")
         shot("Create account")
@@ -434,15 +434,16 @@ final class FilmDeckUITests: DeckCase {
         type("2", into: "auth-username")
         type("mara@example.com\n", into: "auth-email")
         leaves(el("auth-heading"), "Account sheet after creating")
-        says("account", "Account, ")
-        XCTAssertTrue(words("account").contains("2"))
+        XCTAssertTrue(wait(10) { self.words("profile").hasPrefix("Profile, ") && !self.words("profile").contains("signed out") },
+                      "The profile button still reads as signed out: \"\(words("profile"))\"")
+        XCTAssertTrue(words("profile").contains("2"))
         shot("Account created")
 
-        press("account")
+        openAccount()
         shows(el("account-name"), "Account name")
         says("account-email", "mara@example.com")
         says("account-sync", "Your library is synced.")
-        press("panel-done")
+        press("profile-done")
         tab("My Stuff")
         says("stuff-scope", "Synced with")
         shows(saying("No saved titles"), "New account library")
@@ -452,7 +453,7 @@ final class FilmDeckUITests: DeckCase {
         launch()
         signIn()
         leaves(el("auth-heading"), "Account sheet after signing in")
-        says("account", "Account, mara")
+        says("profile", "Profile, mara")
         shot("Signed in")
 
         tab("My Stuff")
@@ -466,7 +467,7 @@ final class FilmDeckUITests: DeckCase {
         press("undo")
         shows(el("library-tt0944947"), "Game of Thrones after Undo")
 
-        press("account")
+        openAccount()
         says("account-name", "mara")
         says("account-email", "No email added")
         says("account-sync", "Your library is synced.")
@@ -501,15 +502,15 @@ final class FilmDeckUITests: DeckCase {
         says("auth-heading", "Your films, on every device")
         shows(saying("Signed out. Your guest history stays on this iPhone."), "Sign out notice")
         shot("Signed out")
-        press("panel-done")
-        says("account", "Sign in")
+        press("profile-done")
+        says("profile", "signed out")
         says("stuff-scope", "On this iPhone")
         shows(saying("No saved titles"), "Guest library after signing out")
     }
 
     func testGuestHistoryAddsOnlyWhenAsked() {
         launch(["--seed-library", "--signed-in"])
-        says("account", "Account, mara")
+        says("profile", "Profile, mara")
         tab("My Stuff")
         shows(saying("Add this iPhone"), "Guest history offer")
         shows(el("library-tt0816692"), "Account title")
@@ -533,7 +534,7 @@ final class FilmDeckUITests: DeckCase {
         press("guest-keep")
         shows(saying("Using your account library."), "Kept separate notice")
         leaves(el("guest-keep"), "Guest history offer")
-        press("panel-done")
+        press("profile-done")
         leaves(el("account-name"), "Account sheet")
 
         tab("My Stuff")
@@ -542,10 +543,10 @@ final class FilmDeckUITests: DeckCase {
         XCTAssertFalse(el("library-tt1160419").exists, "Guest titles joined the account.")
         shot("Account library kept separate")
 
-        press("account")
+        openAccount()
         press("account-signout")
         says("auth-heading", "Your films, on every device")
-        press("panel-done")
+        press("profile-done")
         says("stuff-scope", "On this iPhone")
         shows(el("library-tt1160419"), "Guest title after signing out")
         XCTAssertFalse(el("library-tt0816692").exists, "An account title stayed after signing out.")
@@ -554,8 +555,8 @@ final class FilmDeckUITests: DeckCase {
 
     func testDeleteAccount() {
         launch(["--signed-in"])
-        says("account", "Account, mara")
-        press("account")
+        says("profile", "Profile, mara")
+        openAccount()
         press("account-delete")
         shows(saying("It cannot be undone."), "Deletion warning")
         shot("Delete account")
@@ -575,49 +576,48 @@ final class FilmDeckUITests: DeckCase {
         press("delete-submit")
         press(confirm, "Delete confirmation")
         leaves(el("delete-submit"), "Account sheet after deleting")
-        says("account", "Sign in")
+        says("profile", "signed out")
         shows(saying("Account deleted."), "Deleted notice")
         shot("Account deleted")
     }
 
-    func testSettingsAppearanceAndVersion() {
+    func testProfileAppearanceAndVersion() {
         launch()
-        press("settings")
-        shows(el("settings-account"), "Account row")
+        openProfile()
+        says("profile-account", "Sign in")
         XCTAssertTrue(wait(4) { self.el("theme-midnight").isSelected }, "Midnight is not the starting look.")
         let looks = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "theme-"))
         XCTAssertEqual(looks.count, 3, "Appearance should offer exactly Midnight, Dark and Light.")
         let colors = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "accent-"))
         XCTAssertEqual(colors.count, 0, "A color picker is still showing.")
-        shot("Settings Midnight")
-        expandSheet("Settings")
+        shot("Profile Midnight")
+        expandSheet("Profile")
 
         press("theme-dark")
         XCTAssertTrue(wait(4) { self.el("theme-dark").isSelected }, "Dark was not selected.")
         XCTAssertFalse(el("theme-midnight").isSelected)
         Thread.sleep(forTimeInterval: 0.6)
-        shot("Settings Dark")
+        shot("Profile Dark")
         press("theme-light")
         XCTAssertTrue(wait(4) { self.el("theme-light").isSelected }, "Light was not selected.")
         XCTAssertFalse(el("theme-dark").isSelected)
         Thread.sleep(forTimeInterval: 0.6)
-        shot("Settings Light")
-        says("settings-version", "Version")
+        shot("Profile Light")
+        says("profile-version", "Version")
 
-        press("settings-account")
+        press("profile-account")
         says("auth-heading", "Your films, on every device")
         shot("Account Light")
-        back()
-        press("panel-done")
-        leaves(el("settings-account"), "Settings sheet")
+        press("profile-done")
+        leaves(el("auth-heading"), "Profile sheet")
         Thread.sleep(forTimeInterval: 1)
         shot("Home Light")
 
-        press("settings")
+        openProfile()
         press("theme-midnight")
         XCTAssertTrue(wait(4) { self.el("theme-midnight").isSelected }, "Midnight was not selected again.")
-        press("panel-done")
-        leaves(el("settings-account"), "Settings sheet")
+        press("profile-done")
+        leaves(el("profile-account"), "Profile sheet")
         Thread.sleep(forTimeInterval: 1)
         shot("Home Midnight again")
     }
@@ -663,11 +663,11 @@ final class FilmDeckUITests: DeckCase {
 
     func testAccountsUnavailable() {
         launch(["--accounts-down"])
-        press("account")
+        openAccount()
         shows(el("auth-unavailable"), "Accounts unavailable words")
         XCTAssertFalse(el("auth-submit").isEnabled, "Sign in stayed available.")
         shot("Accounts unavailable")
-        press("panel-done")
+        press("profile-done")
         // Watching as a guest still works.
         press("feature-tt1375666")
         press("play")
@@ -688,13 +688,13 @@ final class FilmDeckUITests: DeckCase {
 
     func testEndedSessionReturnsToGuest() {
         launch(["--signed-in", "--expire-session"])
-        says("account", "Account, mara")
+        says("profile", "Profile, mara")
         press("feature-tt1375666")
         press("save")
         shows(saying("Your session ended."), "Session ended notice")
         shot("Session ended")
         XCTAssertTrue(wait(8) { self.words("save") == "Save" }, "The title still reads as saved.")
         back()
-        says("account", "Sign in")
+        says("profile", "signed out")
     }
 }

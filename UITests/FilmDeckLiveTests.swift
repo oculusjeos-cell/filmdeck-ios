@@ -115,7 +115,7 @@ final class FilmDeckLiveTests: DeckCase {
     // FilmDeck's own copy of Inception plays in the native player.
     func testIsolatedGuestPlayback() throws {
         launch(live: true)
-        says("account", "Sign in")
+        says("profile", "signed out")
         press("feature-tt1375666")
         says("detail-title", "Inception")
         press("play")
@@ -141,9 +141,9 @@ final class FilmDeckLiveTests: DeckCase {
         exercise("Inception", engine: "native")
         press("player-close")
         says("detail-title", "Inception")
-        // The account button lives on Home.
+        // The profile button sits on the main pages.
         back()
-        says("account", "Sign in")
+        says("profile", "signed out")
     }
 
     private func openFromSearch(_ title: String, id: String) {
@@ -204,10 +204,9 @@ final class FilmDeckLiveTests: DeckCase {
     // A live run can open the report form but never sends one.
     func testLiveRunNeverSendsAReport() {
         launch(live: true)
-        press("settings")
-        shows(el("settings-account"), "Settings")
-        expandSheet("Settings")
-        press("settings-report")
+        openProfile()
+        expandSheet("Profile")
+        press("profile-report")
         says("report-subject", "FilmDeck for iPhone")
         press("report-submit")
         says("report-error", "Reports are turned off in this run.")

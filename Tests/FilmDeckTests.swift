@@ -524,6 +524,14 @@ final class FilmDeckTests: XCTestCase {
         XCTAssertNotNil(AccountWords.emailProblem("mara@example"))
     }
 
+    func testProfileMarkIsTheFirstLetterOrNumber() {
+        XCTAssertEqual(AccountWords.initial("mara"), "M")
+        XCTAssertEqual(AccountWords.initial("_zed.9"), "Z")
+        XCTAssertEqual(AccountWords.initial("7up"), "7")
+        XCTAssertEqual(AccountWords.initial("--"), "-")
+        XCTAssertEqual(AccountWords.initial(""), "")
+    }
+
     @MainActor
     func testSignOutAlwaysClearsThisPhoneAndKeepsGuestData() async throws {
         let (store, suite) = try storage()

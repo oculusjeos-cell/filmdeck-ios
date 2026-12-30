@@ -1,6 +1,7 @@
 import XCTest
 
-// The three looks, the glass sheets and tab bar, and Report a problem.
+// The three looks, the profile button and its sheet, the glass tab bar, and
+// Report a problem.
 // Everything here runs on test data. No report leaves the simulator.
 final class FilmDeckLookTests: DeckCase {
 
@@ -36,23 +37,22 @@ final class FilmDeckLookTests: DeckCase {
         shows(el("poster-tt1160419"), "Search result")
         shot(look + " Search")
 
-        press("account")
-        says("auth-heading", "Your films, on every device")
-        shot(look + " Account")
-        press("panel-done")
-        leaves(el("auth-heading"), "Account sheet")
-
-        press("settings")
-        shows(el("settings-account"), "Settings")
+        onlyProfileButton("Search")
+        openProfile()
         XCTAssertTrue(wait(4) { self.el("theme-" + id).isSelected }, look + " is not marked as the current look.")
-        shot(look + " Settings")
-        expandSheet("Settings")
-        press("settings-report")
+        Thread.sleep(forTimeInterval: 0.8)
+        shot(look + " Profile")
+        expandSheet("Profile")
+        press("profile-report")
         says("report-subject", "FilmDeck for iPhone")
         shot(look + " Report")
         back()
-        press("panel-done")
-        leaves(el("settings-account"), "Settings sheet")
+        press("profile-account")
+        says("auth-heading", "Your films, on every device")
+        Thread.sleep(forTimeInterval: 0.8)
+        shot(look + " Account")
+        press("profile-done")
+        leaves(el("auth-heading"), "Profile sheet")
 
         // Video stays on black with light controls in every look.
         tab("Home")
@@ -147,50 +147,59 @@ final class FilmDeckLookTests: DeckCase {
     func testSheetsOpenCompactGrowAndDragAway() {
         launch()
         let screen = app.windows.firstMatch.frame.height
-        press("settings")
-        shows(el("settings-account"), "Settings")
-        let bar = app.navigationBars["Settings"].firstMatch
-        shows(bar, "Settings title bar")
+        openProfile()
+        let bar = app.navigationBars["Profile"].firstMatch
+        shows(bar, "Profile title bar")
         let compact = bar.frame.minY
-        XCTAssertGreaterThan(compact, screen * 0.3, "Settings did not open at its compact size.")
-        shot("Settings compact")
-        expandSheet("Settings")
-        XCTAssertTrue(wait(4) { bar.frame.minY < compact - 100 }, "Settings did not grow to its tall size.")
-        shot("Settings tall")
-        dragSheetAway("Settings")
-        leaves(el("settings-account"), "Settings after dragging it down")
-        shot("Home after dragging Settings away")
+        XCTAssertGreaterThan(compact, screen * 0.3, "Profile did not open at its compact size.")
+        shot("Profile compact")
+        expandSheet("Profile")
+        XCTAssertTrue(wait(4) { bar.frame.minY < compact - 100 }, "Profile did not grow to its tall size.")
+        shot("Profile tall")
+        dragSheetAway("Profile")
+        leaves(el("profile-account"), "Profile after dragging it down")
+        shot("Home after dragging Profile away")
 
         // Quick opens and closes leave nothing stuck on screen.
-        press("settings")
-        press("panel-done")
-        leaves(el("settings-account"), "Settings")
-        press("account")
+        openProfile()
+        press("profile-done")
+        leaves(el("profile-account"), "Profile")
+        openProfile()
+        press("profile-account")
         says("auth-heading", "Your films, on every device")
         let tall = app.navigationBars["Account"].firstMatch
         shows(tall, "Account title bar")
-        XCTAssertLessThan(tall.frame.minY, screen * 0.25, "Account did not open tall for typing.")
-        press("panel-done")
+        XCTAssertTrue(wait(4) { tall.frame.minY < screen * 0.25 }, "Account did not open tall for typing.")
+        shot("Account tall")
+        press("profile-done")
         leaves(el("auth-heading"), "Account")
-        press("settings")
-        shows(el("settings-account"), "Settings again")
-        press("panel-done")
-        leaves(el("settings-account"), "Settings")
+        // Each opening starts compact again, whatever the last one grew to.
+        openProfile()
+        XCTAssertTrue(wait(4) { bar.exists && bar.frame.minY > screen * 0.3 }, "Profile did not open compact the next time.")
+        press("profile-done")
+        leaves(el("profile-account"), "Profile")
         shows(el("feature-tt1375666"), "Home")
         XCTAssertEqual(app.webViews.count, 0, "A web page is showing.")
     }
 
     func testPlainTransitionsWhenMotionIsReduced() {
         launch(["--reduce-motion"])
-        press("settings")
-        shows(el("settings-account"), "Settings")
-        shot("Reduced motion Settings")
-        press("panel-done")
-        leaves(el("settings-account"), "Settings")
-        press("account")
+        onlyProfileButton("Home")
+        let button = el("profile")
+        let rest = button.frame
+        openProfile()
+        shot("Reduced motion Profile")
+        press("profile-done")
+        leaves(el("profile-account"), "Profile")
+        resting(button, at: rest, after: "Done with motion reduced")
+        openProfile()
+        dragSheetAway("Profile")
+        leaves(el("profile-account"), "Profile after dragging it down")
+        resting(button, at: rest, after: "a drag with motion reduced")
+        openAccount()
         says("auth-heading", "Your films, on every device")
         shot("Reduced motion Account")
-        press("panel-done")
+        press("profile-done")
         leaves(el("auth-heading"), "Account")
         press("feature-play")
         says("player-state", "simulated playing")
@@ -202,6 +211,86 @@ final class FilmDeckLookTests: DeckCase {
         leaves(el("report-subject"), "Report sheet")
         press("player-close")
         shows(el("feature-tt1375666"), "Home after the player")
+    }
+
+    // MARK: Profile
+
+    // Once its sheet is gone the button is back where it was and can be pressed.
+    private func resting(_ button: XCUIElement, at place: CGRect, after way: String,
+                         file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(wait(5) { button.exists && button.isHittable },
+                      "The profile button is out of reach after \(way).", file: file, line: line)
+        let now = button.frame
+        note("Profile button after " + way, "\(now), was \(place)")
+        XCTAssertTrue(abs(now.midX - place.midX) < 1 && abs(now.midY - place.midY) < 1 && abs(now.width - place.width) < 1,
+                      "The profile button moved after \(way): \(now), was \(place).", file: file, line: line)
+    }
+
+    // One short run for the eye: Profile grows out of its button, Done sends
+    // it back into the button, and so does a drag down. Nothing else happens.
+    func testProfileShrinksBackIntoItsButton() {
+        launch()
+        onlyProfileButton("Home")
+        let button = el("profile")
+        let rest = button.frame
+        shot("Profile button at rest")
+
+        button.tap()
+        shot("Profile growing out of its button")
+        shows(el("profile-account"), "Profile")
+        Thread.sleep(forTimeInterval: 1)
+        shot("Profile open")
+        press("profile-done")
+        shot("Profile shrinking after Done")
+        leaves(el("profile-account"), "Profile after Done")
+        resting(button, at: rest, after: "Done")
+        Thread.sleep(forTimeInterval: 0.6)
+        shot("Profile closed by Done")
+
+        button.tap()
+        shows(el("profile-account"), "Profile the second time")
+        Thread.sleep(forTimeInterval: 1)
+        dragSheetAway("Profile")
+        leaves(el("profile-account"), "Profile after the drag")
+        resting(button, at: rest, after: "the drag")
+        Thread.sleep(forTimeInterval: 0.6)
+        shot("Profile closed by the drag")
+    }
+
+    // Every tab has the one button. Its sheet shows who is using the app and
+    // closes back by Done on one tab and by a drag on the next.
+    private func profileOnEveryTab(_ who: String, label: String, row: String) {
+        for (step, name) in (Self.tabNames + ["Home"]).enumerated() {
+            tab(name)
+            onlyProfileButton(name)
+            says("profile", label)
+            let button = el("profile")
+            let rest = button.frame
+            button.tap()
+            shows(el("profile-account"), "Profile on " + name)
+            says("profile-account", row)
+            XCTAssertEqual(app.navigationBars["Profile"].count, 1, "Profile is not the one sheet on \(name).")
+            XCTAssertEqual(app.webViews.count, 0, "Profile shows a web page on \(name).")
+            Thread.sleep(forTimeInterval: 0.8)
+            shot("\(who) Profile on \(name), step \(step + 1)")
+            let way = step % 2 == 0 ? "Done" : "a drag"
+            if step % 2 == 0 { press("profile-done") } else { dragSheetAway("Profile") }
+            leaves(el("profile-account"), "Profile on \(name) after \(way)")
+            resting(button, at: rest, after: "\(way) on \(name)")
+            Thread.sleep(forTimeInterval: 0.6)
+            shot("\(who) \(name) after \(way), step \(step + 1)")
+        }
+    }
+
+    func testOneProfileButtonOnEveryTabAsGuest() {
+        launch()
+        profileOnEveryTab("Guest", label: "Profile, signed out", row: "Sign in")
+    }
+
+    func testOneProfileButtonOnEveryTabSignedIn() {
+        launch(["--signed-in"])
+        says("profile", "Profile, mara")
+        profileOnEveryTab("Signed in", label: "Profile, mara", row: "Account, mara")
     }
 
     // MARK: Report a problem
@@ -307,12 +396,11 @@ final class FilmDeckLookTests: DeckCase {
         shows(el("detail-report"), "Details after the report")
     }
 
-    func testSettingsReportIsAboutTheApp() {
+    func testProfileReportIsAboutTheApp() {
         launch()
-        press("settings")
-        shows(el("settings-account"), "Settings")
-        expandSheet("Settings")
-        press("settings-report")
+        openProfile()
+        expandSheet("Profile")
+        press("profile-report")
         says("report-subject", "FilmDeck for iPhone")
         shows(saying("Account or sync"), "App reasons")
         press("report-reason-3")
@@ -325,17 +413,16 @@ final class FilmDeckLookTests: DeckCase {
         says("report-receipt", "fixture00001")
         shot("App report sent")
         press("report-done")
-        shows(el("settings-account"), "Settings after the report")
-        press("panel-done")
-        leaves(el("settings-account"), "Settings sheet")
+        shows(el("profile-account"), "Profile after the report")
+        press("profile-done")
+        leaves(el("profile-account"), "Profile sheet")
     }
 
     func testOfflineReportSaysSoAndKeepsWords() {
         launch(["--offline"])
-        press("settings")
-        shows(el("settings-account"), "Settings")
-        expandSheet("Settings")
-        press("settings-report")
+        openProfile()
+        expandSheet("Profile")
+        press("profile-report")
         type("Nothing loads", into: "report-notes")
         hideKeyboard()
         press("report-submit")
