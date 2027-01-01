@@ -41,6 +41,8 @@ final class Deck {
     enum Mode { case normal, fixture, live }
 
     let mode: Mode
+    // Hides a title's sheet while its player covers it whole.
+    let veil = SheetVeil()
     let catalog: Catalog
     let titles: [String: Film]
     // The tab each built-in title belongs to.
@@ -329,6 +331,9 @@ struct ContentView: View {
 struct PlayerCover: ViewModifier {
     @Environment(Deck.self) private var deck
     @Binding var destination: Destination?
+    // Set for the player of a title's sheet, which tells the sheet when it
+    // has arrived and when it starts to leave.
+    var veil: SheetVeil?
 
     func body(content: Content) -> some View {
         content.fullScreenCover(item: $destination, onDismiss: { Task { await deck.library.refreshLibrary() } }) { destination in
@@ -342,6 +347,7 @@ struct PlayerCover: ViewModifier {
             .environment(\.theme, .midnight)
             .environment(\.colorScheme, .dark)
             .tint(Palette.onArt)
+            .background { if let veil { PlayerArrival(veil: veil) } }
             .modifier(Zoom(origin: deck.origin))
         }
     }

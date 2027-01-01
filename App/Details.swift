@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // A title's page is one tall sheet, like Profile. It grows out of the card
 // that was tapped and closes back into that card. Another title, a person's
@@ -28,7 +29,13 @@ struct DetailSheet: View {
         .overlay(alignment: .bottom) { NoticeBar().padding(.bottom, 12) }
         // The player covers the sheet whole, so the sheet is out of reach under it.
         .accessibilityHidden(deck.inner != nil)
-        .modifier(PlayerCover(destination: $state.inner))
+        .background(VeilMark(deck: deck))
+        .modifier(PlayerCover(destination: $state.inner, veil: deck.veil))
+        // Whether the player is over the sheet is read from the deck each
+        // time, so none of these can undo the cover while it is still there.
+        .onChange(of: deck.inner != nil) { _, _ in deck.veil.refresh() }
+        .onAppear { deck.veil.refresh() }
+        .onDisappear { deck.veil.refresh() }
         .environment(\.openTitle, { item, origin in path.append(Step(item: item, origin: origin)) })
         .environment(\.shut, { dismiss() })
         .environment(\.theme, deck.theme)
@@ -45,50 +52,173 @@ struct DetailSheet: View {
 struct SheetClose: ViewModifier {
     @Environment(Deck.self) private var deck
     @Environment(\.shut) private var shut
-    // True once the sheet's player has finished rising over the sheet.
-    @State private var sealed = false
 
     func body(content: Content) -> some View {
-        let under = deck.inner != nil
-        // Under the sheet's player the page is one silent element: its title,
-        // rows and buttons are not there to be found or pressed.
-        let parts: AccessibilityChildBehavior = under ? .ignore : .contain
-        content
-            .accessibilityElement(children: parts)
-            .accessibilityHidden(under)
-            .toolbar {
-                if let shut {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        // The bar is not part of the page, so its button is
-                        // taken out itself: once the player covers the sheet
-                        // only the picture of the cross is left in the bar,
-                        // and the button is back the moment the player goes.
-                        if sealed && under {
-                            cross.accessibilityHidden(true)
-                        } else {
-                            Button { shut() } label: { cross }
-                                .accessibilityLabel("Close")
-                                .accessibilityHidden(under)
-                                .accessibilityIdentifier("detail-close")
-                        }
+        // Under the sheet's player, the page and its close button are out of reach.
+        content.accessibilityHidden(deck.inner != nil).toolbar {
+            if let shut {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { shut() } label: {
+                        Image(systemName: "xmark")
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
+                    .accessibilityLabel("Close")
+                    .accessibilityHidden(deck.inner != nil)
+                    .accessibilityIdentifier("detail-close")
                 }
             }
-            .task(id: under) {
-                guard under else {
-                    sealed = false
-                    return
-                }
-                // The swap waits until the player hides the bar, so it is never seen.
-                try? await Task.sleep(for: .milliseconds(700))
-                if !Task.isCancelled { sealed = true }
-            }
+        }
+    }
+}
+
+// While its player covers a title's sheet whole, the sheet is hidden in the
+// screen's own view tree. A hidden view is in nobody's reach: not VoiceOver's,
+// not a switch's, not a keyboard's, and nothing on it can be found or
+// pressed. It stays where it is, so the page, its place in the scroll and
+// what it loaded are all as they were when the player goes.
+//
+// The sheet is hidden only between the moment the player has finished
+// arriving and the moment it starts to leave, as the system reports them. A
+// player being dragged away has the sheet back under it from the first
+// movement, and one that is let go again hides it once more.
+//
+// Nothing here is remembered that can be asked: whether a player is over the
+// sheet is read from the deck every time, and the view to hide is found
+// again every time. Anything that cannot be confirmed shows the sheet.
+@MainActor
+final class SheetVeil {
+    weak var deck: Deck?
+    // A view inside the sheet, and one inside its player.
+    weak var sheet: UIView?
+    weak var player: UIView?
+    private weak var hidden: UIView?
+    // What the hidden view said about its own elements before it was hidden.
+    private var before = false
+    // The player has finished arriving and has not started to leave.
+    private var shown = false
+
+    private var covered: Bool { deck?.detail != nil && deck?.inner != nil }
+
+    func arrived(_ view: UIView) {
+        player = view
+        shown = true
+        refresh()
     }
 
-    private var cross: some View {
-        Image(systemName: "xmark")
-            .frame(width: 44, height: 44)
-            .contentShape(Rectangle())
+    func leaving() {
+        shown = false
+        refresh()
+    }
+
+    // Puts the screen in line with what is true now. Safe to call at any time.
+    func refresh() {
+        if !covered { shown = false }
+        let target = shown ? root() : nil
+        if let old = hidden, old !== target {
+            old.isHidden = false
+            old.accessibilityElementsHidden = before
+            hidden = nil
+        }
+        // A view something else has hidden is left to it.
+        guard let target, hidden == nil, !target.isHidden else { return }
+        before = target.accessibilityElementsHidden
+        target.isHidden = true
+        target.accessibilityElementsHidden = true
+        hidden = target
+    }
+
+    // The outermost view that is the sheet's alone: the highest view above
+    // the marker that a view controller owns and that does not hold the
+    // player. A view that holds both, and everything above it, is left alone.
+    // With the sheet or the player off the screen there is nothing to hide.
+    private func root() -> UIView? {
+        guard let sheet, let player, let window = sheet.window, player.window === window else { return nil }
+        var top: UIView?
+        var view: UIView? = sheet
+        while let current = view {
+            if player.isDescendant(of: current) { break }
+            if current.next is UIViewController { top = current }
+            view = current.superview
+        }
+        return top
+    }
+}
+
+// Marks where a title's sheet is in the screen's view tree.
+struct VeilMark: UIViewRepresentable {
+    let deck: Deck
+
+    func makeUIView(context: Context) -> Mark {
+        let view = Mark()
+        view.isUserInteractionEnabled = false
+        view.isAccessibilityElement = false
+        attach(view)
+        return view
+    }
+
+    func updateUIView(_ view: Mark, context: Context) {
+        attach(view)
+        deck.veil.refresh()
+    }
+
+    private func attach(_ view: Mark) {
+        deck.veil.deck = deck
+        deck.veil.sheet = view
+        view.veil = deck.veil
+    }
+
+    final class Mark: UIView {
+        weak var veil: SheetVeil?
+
+        // The sheet was taken off the screen or put back on it. Off the
+        // screen nothing stays hidden, and back on it the check is made again.
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            veil?.refresh()
+        }
+    }
+}
+
+// Sits in the sheet's player and passes on what the system says about it:
+// that it has finished arriving, and that it has started to leave, which the
+// system says at the first movement of a drag as well as at a press of Close.
+struct PlayerArrival: UIViewControllerRepresentable {
+    let veil: SheetVeil
+
+    func makeUIViewController(context: Context) -> Watcher {
+        let watcher = Watcher()
+        watcher.veil = veil
+        return watcher
+    }
+
+    func updateUIViewController(_ watcher: Watcher, context: Context) {
+        watcher.veil = veil
+    }
+
+    final class Watcher: UIViewController {
+        weak var veil: SheetVeil?
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            view.isUserInteractionEnabled = false
+            view.isAccessibilityElement = false
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            veil?.arrived(view)
+        }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            veil?.leaving()
+        }
+
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            veil?.leaving()
+        }
     }
 }
 
