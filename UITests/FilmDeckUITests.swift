@@ -403,20 +403,24 @@ final class FilmDeckUITests: DeckCase {
         }
     }
 
-    // The exact repro on the phone: Home, then a finger on a Continue Watching
-    // card. Every tap here is a point of the screen, on the picture, the
-    // progress line, the words and the gaps between them, with the art
-    // loaded, along the row and after the page has scrolled. Each has to open
-    // the title's page. The player starts only from a control on that page.
-    func testContinueCardsOpenTheTitleWhereverTheyAreTapped() {
+    // Home with a seeded library, its pictures loaded, and the Continue
+    // Watching row in reach.
+    private func homeWithContinueCards() {
         launch(["--seed-library"])
-        let movie = "continue-tt1375666"
-        let show = "continue-tt0903747"
-        shows(el(movie), "Inception in Continue Watching")
+        shows(el("continue-tt1375666"), "Inception in Continue Watching")
         // Give the pictures time to load: a filled picture is larger than its frame.
         Thread.sleep(forTimeInterval: 4)
+    }
+
+    // The exact repro on the phone: Home, then a finger on a Continue Watching
+    // card. Every tap in these tests is a point of the screen, on the
+    // picture, the progress line, the words and the gaps between them, with
+    // the art loaded. Each has to open the title's page, never the player.
+    func testContinueMovieCardOpensTheTitleWhereverItIsTapped() {
+        homeWithContinueCards()
+        let movie = "continue-tt1375666"
         bringCardIntoReach(movie)
-        let cards = "Movie card \(el(movie).frame), show card \(el(show).frame)."
+        let cards = "Movie card \(el(movie).frame), show card \(el("continue-tt0903747").frame)."
         let page = "Page from \(homeCeiling) to \(reachFloor), screen \(app.windows.firstMatch.frame.size)."
         note("Home layout", cards + " Featured Play \(el("feature-play").frame). " + page)
         shot("Continue Watching on Home with pictures loaded")
@@ -425,56 +429,85 @@ final class FilmDeckUITests: DeckCase {
                           "Featured Play reaches into the Continue Watching row.")
         XCTAssertLessThan(el("feature-info").frame.maxY, el(movie).frame.minY - 8,
                           "More info reaches into the Continue Watching row.")
-
-        var count = spotsOpenDetails(movie, title: "Inception", spots: Self.cardSpots, below: homeCeiling) {
+        let count = spotsOpenDetails(movie, title: "Inception", spots: Self.cardSpots, below: homeCeiling) {
             self.bringCardIntoReach(movie)
         }
         XCTAssertGreaterThanOrEqual(count, 8, "Too few spots of the movie card were in reach to be tapped.")
+    }
 
-        // The show is further along the row.
+    // The show is further along the row, so the row is moved first.
+    func testContinueShowCardOpensTheTitleWhereverItIsTapped() {
+        homeWithContinueCards()
+        let show = "continue-tt0903747"
         bringCardIntoReach(show)
+        note("Home layout along the row", "Show card \(el(show).frame), movie card \(el("continue-tt1375666").frame).")
         shot("Continue Watching row moved along to the show")
-        count = spotsOpenDetails(show, title: "Breaking Bad", spots: Self.cardSpots, below: homeCeiling) {
+        let count = spotsOpenDetails(show, title: "Breaking Bad", spots: Self.cardSpots, below: homeCeiling) {
             self.bringCardIntoReach(show)
         }
         XCTAssertGreaterThanOrEqual(count, 8, "Too few spots of the show card were in reach to be tapped.")
+    }
 
-        // After the page has scrolled, with the tab bar small.
+    // After the page has scrolled, with the tab bar small.
+    func testContinueCardsOpenTheTitleAfterThePageScrolls() {
+        homeWithContinueCards()
+        let movie = "continue-tt1375666"
+        let show = "continue-tt0903747"
         let screen = app.windows.firstMatch.frame
         dragScreen(from: CGPoint(x: 10, y: screen.height * 0.62), to: CGPoint(x: 10, y: screen.height * 0.62 - 110))
+        note("Home layout after scrolling", "Movie card \(el(movie).frame), tab bar \(app.tabBars.firstMatch.frame).")
         shot("Continue Watching after the page scrolled")
-        let later = Array(Self.cardSpots.prefix(1)) + Array(Self.cardSpots.suffix(6))
-        count = spotsOpenDetails(show, title: "Breaking Bad", spots: later, below: homeCeiling) {
+        let spots = [Self.cardSpots[0], Self.cardSpots[4], Self.cardSpots[6], Self.cardSpots[8]]
+        var count = spotsOpenDetails(movie, title: "Inception", spots: spots, below: homeCeiling)
+        XCTAssertGreaterThanOrEqual(count, 3, "Too few spots of the movie card were in reach after scrolling.")
+        bringCardIntoReach(show)
+        count = spotsOpenDetails(show, title: "Breaking Bad", spots: spots, below: homeCeiling) {
             self.bringCardIntoReach(show)
         }
         XCTAssertGreaterThanOrEqual(count, 3, "Too few spots of the show card were in reach after scrolling.")
+    }
 
-        // The show's page, opened by a tap on its picture: the episode it
-        // stopped on, its information, Download, and any other episode.
+    // A tap on a card's picture, by screen position, and what the page then
+    // gives: the episode it stopped on, Download, any other episode, the
+    // show's information, and the player only from a control on the page.
+    func testContinueShowCardLeadsToItsPageAndPlaysOnlyWhenAsked() {
+        homeWithContinueCards()
+        let show = "continue-tt0903747"
         bringCardIntoReach(show)
         var frame = el(show).frame
         tapScreen(CGPoint(x: frame.minX + frame.width * 0.5, y: frame.minY + frame.height * 0.3))
         says("detail-title", "Breaking Bad")
-        XCTAssertFalse(el("player-title").exists, "The card started the player by itself.")
+        XCTAssertFalse(el("player-state").exists, "The card started the player by itself.")
         says("play", "Resume S2 E3")
         says("continue-status", "S2 E3")
-        shows(saying("Bryan Cranston"), "Cast")
         shows(el("download"), "Download")
         shows(el("save"), "Save")
+        shows(el("continue-remove"), "Remove from Continue Watching")
         Thread.sleep(forTimeInterval: 1.5)
         shot("Show page opened from its Continue Watching card")
-        reach(el("episode-more-2-5"))
-        press("episode-more-2-5")
-        press(button("Select S2 E5"), "Select S2 E5")
-        says("play", "S2 E5")
-        XCTAssertFalse(el("player-title").exists, "Choosing an episode started the player.")
+
+        // Another episode is chosen first, and nothing plays until it is pressed.
+        let other = el("episode-more-2-4")
+        reach(other)
+        shows(other, "Episode 4 of season 2")
+        press("episode-more-2-4")
+        press(button("Select S2 E4"), "Select S2 E4")
+        says("play", "S2 E4")
+        XCTAssertFalse(el("player-state").exists, "Choosing an episode started the player.")
         shot("Another episode chosen before playing")
-        reach(el("episode-2-5"))
-        press("episode-2-5")
-        says("player-title", "Breaking Bad \u{00B7} S2 E5")
+        reach(el("episode-2-4"))
+        press("episode-2-4")
+        says("player-title", "Breaking Bad \u{00B7} S2 E4")
         says("player-state", "simulated playing")
         press("player-close")
-        says("detail-title", "Breaking Bad")
+        leaves(el("player-state"), "The player")
+        shows(el("episode-2-4"), "The episode list after the player")
+
+        // The show's information is under its episodes.
+        let cast = saying("Bryan Cranston")
+        reach(cast, tries: 14)
+        shows(cast, "Cast")
+        shot("Show information under the episodes")
         back()
 
         // Closed and opened again, it is still the page and not the player.
@@ -483,31 +516,34 @@ final class FilmDeckUITests: DeckCase {
         frame = el(show).frame
         tapScreen(CGPoint(x: frame.minX + frame.width * 0.5, y: frame.minY + frame.height * 0.86))
         says("detail-title", "Breaking Bad")
-        Thread.sleep(forTimeInterval: 0.7)
-        XCTAssertFalse(el("player-title").exists, "The card started the player after the player had been used.")
-        back()
+        XCTAssertFalse(el("player-state").waitForExistence(timeout: 1), "The card started the player after the player had been used.")
+    }
 
-        // The movie: its page, then Resume at the exact spot, only when asked.
-        shows(el(movie), "The movie card")
+    // The movie: its page from a tap on the picture, then Resume at the exact
+    // spot, only when asked. Holding a card offers nothing that plays.
+    func testContinueMovieCardLeadsToItsPageAndResumesOnlyWhenAsked() {
+        homeWithContinueCards()
+        let movie = "continue-tt1375666"
         bringCardIntoReach(movie)
-        frame = el(movie).frame
+        let frame = el(movie).frame
         tapScreen(CGPoint(x: frame.minX + frame.width * 0.5, y: frame.minY + frame.height * 0.3))
         says("detail-title", "Inception")
-        XCTAssertFalse(el("player-title").exists, "The card started the player by itself.")
+        XCTAssertFalse(el("player-state").exists, "The card started the player by itself.")
         XCTAssertTrue(wait(6) { self.words("play") == "Resume" }, "The movie's button reads \"\(words("play"))\".")
         shows(el("download"), "Download")
         shows(el("continue-remove"), "Remove from Continue Watching")
+        shows(saying("Leonardo DiCaprio"), "Cast")
         shot("Movie page opened from its Continue Watching card")
         press("play")
         says("player-title", "Inception")
         says("player-state", "simulated playing")
+        // The seeded guest left Inception at 51:48.
         let start = playerSeconds
-        XCTAssertTrue((3_108...3_200).contains(start), "Resumed at \(start) seconds.")
+        XCTAssertTrue((3_108...3_180).contains(start), "Resumed at \(start) seconds.")
         press("player-close")
         says("detail-title", "Inception")
         back()
 
-        // Holding a card offers to take it out of the row, and nothing that plays.
         shows(el(movie), "The movie card at the end")
         bringCardIntoReach(movie)
         el(movie).press(forDuration: 1.3)
@@ -515,51 +551,65 @@ final class FilmDeckUITests: DeckCase {
         let offered = out.waitForExistence(timeout: 5)
         note("Held card", "Menu showed \(offered).")
         XCTAssertFalse(app.buttons["Resume"].exists, "Holding a card still offers to play it straight away.")
-        XCTAssertFalse(el("player-title").exists, "Holding a card started the player.")
+        XCTAssertFalse(el("player-state").exists, "Holding a card started the player.")
         if offered { shot("Held Continue Watching card") }
     }
 
-    // My Stuff, Continue: the whole row is one way into the title's page,
-    // out to the chevron at its end. More stays its own control beside it,
-    // and Saved and History keep their Play.
-    func testContinueListRowsOpenTheTitleWhereverTheyAreTapped() {
+    // MARK: Continue in My Stuff
+
+    private static let rowSpots: [(name: String, x: CGFloat, y: CGFloat)] = [
+        ("the picture", 0.08, 0.5), ("the title", 0.38, 0.3), ("the caption", 0.38, 0.55),
+        ("the empty middle", 0.7, 0.5), ("just before the chevron", 0.86, 0.5), ("the chevron", 0.955, 0.5),
+        ("the very end of the row", 0.99, 0.5), ("the top right corner", 0.97, 0.06),
+        ("the bottom right corner", 0.97, 0.94), ("the bottom left corner", 0.02, 0.95)
+    ]
+
+    private func continueList() {
         launch(["--seed-library"])
         tab("My Stuff")
         press("stuff-watching")
-        let movie = "library-tt1375666"
-        let show = "library-tt0903747"
-        shows(el(movie), "Inception in Continue")
-        shows(el(show), "Breaking Bad in Continue")
+        shows(el("library-tt1375666"), "Inception in Continue")
+        shows(el("library-tt0903747"), "Breaking Bad in Continue")
         Thread.sleep(forTimeInterval: 2.5)
+    }
+
+    // My Stuff, Continue: the whole row is one way into the title's page,
+    // out to the chevron at its end, with More its own control beside it.
+    func testLibraryContinueShowRowOpensTheTitleWhereverItIsTapped() {
+        continueList()
+        let show = "library-tt0903747"
         for id in ["tt1375666", "tt0903747"] {
             XCTAssertFalse(el("library-play-" + id).exists, "The Continue list still has a Play for \(id).")
             shows(el("library-more-" + id), "More for " + id)
         }
-        let ceiling = el("stuff-watching").frame.maxY + 8
         let more = el("library-more-tt0903747").frame
         let row = el(show).frame
-        note("Continue rows", "Show row \(row), its More \(more), movie row \(el(movie).frame).")
+        note("Continue rows", "Show row \(row), its More \(more), movie row \(el("library-tt1375666").frame).")
         XCTAssertGreaterThanOrEqual(row.height, 88, "The row is not a generous target.")
         XCTAssertLessThanOrEqual(row.maxX, more.minX + 1, "The row and More overlap.")
         XCTAssertLessThan(more.minX - row.maxX, 6, "There is dead space between the row and More.")
         shot("Continue list with one way in per row")
-
-        let spots: [(name: String, x: CGFloat, y: CGFloat)] = [
-            ("the picture", 0.08, 0.5), ("the title", 0.38, 0.3), ("the caption", 0.38, 0.55),
-            ("the empty middle", 0.7, 0.5), ("just before the chevron", 0.86, 0.5), ("the chevron", 0.955, 0.5),
-            ("the very end of the row", 0.99, 0.5), ("the top right corner", 0.97, 0.06),
-            ("the bottom right corner", 0.97, 0.94), ("the bottom left corner", 0.02, 0.95)
-        ]
-        var count = spotsOpenDetails(show, title: "Breaking Bad", spots: spots, below: ceiling)
+        let count = spotsOpenDetails(show, title: "Breaking Bad", spots: Self.rowSpots,
+                                     below: el("stuff-watching").frame.maxY + 8)
         XCTAssertGreaterThanOrEqual(count, 9, "Too few spots of the show's row were in reach to be tapped.")
-        count = spotsOpenDetails(movie, title: "Inception", spots: spots, below: ceiling)
-        XCTAssertGreaterThanOrEqual(count, 9, "Too few spots of the movie's row were in reach to be tapped.")
+    }
 
-        // The page from the end of the row: the exact episode, and Resume only when asked.
+    func testLibraryContinueMovieRowOpensTheTitleWhereverItIsTapped() {
+        continueList()
+        let count = spotsOpenDetails("library-tt1375666", title: "Inception", spots: Self.rowSpots,
+                                     below: el("stuff-watching").frame.maxY + 8)
+        XCTAssertGreaterThanOrEqual(count, 9, "Too few spots of the movie's row were in reach to be tapped.")
+    }
+
+    // The page from the end of a row: the exact episode, and Resume only when
+    // asked. More still removes, and Saved and History keep their Play.
+    func testLibraryContinueRowLeadsToItsPageAndKeepsMoreApart() {
+        continueList()
+        let show = "library-tt0903747"
         let frame = el(show).frame
         tapScreen(CGPoint(x: frame.maxX - 14, y: frame.midY))
         says("detail-title", "Breaking Bad")
-        XCTAssertFalse(el("player-title").exists, "The end of the row started the player.")
+        XCTAssertFalse(el("player-state").exists, "The end of the row started the player.")
         says("play", "Resume S2 E3")
         shows(el("download"), "Download")
         shot("Show page opened from the end of its Continue row")

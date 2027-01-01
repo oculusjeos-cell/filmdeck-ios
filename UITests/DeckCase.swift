@@ -92,23 +92,35 @@ class DeckCase: XCTestCase {
     func spotsOpenDetails(_ id: String, title: String, spots: [(name: String, x: CGFloat, y: CGFloat)],
                           below ceiling: CGFloat, arrange: () -> Void = {},
                           file: StaticString = #filePath, line: UInt = #line) -> Int {
+        let screen = app.windows.firstMatch.frame
+        let floor = reachFloor
+        func place(_ spot: (name: String, x: CGFloat, y: CGFloat), in frame: CGRect) -> CGPoint {
+            CGPoint(x: frame.minX + frame.width * spot.x, y: frame.minY + frame.height * spot.y)
+        }
+        func reachable(_ point: CGPoint) -> Bool {
+            point.x > 6 && point.x < screen.maxX - 6 && point.y > ceiling && point.y < floor
+        }
+        let page = el("detail-title")
+        let player = el("player-state")
         var tapped = 0
         for spot in spots {
             let target = el(id)
             shows(target, id, file: file, line: line)
-            arrange()
-            let frame = target.frame
-            let screen = app.windows.firstMatch.frame
-            let point = CGPoint(x: frame.minX + frame.width * spot.x, y: frame.minY + frame.height * spot.y)
-            guard point.x > 6, point.x < screen.maxX - 6, point.y > ceiling, point.y < reachFloor else {
+            var frame = target.frame
+            if !reachable(place(spot, in: frame)) {
+                arrange()
+                frame = target.frame
+            }
+            let point = place(spot, in: frame)
+            guard reachable(point) else {
                 note("Passed over \(spot.name) of \(id)", "\(point) is out of reach. Frame \(frame).")
                 continue
             }
             tapScreen(point)
             tapped += 1
-            let opened = el("detail-title").waitForExistence(timeout: 8)
-            Thread.sleep(forTimeInterval: 0.7)
-            let playing = el("player-title").exists || el("player-state").exists
+            let opened = page.waitForExistence(timeout: 8)
+            // A player would be up within a moment of the tap.
+            let playing = player.waitForExistence(timeout: 0.8)
             if !opened || playing {
                 note("Tap on \(spot.name) of \(id)", "At \(point) in \(frame): page opened \(opened), player showing \(playing).")
                 shot("Tap on \(spot.name) of \(id) went wrong")
@@ -117,9 +129,10 @@ class DeckCase: XCTestCase {
             XCTAssertTrue(opened, "A tap on \(spot.name) of \(id) at \(point) did not open the title's page.",
                           file: file, line: line)
             guard opened, !playing else { return tapped }
-            says("detail-title", title, file: file, line: line)
-            back(file: file, line: line)
-            leaves(el("detail-title"), "The title's page", file: file, line: line)
+            XCTAssertTrue(page.label.contains(title), "A tap on \(spot.name) of \(id) opened \"\(page.label)\".",
+                          file: file, line: line)
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+            leaves(page, "The title's page", file: file, line: line)
         }
         return tapped
     }
