@@ -575,9 +575,32 @@ class DeckCase: XCTestCase {
     // Profile, then its first row: the sign-in form for a guest, the account otherwise.
     func openAccount(file: StaticString = #filePath, line: UInt = #line) {
         openProfile(file: file, line: line)
+        // Profile is still rising when its rows first exist, and a press on a
+        // row that is moving can land on nothing. The press waits for the row
+        // to hold still, and is made once more if Profile is still the page
+        // on top a few seconds later.
+        let row = el("profile-account")
+        holdsStill(row)
         press("profile-account", file: file, line: line)
+        let opened = { self.el("account-name").exists || self.el("auth-heading").exists || !row.isHittable }
+        if !wait(4, until: opened) {
+            note("Account row", "pressed a second time")
+            row.tap()
+            _ = wait(4, until: opened)
+        }
         // The page slides in before its fields can be used.
         Thread.sleep(forTimeInterval: 0.6)
+    }
+
+    // Waits until an element is in reach and has stopped moving.
+    func holdsStill(_ element: XCUIElement, within seconds: TimeInterval = 3) {
+        var last = CGRect.null
+        _ = wait(seconds) {
+            guard element.exists, element.isHittable else { return false }
+            let now = element.frame
+            defer { last = now }
+            return now == last
+        }
     }
 
     func signIn(_ name: String = "mara", password: String = "fixture") {

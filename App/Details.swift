@@ -45,23 +45,50 @@ struct DetailSheet: View {
 struct SheetClose: ViewModifier {
     @Environment(Deck.self) private var deck
     @Environment(\.shut) private var shut
+    // True once the sheet's player has finished rising over the sheet.
+    @State private var sealed = false
 
     func body(content: Content) -> some View {
-        // Under the sheet's player, the page and its close button are out of reach.
-        content.accessibilityHidden(deck.inner != nil).toolbar {
-            if let shut {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { shut() } label: {
-                        Image(systemName: "xmark")
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
+        let under = deck.inner != nil
+        // Under the sheet's player the page is one silent element: its title,
+        // rows and buttons are not there to be found or pressed.
+        let parts: AccessibilityChildBehavior = under ? .ignore : .contain
+        content
+            .accessibilityElement(children: parts)
+            .accessibilityHidden(under)
+            .toolbar {
+                if let shut {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        // The bar is not part of the page, so its button is
+                        // taken out itself: once the player covers the sheet
+                        // only the picture of the cross is left in the bar,
+                        // and the button is back the moment the player goes.
+                        if sealed && under {
+                            cross.accessibilityHidden(true)
+                        } else {
+                            Button { shut() } label: { cross }
+                                .accessibilityLabel("Close")
+                                .accessibilityHidden(under)
+                                .accessibilityIdentifier("detail-close")
+                        }
                     }
-                    .accessibilityLabel("Close")
-                    .accessibilityHidden(deck.inner != nil)
-                    .accessibilityIdentifier("detail-close")
                 }
             }
-        }
+            .task(id: under) {
+                guard under else {
+                    sealed = false
+                    return
+                }
+                // The swap waits until the player hides the bar, so it is never seen.
+                try? await Task.sleep(for: .milliseconds(700))
+                if !Task.isCancelled { sealed = true }
+            }
+    }
+
+    private var cross: some View {
+        Image(systemName: "xmark")
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
     }
 }
 

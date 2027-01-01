@@ -577,8 +577,16 @@ final class FilmDeckBoardTests: DeckCase {
 
     func testEditionChoiceFollowsTheTitleOnlyWhereTheFileHasBoth() {
         launch(["--signed-in", "--audio-tracks"])
-        press("feature-play")
+        // One title, found by name and played from its own page each time.
+        // Home's feature moves on to another title once this one has been
+        // started, so pressing the feature twice plays two different titles.
+        tab("Search")
+        type("Inception", into: "search-field")
+        press("poster-tt1375666")
+        says("detail-title", "Inception")
+        press("play")
         says("player-state", "simulated playing")
+        says("player-title", "Inception")
         says("player-edition", "sub")
         let menu = el("player-audio")
         XCTAssertEqual(menu.value as? String, "Japanese")
@@ -589,9 +597,12 @@ final class FilmDeckBoardTests: DeckCase {
         says("player-edition", "dub")
         XCTAssertTrue(wait(6) { (menu.value as? String) == "English" }, "Dub did not switch to English sound.")
         press("player-close")
+        // Back on the title's page, and the same title is played again.
+        says("detail-title", "Inception")
         Thread.sleep(forTimeInterval: 1.5)
-        press("feature-play")
+        press("play")
         says("player-state", "simulated playing")
+        says("player-title", "Inception")
         says("player-edition", "dub")
         XCTAssertTrue(wait(6) { (self.el("player-audio").value as? String) == "English" },
                       "The title's edition was not used the next time.")

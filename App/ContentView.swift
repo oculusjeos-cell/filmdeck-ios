@@ -409,6 +409,11 @@ struct Covered: ViewModifier {
     }
 }
 
+extension Deck {
+    // True while a title's sheet or a player is over the main pages.
+    var covered: Bool { detail != nil || destination != nil || inner != nil }
+}
+
 // A text field is on its page only while the page is on top. Under a title's
 // sheet or a player the page shows the same words as plain text: a field that
 // is not there cannot take a tap, a keyboard or a focus from under a cover.
@@ -419,7 +424,7 @@ struct OnTop<Field: View>: View {
     @ViewBuilder let field: () -> Field
 
     var body: some View {
-        if deck.detail != nil || deck.destination != nil || deck.inner != nil {
+        if deck.covered {
             Text(text.isEmpty ? prompt : text)
                 .font(.deckBody)
                 .foregroundStyle(text.isEmpty ? Palette.mute : Palette.text)

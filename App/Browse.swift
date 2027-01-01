@@ -484,6 +484,13 @@ struct SearchView: View {
         .task { await deck.feeds.refreshPicks() }
     }
 
+    private var clearMark: some View {
+        Image(systemName: "xmark.circle.fill")
+            .foregroundStyle(Palette.mute)
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+    }
+
     private var field: some View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass").foregroundStyle(Palette.mute).accessibilityHidden(true)
@@ -498,15 +505,17 @@ struct SearchView: View {
                     .accessibilityIdentifier("search-field")
             }
             if !query.isEmpty {
-                Button { query = "" } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(Palette.mute)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
+                // Like the field, the cross is a control only while Search is
+                // on top. Under a title's sheet or a player it is its picture
+                // alone, so there is no button there to find or press.
+                if deck.covered {
+                    clearMark.accessibilityHidden(true)
+                } else {
+                    Button { query = "" } label: { clearMark }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear search")
+                        .accessibilityIdentifier("search-clear")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear search")
-                .accessibilityIdentifier("search-clear")
             }
         }
         .padding(.leading, 14)

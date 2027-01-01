@@ -263,14 +263,19 @@ struct LiveView: View {
                     .accessibilityIdentifier("live-search")
             }
             if !search.isEmpty {
-                Button { search = "" } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(Palette.mute)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
+                let mark = Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(Palette.mute)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+                // Under a player or a title's sheet the cross is its picture
+                // alone, like the field beside it.
+                if deck.covered {
+                    mark.accessibilityHidden(true)
+                } else {
+                    Button { search = "" } label: { mark }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear search")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear search")
             }
         }
         .padding(.leading, 14)
