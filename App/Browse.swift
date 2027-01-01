@@ -487,14 +487,16 @@ struct SearchView: View {
     private var field: some View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass").foregroundStyle(Palette.mute).accessibilityHidden(true)
-            TextField("Search", text: $query, prompt: Text("Movies, shows and anime").foregroundStyle(Palette.mute))
-                .font(.deckBody)
-                .foregroundStyle(Palette.text)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.search)
-                .focused($focused)
-                .accessibilityIdentifier("search-field")
+            OnTop(text: query, prompt: "Movies, shows and anime") {
+                TextField("Search", text: $query, prompt: Text("Movies, shows and anime").foregroundStyle(Palette.mute))
+                    .font(.deckBody)
+                    .foregroundStyle(Palette.text)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                    .focused($focused)
+                    .accessibilityIdentifier("search-field")
+            }
             if !query.isEmpty {
                 Button { query = "" } label: {
                     Image(systemName: "xmark.circle.fill")

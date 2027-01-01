@@ -42,7 +42,7 @@ class DeckCase: XCTestCase {
         // With no history the fixture chart opens on Inception. A library with
         // history gets its own picks, and a live or offline run opens on
         // whatever the page has, so those wait for the feature itself.
-        let own = ["--offline", "--seed-library", "--signed-in"]
+        let own = ["--offline", "--seed-library", "--signed-in", "--keep-session"]
         let known = !live && flags.allSatisfy { !own.contains($0) }
         XCTAssertTrue(el(known ? "feature-tt1375666" : "feature-play").waitForExistence(timeout: 30),
                       "Home did not appear.")
@@ -210,6 +210,16 @@ class DeckCase: XCTestCase {
         control.tap()
     }
 
+    // A choice in an open menu. A menu's rows settle for a moment before
+    // they take a press, and a swipe to look for one would close the menu.
+    func choose(_ item: XCUIElement, _ what: String, file: StaticString = #filePath, line: UInt = #line) {
+        shows(item, what, file: file, line: line)
+        _ = wait(4) { item.isHittable }
+        Thread.sleep(forTimeInterval: 0.3)
+        XCTAssertTrue(item.exists, "\(what) left the menu before it could be pressed.", file: file, line: line)
+        item.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+    }
+
     func press(_ control: XCUIElement, _ what: String, file: StaticString = #filePath, line: UInt = #line) {
         shows(control, what, file: file, line: line)
         if !control.isHittable { reach(control) }
@@ -352,7 +362,13 @@ class DeckCase: XCTestCase {
         note("Title sheet height from " + place, "Close at \(close.frame.minY) of \(screen) points.")
         if !full { shot("Title sheet not at full height from " + place) }
         XCTAssertTrue(full, "The title's sheet did not open at its full height from \(place).", file: file, line: line)
-        XCTAssertGreaterThanOrEqual(close.frame.height, 44, "Close is too small to press.", file: file, line: line)
+        // Close is the system's own bar button, which this iOS draws 36
+        // points tall. It has to be at least that and open to a press. One
+        // test also presses it at its edge.
+        note("Close size from " + place, "\(close.frame.width) by \(close.frame.height) points.")
+        XCTAssertTrue(close.isHittable, "Close cannot be pressed.", file: file, line: line)
+        XCTAssertGreaterThanOrEqual(close.frame.height, 36, "Close is smaller than a bar button.", file: file, line: line)
+        XCTAssertGreaterThanOrEqual(close.frame.width, 36, "Close is narrower than a bar button.", file: file, line: line)
     }
 
     // Drags a title's sheet off the bottom of the screen from its top edge.
@@ -390,6 +406,42 @@ class DeckCase: XCTestCase {
             return Int(part.dropFirst(name.count + 1)) ?? -1
         }
         return -1
+    }
+
+    // Every place a viewer could type, with what it is and where it sits. A
+    // player or a title's sheet has none of its own, so one showing is either
+    // a form from a web page or a field of the app's left reachable under it.
+    func typingPlaces() -> [String] {
+        let kinds: [(String, XCUIElementQuery)] = [("text field", app.textFields),
+                                                   ("secure field", app.secureTextFields),
+                                                   ("search field", app.searchFields)]
+        var found: [String] = []
+        for (kind, query) in kinds {
+            for field in query.allElementsBoundByIndex where field.exists {
+                found.append("\(kind) id \"\(field.identifier)\" label \"\(field.label)\" "
+                             + "prompt \"\(field.placeholderValue ?? "")\" at \(field.frame) "
+                             + (field.isHittable ? "can be tapped" : "cannot be tapped"))
+            }
+        }
+        return found
+    }
+
+    // Nothing to type into is showing: not the app's own fields, and no form
+    // inside a web page. What was found is logged with a picture either way.
+    func noTypingPlaces(_ place: String, file: StaticString = #filePath, line: UInt = #line) {
+        let found = typingPlaces()
+        let pages = app.webViews
+        let inPages = pages.textFields.count + pages.secureTextFields.count + pages.searchFields.count
+        note("Fields " + place, (found.isEmpty ? "none" : found.joined(separator: " | "))
+             + ". Web pages showing: \(pages.count), fields inside them: \(inPages), "
+             + "text areas: \(app.textViews.count), keyboards: \(app.keyboards.count).")
+        if !found.isEmpty || inPages > 0 { shot("A field is showing " + place) }
+        XCTAssertEqual(inPages, 0, "A web form is showing \(place).", file: file, line: line)
+        XCTAssertTrue(found.isEmpty, "A place to type is showing \(place): \(found.joined(separator: " | "))",
+                      file: file, line: line)
+        // A keyboard takes a moment to leave once its field has gone.
+        XCTAssertTrue(wait(4) { self.app.keyboards.count == 0 }, "A keyboard is showing \(place).",
+                      file: file, line: line)
     }
 
     func words(_ id: String) -> String {

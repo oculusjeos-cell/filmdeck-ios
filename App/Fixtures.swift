@@ -203,7 +203,19 @@ final class FixtureTransport: Transport, @unchecked Sendable {
        "home":{"short":"Frost"},"away":{"short":"Gale"}}
     ]}
     """#
-    private static let cookie = "__Host-filmdeck-session=fixture-session; Path=/; Secure; HttpOnly; SameSite=Lax"
+    // The session names its account, as the service's own does, so a launch
+    // that starts with a saved session is answered as that account.
+    // A session lasts until it is signed out or revoked, and its cookie is
+    // dated as far ahead as a browser allows. An older service ended each
+    // session thirty days after the sign-in.
+    private static func cookie(_ name: String, legacy: Bool) -> String {
+        "__Host-filmdeck-session=fixture-session.\(name); Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age="
+            + (legacy ? "2592000" : "34560000")
+    }
+    private static let forever: Double = 253_402_300_799_000
+    private static func person(_ name: String) -> [String: Any] {
+        ["id": name == "mara" ? "u_fixture" : "u_" + name, "username": name]
+    }
     private let lock = NSLock()
     private let films: [String: Film]
     private let catalog: Catalog
@@ -224,6 +236,14 @@ final class FixtureTransport: Transport, @unchecked Sendable {
         ("tt1375666", "Inception", 2010), ("tt0903747:2:3", "Breaking Bad", 2008), ("tt0816692", "Interstellar", 2014)
     ]
     private let expireSession: Bool
+    // The service no longer knows any session, as after its end date.
+    private let sessionExpired: Bool
+    // The account check fails on the service's side. No session has ended.
+    private let authTrouble: Bool
+    // A service from before sessions lasted: each ends thirty days after the sign-in.
+    private let legacy: Bool
+    // The account is signed in on as many devices as it can be.
+    private let sessionLimit: Bool
     private let reportDown: Bool
     private let newEpisode: Bool
     // The service says its charts are old.
@@ -268,6 +288,10 @@ final class FixtureTransport: Transport, @unchecked Sendable {
         driveOld = arguments.contains("--drive-old")
         driveSlow = arguments.contains("--drive-slow")
         expireSession = arguments.contains("--expire-session")
+        sessionExpired = arguments.contains("--session-expired")
+        legacy = arguments.contains("--legacy-session")
+        sessionLimit = arguments.contains("--session-limit")
+        authTrouble = arguments.contains("--auth-trouble")
         reportDown = arguments.contains("--report-down")
         feedsStale = arguments.contains("--feeds-stale")
         feedsCut = arguments.contains("--feeds-cut")
@@ -757,7 +781,13 @@ final class FixtureTransport: Transport, @unchecked Sendable {
         let path = url.path
         let method = request.httpMethod ?? "GET"
         let body = (request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? [:]
-        let signedIn = request.value(forHTTPHeaderField: "Cookie")?.contains("fixture-session") == true
+        let sent = request.value(forHTTPHeaderField: "Cookie") ?? ""
+        // The service has ended every session: each one is answered as unknown.
+        let signedIn = sent.contains("fixture-session") && !sessionExpired
+        if signedIn, let mark = sent.range(of: "fixture-session.") {
+            let name = String(sent[mark.upperBound...].prefix { $0.isLetter || $0.isNumber || $0 == "_" })
+            if !name.isEmpty, user["username"] as? String != name { user = Self.person(name) }
+        }
 
         func raw(_ status: Int, _ data: Data, headers: [String: String] = [:]) throws -> (Data, HTTPURLResponse) {
             var fields = headers
@@ -774,9 +804,17 @@ final class FixtureTransport: Transport, @unchecked Sendable {
                   headers: [String: String] = [:]) throws -> (Data, HTTPURLResponse) {
             try reply(status, ["ok": false, "error": ["code": code, "message": message]], headers: headers)
         }
+        // What the service says about a session, and the cookie it sends with it.
+        func terms() -> [String: Any] {
+            if legacy {
+                return ["ok": true, "user": user,
+                        "expiresAt": (Date().timeIntervalSince1970 * 1000).rounded() + 2_592_000_000]
+            }
+            return ["ok": true, "user": user, "expiresAt": Self.forever, "persistent": true]
+        }
         func session(_ status: Int = 200) throws -> (Data, HTTPURLResponse) {
-            try reply(status, ["ok": true, "user": user, "expiresAt": 1_900_000_000_000],
-                      headers: ["Set-Cookie": Self.cookie])
+            try reply(status, terms(),
+                      headers: ["Set-Cookie": Self.cookie(user["username"] as? String ?? "mara", legacy: legacy)])
         }
         func signIn() throws -> (Data, HTTPURLResponse) {
             try fail(401, "sign_in_required", "Sign in to continue.")
@@ -786,8 +824,11 @@ final class FixtureTransport: Transport, @unchecked Sendable {
         case ("GET", "/api/v1/status"):
             return try reply(200, ["ok": true, "accounts": ["available": !accountsDown, "emailDelivery": true]])
         case ("GET", "/api/v1/auth/me"):
+            if authTrouble { return try fail(503, "unavailable", "Accounts are unavailable right now.") }
             guard signedIn else { return try signIn() }
-            return try reply(200, ["ok": true, "user": user, "expiresAt": 1_900_000_000_000])
+            // A session that checks out is sent again with a later date. The older service sent none.
+            if legacy { return try reply(200, terms()) }
+            return try session()
         case ("POST", "/api/v1/auth/login"):
             let name = body["username"] as? String ?? ""
             if name.contains("limited") {
@@ -796,12 +837,17 @@ final class FixtureTransport: Transport, @unchecked Sendable {
             if name.isEmpty || (body["password"] as? String) == "wrong" {
                 return try fail(401, "invalid_login", "That username or password is not right.")
             }
-            user = ["id": "u_fixture", "username": name]
+            // The account is signed in on as many devices as it can be. Only
+            // a request that says so signs the oldest one out.
+            if sessionLimit, body["replaceOldest"] as? Bool != true {
+                return try fail(409, "session_limit", "This account is signed in on too many devices.")
+            }
+            user = Self.person(name)
             return try session()
         case ("POST", "/api/v1/auth/register"):
             let name = body["username"] as? String ?? ""
             if name == "taken" { return try fail(409, "account_exists", "That username is taken.") }
-            user = ["id": "u_fixture", "username": name]
+            user = Self.person(name)
             if let email = body["email"] as? String, !email.isEmpty { user["email"] = email }
             library = LibraryData()
             return try session(201)

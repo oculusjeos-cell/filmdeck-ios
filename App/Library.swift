@@ -285,7 +285,7 @@ final class Taken {
     var records: [(Int, Record)] = []
 }
 
-struct Account: Decodable, Equatable {
+struct Account: Codable, Equatable {
     let id: String
     let username: String
     var email: String?
@@ -425,7 +425,27 @@ enum DriveOutcome: Equatable {
     case failed(String)
 }
 
-private struct SessionResponse: Decodable { let user: Account }
+// What the service says after a sign-in or a session check. A session it
+// calls persistent lasts until it is signed out or revoked.
+private struct SessionResponse: Decodable {
+    let user: Account
+    var persistent: Bool?
+    // Milliseconds since 1970.
+    var expiresAt: Double?
+
+    private enum CodingKeys: String, CodingKey { case user, persistent, expiresAt }
+
+    init(from decoder: any Decoder) throws {
+        let box = try decoder.container(keyedBy: CodingKeys.self)
+        user = try box.decode(Account.self, forKey: .user)
+        persistent = try? box.decodeIfPresent(Bool.self, forKey: .persistent)
+        if let number = try? box.decodeIfPresent(Double.self, forKey: .expiresAt) {
+            expiresAt = number
+        } else if let text = try? box.decodeIfPresent(String.self, forKey: .expiresAt) {
+            expiresAt = Double(text)
+        }
+    }
+}
 private struct LibraryResponse: Decodable { let revision: Int; let library: LibraryData }
 private struct ImportList: Decodable { let imports: [DriveItem] }
 private struct Receipt: Decodable { var cancelled: Bool?; var acknowledged: Bool? }
@@ -464,6 +484,8 @@ final class Library {
     @ObservationIgnored private var writer: Task<Bool, Never>?
     @ObservationIgnored private var device: UUID?
     @ObservationIgnored private var checking = false
+    // The account came back from the saved session and the service has not confirmed it yet.
+    @ObservationIgnored private var unconfirmed = false
     // Told whenever the account on this phone changes, and before a sign-out
     // while the account can still be reached.
     @ObservationIgnored var onAccount: ((Account?) -> Void)?
@@ -928,29 +950,57 @@ final class Library {
         // A sign-in that finished meanwhile owns the account now.
         guard current == epoch else { return }
         guard held != nil else {
-            if account != nil { await leave() }
+            // A session that cannot be read yet, as before the first unlock,
+            // decides nothing: the account stays as it is until it can.
+            if api.jar.pending { return }
+            if account != nil {
+                // Its own end date passed.
+                await leave()
+                notice = Notice(text: "Your session ended. Sign in to sync again.", error: true)
+            }
             await fetchImports()
             return
         }
+        // The account the saved session belongs to shows at once, before the
+        // service has answered. Only the service's own word ends it: a slow
+        // or failed answer leaves it signed in.
+        if account == nil, let owner = api.jar.owner {
+            begin(owner)
+            unconfirmed = true
+        }
+        let shown = epoch
         do {
-            let session: SessionResponse = try await api.json(api.request("auth/me"))
-            guard current == epoch else { return }
+            let request = try await api.request("auth/me")
+            let (bytes, response) = try await api.send(request)
+            let session = try JSONDecoder().decode(SessionResponse.self, from: bytes)
+            // A sign-in, a sign-out or another account since the question was
+            // asked owns the session now, and this answer is not about it.
+            guard shown == epoch else { return }
+            if api.jar.owner.map({ $0.id == session.user.id }) ?? true {
+                // The service sends the same session again with a later date.
+                await api.jar.renew(response, sent: request.value(forHTTPHeaderField: "Cookie"))
+            }
+            await note(session)
             if account?.id == session.user.id {
                 account = session.user
-                await refreshLibrary()
-                await fetchImports()
+                if unconfirmed {
+                    await settle(session.user)
+                } else {
+                    await refreshLibrary()
+                    await fetchImports()
+                }
             } else {
                 await enter(session.user)
             }
         } catch let error as APIError where error.status == 401 {
-            guard current == epoch else { return }
+            guard shown == epoch else { return }
             let signedIn = account != nil
             await leave()
             if signedIn { notice = Notice(text: "Your session ended. Sign in to sync again.", error: true) }
             await fetchImports()
         } catch {
-            // A network failure never blocks the guest library.
-            if current == epoch, account != nil, !Task.isCancelled {
+            // A network failure never blocks the guest library, and never signs anyone out.
+            if shown == epoch, account != nil, !Task.isCancelled {
                 notice = Notice(text: "Sync unavailable. Pull down to retry.", error: true)
             }
         }
@@ -980,15 +1030,25 @@ final class Library {
         }
     }
 
-    func signIn(username: String, password: String) async throws {
-        try await authenticate("auth/login", fields: ["username": Self.trimmed(username), "password": password])
+    // When the account is already signed in on as many devices as it can be,
+    // the service refuses and signs nothing out. Only a viewer who then says
+    // so signs in by signing out the device that has been signed in longest.
+    func signIn(username: String, password: String, replaceOldest: Bool = false) async throws {
+        struct Entry: Encodable {
+            let username: String
+            let password: String
+            var replaceOldest: Bool?
+        }
+        let entry = Entry(username: Self.trimmed(username), password: password,
+                          replaceOldest: replaceOldest ? true : nil)
+        try await authenticate("auth/login", body: JSONEncoder().encode(entry))
     }
 
     func register(username: String, password: String, email: String) async throws {
         var fields = ["username": Self.trimmed(username), "password": password]
         let address = Self.trimmed(email)
         if !address.isEmpty { fields["email"] = address }
-        try await authenticate("auth/register", fields: fields)
+        try await authenticate("auth/register", body: JSONEncoder().encode(fields))
     }
 
     // The service answers the same way whether or not the account exists.
@@ -1020,6 +1080,7 @@ final class Library {
             let answer: SessionResponse = try await api.json(request)
             guard current == epoch else { return }
             self.account = answer.user
+            await note(answer)
         } catch let error as APIError where error.sessionEnded {
             if current == epoch { await sessionEnded(error) }
             throw error
@@ -1039,6 +1100,7 @@ final class Library {
             let session = try JSONDecoder().decode(SessionResponse.self, from: bytes)
             guard current == epoch else { return }
             await api.jar.accept(response)
+            await note(session)
             self.account = session.user
             revision = nil
         } catch let error as APIError where error.sessionEnded {
@@ -1072,8 +1134,7 @@ final class Library {
         text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func authenticate(_ path: String, fields: [String: String]) async throws {
-        let body = try JSONEncoder().encode(fields)
+    private func authenticate(_ path: String, body: Data) async throws {
         let request = try await api.request(path, method: "POST", body: body)
         let (bytes, response) = try await api.send(request, accept: [200, 201])
         let session = try JSONDecoder().decode(SessionResponse.self, from: bytes)
@@ -1081,12 +1142,23 @@ final class Library {
         guard await api.jar.header() != nil else {
             throw APIError(status: 0, code: "no_session", message: "Sign in did not finish. Try again.")
         }
+        await note(session)
         await enter(session.user)
     }
 
+    // Tells the jar what the service said about the session it just answered for.
+    private func note(_ session: SessionResponse) async {
+        await api.jar.note(owner: session.user, persistent: session.persistent, expiresAt: session.expiresAt)
+    }
+
     private func enter(_ user: Account) async {
+        begin(user)
+        await settle(user)
+    }
+
+    // The account is on this phone: everything shown belongs to it from now.
+    private func begin(_ user: Account) {
         epoch += 1
-        let current = epoch
         account = user
         onAccount?(user)
         revision = nil
@@ -1097,6 +1169,14 @@ final class Library {
         undo = nil
         notice = nil
         guestOffer = false
+        unconfirmed = false
+    }
+
+    // What follows once the service has the account: its library, its Drive
+    // list, and the offer to bring the guest library in.
+    private func settle(_ user: Account) async {
+        let current = epoch
+        unconfirmed = false
         await refreshLibrary()
         guard current == epoch else { return }
         await linkImports()
@@ -1113,6 +1193,7 @@ final class Library {
         // Which shows were asked about is the account's, and leaves with it.
         if let account { defaults?.removeObject(forKey: checksKey(account.id)) }
         account = nil
+        unconfirmed = false
         onAccount?(nil)
         revision = nil
         data = guest

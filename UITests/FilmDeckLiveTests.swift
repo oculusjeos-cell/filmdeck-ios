@@ -70,7 +70,12 @@ final class FilmDeckLiveTests: DeckCase {
     // forward, sound, landscape and close. No page from the site may show.
     private func exercise(_ name: String, engine: String) {
         XCTAssertEqual(app.links.count, 0, "A web link is showing in the player.")
+        // Named field by field first, so a failure says whether it is the
+        // app's own or a page's, then counted as before.
+        noTypingPlaces("in the player for " + name)
         XCTAssertEqual(app.textFields.count, 0, "A web form is showing in the player.")
+        XCTAssertEqual(app.secureTextFields.count, 0, "A password field is showing in the player.")
+        XCTAssertEqual(app.searchFields.count, 0, "A search field is showing in the player.")
         checkPicture(name, engine: engine, when: "upright")
         let first = playerSeconds
         let moving = wait(30) { self.playerSeconds > first + 1 }

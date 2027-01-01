@@ -94,7 +94,31 @@ final class Deck {
         if chosen == .fixture { transport = FixtureTransport(arguments: arguments, catalog: loaded) }
         #endif
         Site.transport = transport
-        let jar = WebCookieJar(store: data)
+        // The session is kept in the Keychain, so closing the app never signs
+        // anyone out. Test runs keep none, unless one asks to be closed and
+        // opened again: that run has a Keychain item and a settings file of its own.
+        var vault: (any SessionVault)? = persistent ? KeychainVault() : nil
+        var marks: UserDefaults? = persistent ? UserDefaults.standard : nil
+        #if DEBUG
+        if chosen == .fixture, arguments.contains("--keep-session") {
+            let kept = KeychainVault(service: "com.filmdeck.app.session.fixture")
+            let suite = UserDefaults(suiteName: "com.filmdeck.app.session.fixture")
+            if arguments.contains("--forget-session") {
+                _ = kept.erase()
+                suite?.removeObject(forKey: WebCookieJar.markKey)
+            }
+            vault = kept
+            marks = suite
+        }
+        #endif
+        let jar = WebCookieJar(store: data, vault: vault, marks: marks)
+        #if DEBUG
+        // A test run can open the app as if it had been left closed for a number of days.
+        if chosen == .fixture,
+           let days = arguments.first(where: { $0.hasPrefix("--idle-days=") }).flatMap({ Double($0.dropFirst(12)) }) {
+            jar.now = { Date().addingTimeInterval(days * 86_400) }
+        }
+        #endif
         let api = API(transport: transport, jar: jar)
         api.readOnly = chosen == .live
         let shelf = Library(defaults: persistent ? UserDefaults.standard : nil, api: api)
@@ -380,6 +404,29 @@ struct Covered: ViewModifier {
     @Environment(Deck.self) private var deck
     func body(content: Content) -> some View {
         content.accessibilityHidden(deck.detail != nil)
+    }
+}
+
+// A text field is on its page only while the page is on top. Under a title's
+// sheet or a player the page shows the same words as plain text: a field that
+// is not there cannot take a tap, a keyboard or a focus from under a cover.
+struct OnTop<Field: View>: View {
+    @Environment(Deck.self) private var deck
+    let text: String
+    let prompt: String
+    @ViewBuilder let field: () -> Field
+
+    var body: some View {
+        if deck.detail != nil || deck.destination != nil || deck.inner != nil {
+            Text(text.isEmpty ? prompt : text)
+                .font(.deckBody)
+                .foregroundStyle(text.isEmpty ? Palette.mute : Palette.text)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityHidden(true)
+        } else {
+            field()
+        }
     }
 }
 

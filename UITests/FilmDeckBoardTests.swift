@@ -63,6 +63,8 @@ final class FilmDeckBoardTests: DeckCase {
         reach(el("board-more"), tries: 14)
         press("board-more")
         leaves(el("board-more"), "Load more after the last page")
+        // The note closes the list, below the viewers the last page added.
+        reach(el("board-note"), tries: 30)
         says("board-note", "Sign in to track watch time")
         shot("Loserboard end of list")
     }
@@ -193,7 +195,8 @@ final class FilmDeckBoardTests: DeckCase {
         XCTAssertFalse(el("player-state").exists, "The title started playing by itself.")
         Thread.sleep(forTimeInterval: 1)
         shot("Title sheet open")
-        el("detail-close").tap()
+        // A press at the edge of Close counts, not only one at its middle.
+        el("detail-close").coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12)).tap()
         shot("Title sheet closing by its button")
         leaves(el("detail-title"), "The title's sheet after Close")
         rests(feature, at: place, after: "Close")
@@ -517,6 +520,7 @@ final class FilmDeckBoardTests: DeckCase {
         XCTAssertEqual(app.searchFields.count, 0, "A search field under the title's sheet can be reached.")
         XCTAssertFalse(el("search-field").exists, "The search field is exposed under the title's sheet.")
         XCTAssertFalse(el("search-clear").exists, "A search control is exposed under the title's sheet.")
+        noTypingPlaces("under the title's sheet")
         XCTAssertEqual(app.links.count, 0, "A link is showing in the title's sheet.")
         note("Under the title sheet", "tab bars exposed: \(app.tabBars.count)")
         shot("Title sheet over search")
@@ -527,6 +531,7 @@ final class FilmDeckBoardTests: DeckCase {
         XCTAssertEqual(app.searchFields.count, 0, "A search field under the player can be reached.")
         XCTAssertEqual(app.links.count, 0, "A link is showing in the player.")
         XCTAssertFalse(el("search-field").exists, "The search field is exposed under the player.")
+        noTypingPlaces("under the player")
         XCTAssertFalse(el("detail-close").exists, "The sheet's close button is exposed under the player.")
         XCTAssertFalse(el("detail-title").exists, "The sheet's page is exposed under the player.")
         shot("Player over the title sheet")
@@ -580,7 +585,7 @@ final class FilmDeckBoardTests: DeckCase {
         press("player-audio")
         shows(button("Sub"), "Sub in the menu")
         shot("Edition menu")
-        press(button("Dub"), "Dub")
+        choose(el("player-edition-dub"), "Dub")
         says("player-edition", "dub")
         XCTAssertTrue(wait(6) { (menu.value as? String) == "English" }, "Dub did not switch to English sound.")
         press("player-close")
@@ -591,7 +596,7 @@ final class FilmDeckBoardTests: DeckCase {
         XCTAssertTrue(wait(6) { (self.el("player-audio").value as? String) == "English" },
                       "The title's edition was not used the next time.")
         press("player-audio")
-        press(button("Sub"), "Sub")
+        choose(el("player-edition-sub"), "Sub")
         says("player-edition", "sub")
         XCTAssertTrue(wait(6) { (self.el("player-audio").value as? String) == "Japanese" },
                       "Sub did not switch to the original sound.")
@@ -642,5 +647,197 @@ final class FilmDeckBoardTests: DeckCase {
         XCTAssertEqual(app.state, .runningForeground, "Reading the page opened something.")
         XCTAssertEqual(app.webViews.count, 0, "The lean page shows a web page.")
         shot("News lean credit")
+    }
+
+    // MARK: Staying signed in
+
+    // These runs keep their session the way the app does, in the Keychain,
+    // and close the app for real. Only the first launch of each signs in, by
+    // hand through the form. No launch after it is handed an account.
+    private let kept = ["--keep-session"]
+
+    private func firstLaunch(_ flags: [String] = [], as name: String = "mara") {
+        launch(kept + ["--forget-session"] + flags)
+        says("profile", "signed out")
+        signIn(name)
+        leaves(el("auth-heading"), "Account sheet after signing in")
+        says("profile", "Profile, " + name)
+    }
+
+    // Ends the process and starts it again from nothing.
+    private func reopen(_ flags: [String] = []) {
+        app.terminate()
+        XCTAssertTrue(app.wait(for: .notRunning, timeout: 15), "The app did not close.")
+        launch(kept + flags)
+    }
+
+    func testClosingTheAppKeepsTheAccountSignedIn() {
+        firstLaunch()
+        shot("Signed in before closing")
+        for round in 1...3 {
+            reopen()
+            says("profile", "Profile, mara")
+            XCTAssertFalse(el("auth-heading").exists, "The sign-in form came up after reopening.")
+            note("Reopened \(round)", words("profile"))
+        }
+        tab("My Stuff")
+        says("stuff-scope", "Synced with mara")
+        shot("Still signed in after closing three times")
+        openAccount()
+        says("account-name", "mara")
+        XCTAssertFalse(el("auth-username").exists, "The app asked to sign in again.")
+        shot("Account after reopening")
+    }
+
+    func testAFailedCheckAtLaunchKeepsTheAccount() {
+        firstLaunch()
+        // The account check fails on the service's side.
+        reopen(["--auth-trouble"])
+        says("profile", "Profile, mara")
+        Thread.sleep(forTimeInterval: 3)
+        says("profile", "Profile, mara")
+        shot("Signed in while the account check fails")
+        // Nothing can be reached at all.
+        reopen(["--offline"])
+        says("profile", "Profile, mara")
+        Thread.sleep(forTimeInterval: 3)
+        says("profile", "Profile, mara")
+        shot("Signed in with no connection")
+        // And the next ordinary launch is the same account, fully loaded.
+        reopen()
+        says("profile", "Profile, mara")
+        tab("My Stuff")
+        says("stuff-scope", "Synced with mara")
+        openAccount()
+        says("account-name", "mara")
+    }
+
+    func testSigningOutStaysSignedOutAndAnotherAccountTakesItsPlace() {
+        firstLaunch()
+        reopen()
+        says("profile", "Profile, mara")
+        openAccount()
+        reach(el("account-signout"))
+        press("account-signout")
+        says("auth-heading", "Your films, on every device")
+        press("profile-done")
+        says("profile", "signed out")
+
+        // The test service would still answer for that session, so one that
+        // came back would show here as the account.
+        reopen()
+        says("profile", "signed out")
+        Thread.sleep(forTimeInterval: 3)
+        says("profile", "signed out")
+        tab("My Stuff")
+        says("stuff-scope", "On this iPhone")
+        shot("Signed out after reopening")
+
+        tab("Home")
+        signIn("noor")
+        leaves(el("auth-heading"), "Account sheet after signing in")
+        says("profile", "Profile, noor")
+        reopen()
+        says("profile", "Profile, noor")
+        Thread.sleep(forTimeInterval: 2)
+        XCTAssertFalse(words("profile").contains("mara"), "The first account came back.")
+        openAccount()
+        says("account-name", "noor")
+        shot("Second account after reopening")
+    }
+
+    func testASessionTheServiceEndedIsClearedAndStaysCleared() {
+        firstLaunch()
+        // The service no longer knows the session.
+        reopen(["--session-expired"])
+        says("profile", "signed out")
+        shot("Signed out by the service")
+        // It would take it again here, and the phone no longer has it.
+        reopen()
+        says("profile", "signed out")
+        Thread.sleep(forTimeInterval: 3)
+        says("profile", "signed out")
+        openAccount()
+        shows(el("auth-username"), "The sign-in form")
+    }
+
+    func testTimeAwayNeverSignsALastingSessionOut() {
+        firstLaunch()
+        for days in [31, 401] {
+            // Opened as if it had been closed for this long.
+            reopen(["--idle-days=\(days)"])
+            says("profile", "Profile, mara")
+            Thread.sleep(forTimeInterval: 3)
+            says("profile", "Profile, mara")
+            tab("My Stuff")
+            says("stuff-scope", "Synced with mara")
+            shot("Signed in after \(days) days away")
+        }
+        reopen()
+        says("profile", "Profile, mara")
+    }
+
+    // An older service ended each session thirty days after the sign-in. One
+    // of those is not kept past its date and does not come back.
+    func testAnOlderSessionEndsOnItsDateAndNeverReturns() {
+        let older = ["--legacy-session"]
+        firstLaunch(older)
+        reopen(older + ["--idle-days=29"])
+        says("profile", "Profile, mara")
+        reopen(older + ["--idle-days=31"])
+        says("profile", "signed out")
+        Thread.sleep(forTimeInterval: 2)
+        says("profile", "signed out")
+        shot("An older session after 31 days")
+        reopen(older)
+        says("profile", "signed out")
+        Thread.sleep(forTimeInterval: 3)
+        says("profile", "signed out")
+    }
+
+    // The service now keeps a session that was still good. One check with it
+    // is enough: after that, time away does not end it.
+    func testAnOlderSessionLastsOnceTheServiceKeepsIt() {
+        firstLaunch(["--legacy-session"])
+        reopen()
+        says("profile", "Profile, mara")
+        tab("My Stuff")
+        says("stuff-scope", "Synced with mara")
+        Thread.sleep(forTimeInterval: 3)
+        reopen(["--idle-days=401"])
+        says("profile", "Profile, mara")
+        Thread.sleep(forTimeInterval: 3)
+        says("profile", "Profile, mara")
+        shot("An older session kept after 401 days")
+    }
+
+    // MARK: Too many devices
+
+    func testTooManyDevicesAsksBeforeSigningOneOut() {
+        launch(["--session-limit"])
+        says("profile", "signed out")
+        signIn()
+        shows(el("auth-limit"), "The question about the oldest device")
+        says("auth-limit", "as many devices as it can be")
+        says("auth-limit", "Nothing is signed out unless you choose to.")
+        XCTAssertFalse(el("auth-submit").exists, "Sign in can be pressed again without answering.")
+        XCTAssertFalse(el("account-name").exists, "The account was signed in without asking.")
+        shot("Too many devices")
+
+        // Saying no signs in nowhere and signs no device out.
+        press("auth-limit-cancel")
+        leaves(el("auth-limit"), "The question after saying no")
+        shows(el("auth-submit"), "Sign in")
+        says("auth-heading", "Your films, on every device")
+        XCTAssertFalse(el("account-name").exists, "Saying no signed in anyway.")
+        shot("Too many devices, said no")
+
+        // Asked again, and this time yes.
+        type("fixture\n", into: "auth-password")
+        shows(el("auth-limit"), "The question a second time")
+        press("auth-limit-confirm")
+        leaves(el("auth-heading"), "Account sheet after signing in")
+        says("profile", "Profile, mara")
+        shot("Signed in after signing the oldest device out")
     }
 }

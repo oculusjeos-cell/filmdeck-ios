@@ -73,7 +73,7 @@ jobs:
         run: |
           set -euo pipefail
           xcodebuild -project FilmDeck.xcodeproj -scheme FilmDeck -destination "platform=iOS Simulator,id=$SIMULATOR" \
-            -derivedDataPath DerivedData/simulator CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO \
+            -derivedDataPath DerivedData/simulator COMPILER_INDEX_STORE_ENABLE=NO \
             build-for-testing -quiet > "$RUNNER_TEMP/sim.log" 2>&1 && status=0 || status=$?
           grep -E "error:|warning:|fatal error:" "$RUNNER_TEMP/sim.log" | sort -u | head -80 || true
           [ $status -eq 0 ] || exit $status

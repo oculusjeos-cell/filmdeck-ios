@@ -416,13 +416,15 @@ struct FindView: View {
         VStack(alignment: .leading, spacing: 6) {
             caption(name)
             box(focus == mark) {
-                TextField(name, text: text, prompt: Text(example).foregroundStyle(Palette.mute))
-                    .textInputAutocapitalization(.words)
-                    .autocorrectionDisabled()
-                    .submitLabel(next == nil ? .search : .next)
-                    .focused($focus, equals: mark)
-                    .onSubmit { if let next { focus = next } else { submit() } }
-                    .accessibilityIdentifier(id)
+                OnTop(text: text.wrappedValue, prompt: example) {
+                    TextField(name, text: text, prompt: Text(example).foregroundStyle(Palette.mute))
+                        .textInputAutocapitalization(.words)
+                        .autocorrectionDisabled()
+                        .submitLabel(next == nil ? .search : .next)
+                        .focused($focus, equals: mark)
+                        .onSubmit { if let next { focus = next } else { submit() } }
+                        .accessibilityIdentifier(id)
+                }
             }
         }
     }
@@ -431,14 +433,16 @@ struct FindView: View {
         VStack(alignment: .leading, spacing: 6) {
             caption(name)
             box(focus == mark) {
-                TextField(name, text: text, prompt: Text(example).foregroundStyle(Palette.mute))
-                    .keyboardType(.numberPad)
-                    .focused($focus, equals: mark)
-                    .onChange(of: text.wrappedValue) { _, new in
-                        let digits = String(new.filter(\.isNumber).prefix(4))
-                        if digits != new { text.wrappedValue = digits }
-                    }
-                    .accessibilityIdentifier(id)
+                OnTop(text: text.wrappedValue, prompt: example) {
+                    TextField(name, text: text, prompt: Text(example).foregroundStyle(Palette.mute))
+                        .keyboardType(.numberPad)
+                        .focused($focus, equals: mark)
+                        .onChange(of: text.wrappedValue) { _, new in
+                            let digits = String(new.filter(\.isNumber).prefix(4))
+                            if digits != new { text.wrappedValue = digits }
+                        }
+                        .accessibilityIdentifier(id)
+                }
             }
         }
     }

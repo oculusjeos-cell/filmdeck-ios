@@ -39,6 +39,12 @@ struct DoneButton: ViewModifier {
 enum AccountWords {
     static let unavailable = "Accounts are being connected. You can keep watching as a guest."
 
+    static let limitTitle = "This account is signed in on as many devices as it can be"
+    static let limitDetail = "You can sign in here by signing out the device that has been signed in the longest. "
+        + "Nothing is signed out unless you choose to."
+    static let limitConfirm = "Sign in and sign out the oldest device"
+    static let limitCancel = "Not now"
+
     static func text(_ error: Error) -> String {
         if let failure = error as? APIError {
             switch failure.code {
@@ -167,6 +173,9 @@ private struct AuthForm: View {
     @State private var busy = false
     @State private var problem: String?
     @State private var sent: String?
+    // The service refused the sign-in because the account is signed in on as
+    // many devices as it can be. It signed nothing out.
+    @State private var full = false
     @FocusState private var focus: Field?
 
     private var available: Bool { deck.library.accountsAvailable }
@@ -219,15 +228,19 @@ private struct AuthForm: View {
                 fields
                 if let problem { Problem(text: problem).accessibilityIdentifier("auth-error") }
                 if let sent { Confirmation(text: sent).accessibilityIdentifier("auth-sent") }
-                Button(action: submit) {
-                    if busy { ProgressView().tint(Palette.onLamp) } else { Text(action) }
+                if full {
+                    limit
+                } else {
+                    Button { submit() } label: {
+                        if busy { ProgressView().tint(Palette.onLamp) } else { Text(action) }
+                    }
+                    .buttonStyle(LampButtonStyle())
+                    .disabled(busy || !available)
+                    .padding(.top, 4)
+                    .accessibilityLabel(action)
+                    .accessibilityIdentifier("auth-submit")
+                    links
                 }
-                .buttonStyle(LampButtonStyle())
-                .disabled(busy || !available)
-                .padding(.top, 4)
-                .accessibilityLabel(action)
-                .accessibilityIdentifier("auth-submit")
-                links
             }
             .padding(.horizontal, Palette.gutter)
             .padding(.top, 12)
@@ -259,6 +272,7 @@ private struct AuthForm: View {
                     .focused($focus, equals: .username)
                     .onSubmit { focus = .password }
                     .accessibilityIdentifier("auth-username")
+                    .disabled(full)
             }
             FieldBox(focused: focus == .password) {
                 SecureField("Password", text: $password, prompt: hint("Password"))
@@ -269,6 +283,7 @@ private struct AuthForm: View {
                         if mode == .register { focus = .email } else { submit() }
                     }
                     .accessibilityIdentifier("auth-password")
+                    .disabled(full)
             }
             if mode == .register {
                 FieldBox(focused: focus == .email) {
@@ -284,6 +299,40 @@ private struct AuthForm: View {
                 }
             }
         }
+    }
+
+    // The one choice that signs another device out, and only when it is made.
+    @ViewBuilder private var limit: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(AccountWords.limitTitle)
+                .font(.deck(16, .semibold, relativeTo: .headline))
+                .foregroundStyle(Palette.text)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+            Text(AccountWords.limitDetail)
+                .font(.deck(14, relativeTo: .subheadline))
+                .foregroundStyle(Palette.dim)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Palette.tile, in: .rect(cornerRadius: Palette.corner))
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("auth-limit")
+        Button { submit(replacing: true) } label: {
+            if busy { ProgressView().tint(Palette.onLamp) } else { Text(AccountWords.limitConfirm) }
+        }
+        .buttonStyle(LampButtonStyle())
+        .disabled(busy || !available)
+        .accessibilityLabel(AccountWords.limitConfirm)
+        .accessibilityIdentifier("auth-limit-confirm")
+        Button(AccountWords.limitCancel) {
+            full = false
+            password = ""
+        }
+        .buttonStyle(QuietButtonStyle())
+        .disabled(busy)
+        .accessibilityIdentifier("auth-limit-cancel")
     }
 
     @ViewBuilder private var links: some View {
@@ -321,6 +370,7 @@ private struct AuthForm: View {
         mode = next
         problem = nil
         sent = nil
+        full = false
         password = ""
     }
 
@@ -338,11 +388,14 @@ private struct AuthForm: View {
         }
     }
 
-    private func submit() {
+    // `replacing` is true only from the button that says it signs the oldest device out.
+    private func submit(replacing: Bool = false) {
         guard !busy, available else { return }
+        guard !full || replacing else { return }
         problem = nil
         sent = nil
         if let issue = check() {
+            full = false
             problem = issue
             return
         }
@@ -355,7 +408,8 @@ private struct AuthForm: View {
             do {
                 switch current {
                 case .signIn:
-                    try await library.signIn(username: username, password: password)
+                    try await library.signIn(username: username, password: password, replaceOldest: replacing)
+                    full = false
                     finish(owner)
                 case .register:
                     try await library.register(username: username, password: password, email: email)
@@ -363,7 +417,11 @@ private struct AuthForm: View {
                 case .reset:
                     sent = try await library.requestReset(identifier)
                 }
+            } catch let error as APIError where error.sessionLimit && current == .signIn {
+                // Nothing was signed out. The viewer is asked, and may say no.
+                full = true
             } catch {
+                full = false
                 problem = AccountWords.text(error)
             }
             busy = false

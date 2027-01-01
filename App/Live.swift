@@ -251,15 +251,17 @@ struct LiveView: View {
     private var field: some View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass").foregroundStyle(Palette.mute).accessibilityHidden(true)
-            TextField("Channel or program", text: $search,
-                      prompt: Text("Channel or program").foregroundStyle(Palette.mute))
-                .font(.deckBody)
-                .foregroundStyle(Palette.text)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.search)
-                .focused($focused)
-                .accessibilityIdentifier("live-search")
+            OnTop(text: search, prompt: "Channel or program") {
+                TextField("Channel or program", text: $search,
+                          prompt: Text("Channel or program").foregroundStyle(Palette.mute))
+                    .font(.deckBody)
+                    .foregroundStyle(Palette.text)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                    .focused($focused)
+                    .accessibilityIdentifier("live-search")
+            }
             if !search.isEmpty {
                 Button { search = "" } label: {
                     Image(systemName: "xmark.circle.fill")
