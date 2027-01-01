@@ -24,8 +24,11 @@ jobs:
   test:
     strategy:
       fail-fast: false
+      # Mac runners are scarce and a job that waits 15 minutes for one is
+      # cancelled. Three at a time, the suites most in need of a result first.
+      max-parallel: 3
       matrix:
-        suite: [screens, account, appearance, playback, sync]
+        suite: [sync, account, screens, appearance, playback]
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 120
     steps:

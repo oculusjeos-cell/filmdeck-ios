@@ -39,6 +39,8 @@ class DeckCase: XCTestCase {
         fresh.launchArguments = [live ? "--ui-live" : "--ui-test"] + flags
         fresh.launch()
         app = fresh
+        synthetic = !live
+        passwordTyped = nil
         // With no history the fixture chart opens on Inception. A library with
         // history gets its own picks, and a live or offline run opens on
         // whatever the page has, so those wait for the feature itself.
@@ -196,6 +198,7 @@ class DeckCase: XCTestCase {
 
     // Scrolls until the element can be touched.
     func reach(_ element: XCUIElement, tries: Int = 7) {
+        declinePasswordSheet()
         var left = tries
         while left > 0 && !(element.exists && element.isHittable) {
             app.swipeUp(velocity: .slow)
@@ -246,6 +249,41 @@ class DeckCase: XCTestCase {
             }
         }
         field.typeText(text)
+        if synthetic, id.contains("password") { passwordTyped = Date() }
+    }
+
+    // MARK: Apple's Save Password sheet
+
+    // True for a fixture run. A live run is a guest and never types a password.
+    private var synthetic = false
+    // When this run last typed a made-up password.
+    private var passwordTyped: Date?
+
+    // On a signed simulator build, iOS offers to keep the made-up password a
+    // fixture sign-in typed. Its sheet sits over the app and takes every tap
+    // under it. The run answers Not Now, which stores nothing: for that one
+    // sheet only, in a fixture run only, and only just after the run typed a
+    // password itself. The app's own fields and AutoFill are left as they are.
+    func declinePasswordSheet(wait seconds: TimeInterval = 0) {
+        guard synthetic, let typed = passwordTyped, Date().timeIntervalSince(typed) < 90 else { return }
+        let named = NSPredicate(format: "label == %@", "Save Password?")
+        var sheet = app.sheets.matching(named).firstMatch
+        if !wait(seconds, until: { sheet.exists }) {
+            // It belongs to the system, which may show it from the home screen's process.
+            sheet = XCUIApplication(bundleIdentifier: "com.apple.springboard").sheets.matching(named).firstMatch
+            guard sheet.exists else { return }
+        }
+        let decline = sheet.buttons["Not Now"]
+        guard decline.waitForExistence(timeout: 3) else {
+            note("Save Password sheet", "showing without Not Now")
+            return
+        }
+        decline.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        let gone = wait(5, until: { !sheet.exists })
+        note("Save Password sheet", gone ? "declined" : "still showing after Not Now")
+        if gone { passwordTyped = nil }
+        // The app takes touches again once the sheet has slid away.
+        Thread.sleep(forTimeInterval: 0.4)
     }
 
     // The tab bar shrinks while a page scrolls down. Scrolling back up, or a
@@ -546,6 +584,7 @@ class DeckCase: XCTestCase {
         openAccount()
         type(name, into: "auth-username")
         type(password + "\n", into: "auth-password")
+        declinePasswordSheet(wait: 4)
     }
 
     // The top of a main page holds one control, in the top right. Every button
