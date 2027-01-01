@@ -236,7 +236,12 @@ final class WebCookieJar: CookieJar {
     private let anchor: WKWebView
     private let vault: (any SessionVault)?
     private let marks: UserDefaults?
+    // A file made at the first launch of an install. While it is missing,
+    // anything in the Keychain was left by an earlier install.
+    private let installed: URL?
     private var held: SavedSession?
+    // The session the Keychain is known to hold right now.
+    private var stored: String?
     private(set) var pending = false
     // True once the saved session has been read, or replaced or cleared here.
     private var settled: Bool
@@ -258,14 +263,18 @@ final class WebCookieJar: CookieJar {
     // Called when the saved session arrives after a request went without it.
     var onLateRestore: (() -> Void)?
     var now: () -> Date = { Date() }
+    // False while the phone is locked and its protected files cannot be read.
+    var unlockedNow: @MainActor () -> Bool = { UIApplication.shared.isProtectedDataAvailable }
 
     var owner: Account? { held?.user }
 
-    init(store chosen: WKWebsiteDataStore? = nil, vault: (any SessionVault)? = nil, marks: UserDefaults? = nil) {
+    init(store chosen: WKWebsiteDataStore? = nil, vault: (any SessionVault)? = nil, marks: UserDefaults? = nil,
+         installed: URL? = nil) {
         let store = chosen ?? .default()
         self.store = store
         self.vault = vault
         self.marks = vault == nil ? nil : marks
+        self.installed = vault == nil ? nil : installed
         // With no vault, only a cookie store kept between launches has anything to read.
         settled = vault == nil && !store.isPersistent
         let config = WKWebViewConfiguration()
@@ -333,6 +342,7 @@ final class WebCookieJar: CookieJar {
 
     func clear() async {
         held = nil
+        stored = nil
         carried = false
         settled = true
         pending = false
@@ -354,12 +364,20 @@ final class WebCookieJar: CookieJar {
         guard let held, held.lasting, SessionCookie.plain(held.value),
               let bytes = try? JSONEncoder().encode(held) else {
             unsaved = false
+            stored = nil
             marks?.set(Mark.gone.rawValue, forKey: Self.markKey)
             unerased = !vault.erase()
             return
         }
-        marks?.set(Mark.held.rawValue, forKey: Self.markKey)
+        // Until this session is in the Keychain, whatever is there is another
+        // one, and the mark must not vouch for it: a write that never lands
+        // leaves nothing a later launch would read back as current.
+        if stored != held.value { marks?.set(Mark.gone.rawValue, forKey: Self.markKey) }
         unsaved = !vault.write(bytes)
+        if !unsaved {
+            stored = held.value
+            marks?.set(Mark.held.rawValue, forKey: Self.markKey)
+        }
     }
 
     // Anything the Keychain refused earlier is tried again.
@@ -386,6 +404,10 @@ final class WebCookieJar: CookieJar {
     @discardableResult
     private func read() -> Bool {
         guard let vault, !settled else { return true }
+        guard fresh(vault) else {
+            pending = true
+            return true
+        }
         let mark = marks?.string(forKey: Self.markKey).flatMap(Mark.init(rawValue:))
         if mark == .gone {
             unerased = !vault.erase()
@@ -414,12 +436,38 @@ final class WebCookieJar: CookieJar {
                 return true
             }
             held = saved
+            stored = saved.value
             // The video surface reads WebKit's copy, while the cookie's own date allows one.
             if let ends = saved.ends, ends > moment,
                let cookie = SessionCookie.rebuilt(saved.value, expires: Date(timeIntervalSince1970: ends)) {
                 store.httpCookieStore.setCookie(cookie, completionHandler: nil)
             }
         }
+        return true
+    }
+
+    // The Keychain outlives the app. The first launch of an install removes
+    // whatever an earlier install left there, so deleting the app signs it
+    // out. Returns false while that cannot be decided or done yet.
+    private func fresh(_ vault: any SessionVault) -> Bool {
+        guard let installed else { return true }
+        let files = FileManager.default
+        if files.fileExists(atPath: installed.path) { return true }
+        // While the phone is locked nothing is certain, and nothing is erased.
+        guard unlockedNow() else { return false }
+        try? files.createDirectory(at: installed.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard files.createFile(atPath: installed.path, contents: nil,
+                               attributes: [.protectionKey: FileProtectionType.none]) else {
+            // The install cannot be recorded. Erasing without a record would
+            // sign the account out at every launch, so nothing is erased.
+            return true
+        }
+        if vault.erase() { return true }
+        // Tried again at the next read. If the record cannot be taken back,
+        // what is left in the Keychain is marked as never to be used.
+        try? files.removeItem(at: installed)
+        guard files.fileExists(atPath: installed.path) else { return false }
+        marks?.set(Mark.gone.rawValue, forKey: Self.markKey)
         return true
     }
 

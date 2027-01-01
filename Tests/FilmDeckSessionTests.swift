@@ -10,6 +10,7 @@ private final class FakeVault: SessionVault, @unchecked Sendable {
     private var bytes: Data?
     private var shut = false
     private var stuck = false
+    private var full = false
 
     var stored: Data? { lock.withLock { bytes } }
     var locked: Bool {
@@ -24,9 +25,14 @@ private final class FakeVault: SessionVault, @unchecked Sendable {
     func read() -> VaultAnswer {
         lock.withLock { shut ? .unavailable : (bytes.map(VaultAnswer.found) ?? .empty) }
     }
+    var refusesWrite: Bool {
+        get { lock.withLock { full } }
+        set { lock.withLock { full = newValue } }
+    }
+
     func write(_ data: Data) -> Bool {
         lock.withLock {
-            guard !shut else { return false }
+            guard !shut, !full else { return false }
             bytes = data
             return true
         }
@@ -147,14 +153,29 @@ private final class Phone {
     let desk = Desk()
     let suite = "FilmDeckSessionTests." + UUID().uuidString
     let marks: UserDefaults
+    // The file an install leaves at its first launch. Nil for a phone that keeps none.
+    var install: URL?
+    var unlocked = true
 
-    init() throws {
+    init(tracksInstall: Bool = false) throws {
         marks = try XCTUnwrap(UserDefaults(suiteName: suite))
+        if tracksInstall {
+            install = FileManager.default.temporaryDirectory
+                .appendingPathComponent("FilmDeckSessionTests-" + UUID().uuidString)
+                .appendingPathComponent("session-install")
+        }
+    }
+
+    // Deleting the app takes its files and settings. The Keychain stays.
+    func deleteApp() {
+        if let install { try? FileManager.default.removeItem(at: install) }
+        marks.removePersistentDomain(forName: suite)
     }
 
     func open(after days: Double = 0) -> (Library, WebCookieJar) {
-        let jar = WebCookieJar(store: .nonPersistent(), vault: vault, marks: marks)
+        let jar = WebCookieJar(store: .nonPersistent(), vault: vault, marks: marks, installed: install)
         jar.now = { Date().addingTimeInterval(days * 86_400) }
+        jar.unlockedNow = { [weak self] in self?.unlocked ?? true }
         return (Library(defaults: nil, api: API(transport: desk, jar: jar)), jar)
     }
 
@@ -169,7 +190,12 @@ private final class Phone {
         vault.stored.flatMap { try? JSONDecoder().decode(SavedSession.self, from: $0) }
     }
     var mark: String? { marks.string(forKey: WebCookieJar.markKey) }
-    func forget() { marks.removePersistentDomain(forName: suite) }
+    func forget() {
+        marks.removePersistentDomain(forName: suite)
+        guard let install else { return }
+        try? FileManager.default.removeItem(at: install)
+        try? FileManager.default.removeItem(at: install.deletingLastPathComponent())
+    }
 }
 
 final class FilmDeckSessionTests: XCTestCase {
@@ -299,8 +325,10 @@ final class FilmDeckSessionTests: XCTestCase {
         try await library.signIn(username: "mara", password: "pass1234")
         XCTAssertEqual(library.account?.username, "mara")
         XCTAssertNil(phone.vault.stored)
+        XCTAssertNotEqual(phone.mark, WebCookieJar.Mark.held.rawValue, "A session that was never saved is marked as saved.")
         phone.vault.locked = false
         _ = await jar.header()
+        XCTAssertEqual(phone.mark, WebCookieJar.Mark.held.rawValue)
         XCTAssertEqual(phone.saved?.value, "session-mara")
         XCTAssertEqual(phone.saved?.user?.username, "mara")
         let (later, _) = phone.open()
@@ -360,6 +388,93 @@ final class FilmDeckSessionTests: XCTestCase {
         await later.refresh()
         XCTAssertNil(later.account)
         XCTAssertNil(phone.vault.stored, "The leftover session was never removed.")
+    }
+
+    // A sign-out that could not erase, then a sign-in that could not save:
+    // the session left in the Keychain is the one that was signed out, and
+    // no later launch may take it for the current one.
+    @MainActor
+    func testASessionThatCouldNotBeSavedNeverBringsBackAnOlderOne() async throws {
+        let phone = try Phone()
+        defer { phone.forget() }
+        let (first, _) = phone.open()
+        try await first.signIn(username: "mara", password: "pass1234")
+        phone.vault.refusesErase = true
+        await first.signOut()
+        phone.vault.refusesWrite = true
+        try await first.signIn(username: "noor", password: "pass5678")
+        XCTAssertEqual(first.account?.username, "noor")
+        XCTAssertEqual(phone.saved?.value, "session-mara", "The test did not leave the signed-out session behind.")
+        XCTAssertEqual(phone.mark, WebCookieJar.Mark.gone.rawValue, "The mark vouches for a session that was signed out.")
+
+        // The app is closed before the Keychain takes the new session.
+        phone.vault.refusesErase = false
+        phone.vault.refusesWrite = false
+        let before = phone.desk.calls.count
+        let (later, jar) = phone.open()
+        let header = await jar.header()
+        XCTAssertNil(header, "A signed-out session came back.")
+        await later.refresh()
+        XCTAssertNil(later.account)
+        XCTAssertNil(phone.vault.stored)
+        XCTAssertTrue(phone.desk.calls.dropFirst(before).allSatisfy { $0.cookie == nil }, "A signed-out session was sent.")
+    }
+
+    // MARK: Deleting the app
+
+    // The Keychain outlives the app. A new install does not inherit the session.
+    @MainActor
+    func testDeletingTheAppSignsItOut() async throws {
+        let phone = try Phone(tracksInstall: true)
+        defer { phone.forget() }
+        let marker = try XCTUnwrap(phone.install)
+        try await phone.signedIn()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path), "The first launch left no record of the install.")
+        let (same, _) = phone.open()
+        await same.refresh()
+        XCTAssertEqual(same.account?.username, "mara", "Closing the app signed it out.")
+
+        phone.deleteApp()
+        XCTAssertEqual(phone.saved?.value, "session-mara", "The test did not leave a session in the Keychain.")
+        let before = phone.desk.calls.count
+        let (library, jar) = phone.open()
+        let header = await jar.header()
+        XCTAssertNil(header, "A new install took over the session of the one before it.")
+        await library.refresh()
+        XCTAssertNil(library.account)
+        XCTAssertNil(phone.vault.stored)
+        XCTAssertTrue(phone.desk.calls.dropFirst(before).allSatisfy { $0.cookie == nil }, "An earlier install's session was sent.")
+
+        // The new install keeps its own sign-in like any other.
+        try await library.signIn(username: "noor", password: "pass5678")
+        let (later, _) = phone.open()
+        await later.refresh()
+        XCTAssertEqual(later.account?.username, "noor")
+    }
+
+    // While the phone is locked a missing record proves nothing, so nothing
+    // is erased and nothing is decided until it is unlocked.
+    @MainActor
+    func testANewInstallDecidesNothingWhileThePhoneIsLocked() async throws {
+        let phone = try Phone(tracksInstall: true)
+        defer { phone.forget() }
+        try await phone.signedIn()
+        phone.deleteApp()
+        phone.unlocked = false
+        let (library, jar) = phone.open()
+        let none = await jar.header()
+        XCTAssertNil(none)
+        XCTAssertTrue(jar.pending)
+        await library.refresh()
+        XCTAssertNil(library.account)
+        XCTAssertNotNil(phone.vault.stored, "The Keychain was erased while the phone was locked.")
+
+        phone.unlocked = true
+        try await Task.sleep(for: .milliseconds(700))
+        let after = await jar.header()
+        XCTAssertNil(after)
+        XCTAssertFalse(jar.pending)
+        XCTAssertNil(phone.vault.stored)
     }
 
     @MainActor
@@ -651,10 +766,11 @@ final class FilmDeckSessionTests: XCTestCase {
         }
         _ = keeper
 
-        let phone = try Phone()
+        // An update has no record of its install yet, and nothing in the Keychain.
+        let phone = try Phone(tracksInstall: true)
         defer { phone.forget() }
         phone.desk.set { $0.persistent = false }
-        let jar = WebCookieJar(store: store, vault: phone.vault, marks: phone.marks)
+        let jar = WebCookieJar(store: store, vault: phone.vault, marks: phone.marks, installed: phone.install)
         let library = Library(defaults: nil, api: API(transport: phone.desk, jar: jar))
         var header: String?
         let limit = ContinuousClock.now + .seconds(40)

@@ -111,7 +111,8 @@ final class Deck {
             marks = suite
         }
         #endif
-        let jar = WebCookieJar(store: data, vault: vault, marks: marks)
+        let jar = WebCookieJar(store: data, vault: vault, marks: marks,
+                               installed: persistent ? Disk.support("session-install") : nil)
         #if DEBUG
         // A test run can open the app as if it had been left closed for a number of days.
         if chosen == .fixture,
