@@ -672,6 +672,28 @@ final class Library {
         }
     }
 
+    // The edition one title was last set to, here or on the site: "sub" for
+    // the original sound read in English, "dub" for English sound.
+    func editionChoice(for film: Film) -> String? {
+        let own = data.preferences[film.id]
+        guard let value = own?.edition, own?.editionAt != nil, value == "sub" || value == "dub" else { return nil }
+        return value
+    }
+
+    // The viewer chose an edition of one title. It follows the account, and
+    // the site reads the same choice.
+    func choseEdition(_ value: String, for film: Film) async {
+        guard value == "sub" || value == "dub", film.valid else { return }
+        let moment = Int(Date().timeIntervalSince1970 * 1000)
+        await commit(quiet: true) { library in
+            let own = library.preferences[film.id]
+            guard own?.edition != value || own?.editionAt == nil else { return [] }
+            let at = max(moment, (own?.editionAt ?? 0) + 1)
+            return [LibraryChange(preference: Preference(ts: max(at, own?.ts ?? 0), edition: value, editionAt: at),
+                                  key: film.id)]
+        }
+    }
+
     // The viewer picked an audio language. English is kept as the account's
     // default. Any other pick clears it, so titles play their first track.
     func choseAudio(_ value: String) async {
@@ -1145,6 +1167,15 @@ final class Library {
             let room = max(stack.limit - data[stack].count, 0)
             let missing = guest[stack].filter { !present.contains(stack.key($0)) }.prefix(room)
             changes += missing.reversed().map { LibraryChange(collection: stack, key: stack.key($0), entry: $0) }
+        }
+        // A new episode card keeps its alert, so the account reads it as new
+        // and never raises the same episode a second time.
+        let showing = Set(data.continueWatching.map(\.id))
+        for record in guest.continueWatching where !showing.contains(record.id) {
+            guard let held = guest.preferences[record.imdb], let mark = held.alert, let at = held.alertAt,
+                  let season = record.season, let episode = record.episode, mark == NewEpisodes.mark(season, episode),
+                  (data.preferences[record.imdb]?.alertAt ?? 0) < at else { continue }
+            changes.append(LibraryChange(preference: Preference(ts: at, alert: mark, alertAt: at), key: record.imdb))
         }
         let added = await commit(changes)
         guard added, self.account?.id == account.id else { return }

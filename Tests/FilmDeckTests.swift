@@ -3141,4 +3141,177 @@ final class FilmDeckSyncTests: XCTestCase {
         XCTAssertEqual(padded.count, 5)
         XCTAssertEqual(Array(padded.prefix(2).map(\.imdb)).sorted(), ["tt0000002", "tt0000004"])
     }
+
+    // MARK: A mark that did not reach the account
+
+    @MainActor
+    func testAMarkThatDoesNotReachTheAccountMarksNothing() async throws {
+        let service = FakeService()
+        let stub = StubTransport { service.answer($0) }
+        let library = Library(defaults: nil, api: API(transport: stub, jar: MemoryJar()))
+        try await library.signIn(username: "mara", password: "pass1234")
+        let episodes = (1...3).map { Selection(show, season: 1, episode: $0) }
+        service.patchStatus = 503
+        let failed = await library.setWatched(episodes, true)
+        XCTAssertEqual(failed, .failed, "A mark the account refused was reported as done.")
+        XCTAssertFalse(episodes.contains { library.watched($0) }, "A refused mark shows as watched.")
+        XCTAssertTrue(service.library.history.isEmpty)
+        XCTAssertNotNil(library.account, "A refused mark ended the session.")
+
+        service.patchStatus = 200
+        let before = stub.sent("PATCH", "/api/v1/library").count
+        let marked = await library.setWatched(episodes, true)
+        XCTAssertEqual(marked, .done)
+        XCTAssertEqual(service.library.history.count, 3, "The account did not get every episode of one mark.")
+        XCTAssertEqual(stub.sent("PATCH", "/api/v1/library").count, before + 1, "One mark was not sent as one change.")
+        XCTAssertTrue(episodes.allSatisfy { library.watched($0) })
+    }
+
+    // MARK: Editions
+
+    @MainActor
+    func testEditionIsKeptForItsTitleAndSentWithItsOwnTime() async throws {
+        let service = FakeService()
+        let stub = StubTransport { service.answer($0) }
+        let library = Library(defaults: nil, api: API(transport: stub, jar: MemoryJar()))
+        try await library.signIn(username: "mara", password: "pass1234")
+        XCTAssertNil(library.editionChoice(for: show))
+        await library.choseEdition("dub", for: show)
+        XCTAssertEqual(library.editionChoice(for: show), "dub")
+        XCTAssertNil(library.editionChoice(for: movie), "Another title took the edition.")
+        XCTAssertEqual(library.audioChoice(for: show), "en")
+        let sent = try XCTUnwrap(stub.sent("PATCH", "/api/v1/library").last)
+        let change = try XCTUnwrap((sent.json["changes"] as? [[String: Any]])?.first)
+        XCTAssertEqual(change["collection"] as? String, "preferences")
+        XCTAssertEqual(change["key"] as? String, show.imdb)
+        let entry = try XCTUnwrap(change["entry"] as? [String: Any])
+        XCTAssertEqual(Set(entry.keys), ["ts", "edition", "editionAt"], "An edition change carried other fields.")
+        XCTAssertEqual(entry["edition"] as? String, "dub")
+        XCTAssertEqual(service.library.preferences[show.imdb]?.edition, "dub")
+
+        let before = stub.sent("PATCH", "/api/v1/library").count
+        await library.choseEdition("dub", for: show)
+        XCTAssertEqual(stub.sent("PATCH", "/api/v1/library").count, before, "The same edition was sent twice.")
+        await library.choseEdition("original", for: show)
+        XCTAssertEqual(library.editionChoice(for: show), "dub", "A value the service does not take was saved.")
+        await library.choseEdition("sub", for: show)
+        XCTAssertEqual(library.editionChoice(for: show), "sub")
+        XCTAssertNil(library.audioChoice(for: show))
+        XCTAssertEqual(library.captionChoice(for: show), "en")
+        let first = try XCTUnwrap(entry["editionAt"] as? Int)
+        XCTAssertGreaterThan(service.library.preferences[show.imdb]?.editionAt ?? 0, first, "A newer edition kept an older time.")
+    }
+
+    // MARK: Trailers
+
+    func testATrailerIsOnlyTheAddressTheServicePromises() {
+        XCTAssertEqual(Trailer.link("https://www.youtube.com/embed/abcDEF_-123")?.absoluteString,
+                       "https://www.youtube.com/watch?v=abcDEF_-123")
+        let refused: [String?] = [
+            nil, "", "https://www.youtube.com/embed/abc", "https://www.youtube.com/embed/abcdefgh?autoplay=1",
+            "https://www.youtube.com/embed/abcdefgh/extra", "http://www.youtube.com/embed/abcdefgh",
+            "https://youtube.com/embed/abcdefgh", "https://www.youtube.com.evil.example/embed/abcdefgh",
+            "https://evil.example/?u=https://www.youtube.com/embed/abcdefgh", "https://www.youtube.com/watch?v=abcdefgh",
+            "https://www.youtube.com/embed/abcdefgh\n", "javascript:alert(1)", "https://www.youtube.com/embed/abc defgh",
+            "https://user@www.youtube.com/embed/abcdefgh", "https://www.youtube.com/embed/" + String(repeating: "a", count: 21)
+        ]
+        for text in refused {
+            XCTAssertNil(Trailer.link(text), "Took \(text ?? "nothing") for a trailer.")
+        }
+    }
+
+    // MARK: Contact
+
+    func testContactAddressIsReadOnlyFromTheContactPartOfThePage() {
+        let page = """
+        <section data-legal-pane="about"><a href="mailto:wrong@filmdeck.example">x</a></section>
+        <section class="p" data-legal-pane="contact" hidden><p>Write to
+        <a href="mailto:hello@filmdeck.example">hello@filmdeck.example</a>.</p></section>
+        <section data-legal-pane="dmca"><a href="mailto:other@filmdeck.example">y</a></section>
+        """
+        XCTAssertEqual(SiteContact.address(in: page), "hello@filmdeck.example")
+        XCTAssertNil(SiteContact.address(in: "<section data-legal-pane=\"contact\"><p>No address.</p></section>"
+                                         + "<section><a href=\"mailto:late@filmdeck.example\">z</a></section>"),
+                     "An address from another part of the page was used.")
+        XCTAssertNil(SiteContact.address(in: "<a href=\"mailto:loose@filmdeck.example\">z</a>"))
+        XCTAssertNil(SiteContact.address(in: "<section data-legal-pane=\"contact\">"
+                                         + "<a href=\"mailto:bad@host\">z</a></section>"))
+        XCTAssertNil(SiteContact.address(in: "<section data-legal-pane=\"contact\">"
+                                         + "<a href=\"mailto:a@b.example?subject=x\">z</a></section>"),
+                     "An address with more than an address was used.")
+    }
+
+    // MARK: News lean
+
+    private func guideChannels(_ text: String) throws -> [Channel] {
+        struct Box: Decodable { let channels: [Channel] }
+        return try JSONDecoder().decode(Box.self, from: Data(text.utf8)).channels
+    }
+
+    func testLeanIsShownWithItsRaterScopeAndSourceOrNotAtAll() throws {
+        let channels = try guideChannels(#"""
+        {"channels":[
+         {"id":"rated","name":"Rated","category":"news","country":"US","quality":"HD","logoUrl":null,"now":null,
+          "bias":{"position":-0.5,"label":"Lean Left","sourceUrl":"https://www.allsides.com/news-source/example",
+                  "scope":"Example online coverage, not this channel",
+                  "attribution":"AllSides Media Bias Rating, CC BY-NC 4.0, checked 2026-10-20","method":"allsides",
+                  "outlet":"Example (Online)","confidence":"high","reviewed":"2026-08","range":[-0.5,0.5],"marker":true,
+                  "disputed":true,"summary":"s","dissent":[{"label":"Lean Right","what":"July 2024 blind survey"}],
+                  "caveat":"","quote":"","checkedOn":"2026-10-20"},"biasNote":null},
+         {"id":"self","name":"Self","category":"news",
+          "bias":{"position":0.75,"label":"Self-described conservative","sourceUrl":"https://channel.example/about",
+                  "scope":"The channel's own words, not an independent rating",
+                  "attribution":"Channel's official site, checked 2026-10-20","method":"self","range":[0.5,1],
+                  "marker":false,"disputed":false,"quote":"q"},"biasNote":null},
+         {"id":"note","name":"Note","category":"news","bias":null,
+          "biasNote":{"kind":"parent","title":"Not rated","text":"A local station.","sourceUrl":"https://www.allsides.com/x"}},
+         {"id":"plain","name":"Plain","category":"movies"},
+         {"id":"bad-place","name":"B1","category":"news",
+          "bias":{"position":2,"label":"Left","sourceUrl":"https://a.example/","scope":"s","attribution":"a","method":"allsides",
+                  "outlet":"o"}},
+         {"id":"bad-source","name":"B2","category":"news",
+          "bias":{"position":0,"label":"Center","sourceUrl":"http://a.example/","scope":"s","attribution":"a","method":"allsides",
+                  "outlet":"o"},
+          "biasNote":{"kind":"none","title":"Not rated","text":"No rating was found."}},
+         {"id":"bad-method","name":"B3","category":"news",
+          "bias":{"position":0,"label":"Center","sourceUrl":"https://a.example/","scope":"s","attribution":"a","method":"guess"}},
+         {"id":"bad-shape","name":"B4","category":"news","bias":"left","biasNote":{"kind":"mood","title":"t","text":"x"}}
+        ]}
+        """#)
+        XCTAssertEqual(channels.count, 8, "A rating that could not be read took its channel out of the guide.")
+        let rated = try XCTUnwrap(channels[0].lean)
+        XCTAssertEqual(channels[0].leanLine, "Lean Left \u{00B7} AllSides brand rating \u{00B7} reviews disagree")
+        XCTAssertEqual(rated.spoken, "Lean Left, reviews ranged Lean Left to Lean Right")
+        XCTAssertEqual(rated.scopeLine, "Scope: brand rating of Example online coverage, not this channel.")
+        XCTAssertEqual(rated.sourceName, "AllSides: Example (Online)")
+        XCTAssertEqual(rated.source?.host, "www.allsides.com")
+        XCTAssertEqual(rated.others, "Other AllSides results: Lean Right (July 2024 blind survey).")
+        XCTAssertEqual(rated.sourceFacts, "Latest review 2026-08, checked 2026-10-20")
+        XCTAssertTrue(rated.attribution.contains("CC BY-NC 4.0"))
+
+        let own = try XCTUnwrap(channels[1].lean)
+        XCTAssertFalse(own.rated)
+        XCTAssertFalse(own.pointed, "A channel's own words were given a point on the scale.")
+        XCTAssertEqual(channels[1].leanLine, "Self-described conservative")
+        XCTAssertEqual(own.spoken, "Self-described conservative, side of the scale only")
+        XCTAssertEqual(own.scopeLine, "Scope: The channel's own words, not an independent rating.")
+
+        XCTAssertNil(channels[2].lean)
+        XCTAssertEqual(channels[2].leanLine, "Not rated")
+        XCTAssertNotNil(channels[2].leanNote?.source)
+        XCTAssertNil(channels[3].leanLine, "A channel that is not news was given a lean.")
+        XCTAssertNil(channels[4].leanLine, "A place off the scale was shown.")
+        XCTAssertNil(channels[5].lean, "A rating with no secure source was shown.")
+        XCTAssertEqual(channels[5].leanLine, "Not rated")
+        XCTAssertNil(channels[6].leanLine, "A rater FilmDeck does not know was shown.")
+        XCTAssertNil(channels[7].leanLine)
+        XCTAssertEqual(channels[7].route, "/live/bad-shape?format=json", "The channel stopped being playable.")
+
+        XCTAssertNil(Lean.link("https://a.example/x y"))
+        XCTAssertNil(Lean.link("https://user@a.example/"))
+        XCTAssertNil(Lean.link("javascript:alert(1)"))
+        XCTAssertEqual(Lean.explained("/news-bias")?.absoluteString, Site.base + "/news-bias")
+        XCTAssertNil(Lean.explained("//evil.example/news-bias"))
+        XCTAssertNil(Lean.explained(nil))
+    }
 }

@@ -100,6 +100,25 @@ struct Details: Decodable {
     var creator: String?
     var seasons: [Season]?
     var genre: [String]?
+    var trailer: String?
+}
+
+// A trailer is only ever a YouTube video the service named by its id. The
+// app never opens or plays it: the viewer can copy its link, and that is all.
+// Anything but the exact address the service promises is not a trailer.
+enum Trailer {
+    static func link(_ text: String?) -> URL? {
+        guard let text, text.utf8.count <= 64,
+              let match = text.range(of: #"^https://www\.youtube\.com/embed/[A-Za-z0-9_-]{6,20}\z"#, options: .regularExpression),
+              match == text.startIndex..<text.endIndex else { return nil }
+        let id = String(text.dropFirst("https://www.youtube.com/embed/".count))
+        var parts = URLComponents()
+        parts.scheme = "https"
+        parts.host = "www.youtube.com"
+        parts.path = "/watch"
+        parts.queryItems = [URLQueryItem(name: "v", value: id)]
+        return parts.url
+    }
 }
 
 struct Selection: Identifiable, Hashable {

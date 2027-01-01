@@ -1443,21 +1443,67 @@ final class PlayerModel {
         choose(track)
     }
 
-    // The viewer's own pick of audio language. English becomes the account's default.
+    // The viewer's own pick of audio language. English becomes the account's
+    // default, and where the file has both editions the title remembers
+    // which one this was.
     func pickVoice(_ next: Voice) {
         guard voices.contains(next) else { return }
+        sound(next)
+        let value = next.code == "en" ? "en" : ""
+        let film = item.film
+        let kept = edition
+        Task {
+            await library.choseAudio(value)
+            if let kept { await library.choseEdition(kept, for: film) }
+        }
+    }
+
+    private func sound(_ next: Voice) {
         voice = next.id
         if let group = voiceGroup, group.options.indices.contains(next.id) {
             player?.currentItem?.select(group.options[next.id], in: group)
         }
-        let value = next.code == "en" ? "en" : ""
-        Task { await library.choseAudio(value) }
+    }
+
+    // Sub and Dub are a real choice only when this file carries English sound
+    // and another language beside it. For any other file there is nothing to
+    // choose, and nothing is said about editions.
+    var editions: Bool { dubbed != nil && original != nil }
+    private var dubbed: Voice? { voices.first { $0.code == "en" } }
+    private var original: Voice? { voices.first { $0.code != nil && $0.code != "en" } }
+
+    // The edition that is playing, read from the sound that is on. Never from
+    // what was asked for.
+    var edition: String? {
+        guard editions, let playing = voices.first(where: { $0.id == voice }), let code = playing.code else { return nil }
+        return code == "en" ? "dub" : "sub"
+    }
+
+    // The viewer chose Sub or Dub. The sound changes in place, a subbed
+    // edition turns English captions on when the file has them, and the
+    // choice follows the title on the account.
+    func pickEdition(_ next: String) {
+        guard editions, next == "sub" || next == "dub", let target = next == "dub" ? dubbed : original else { return }
+        sound(target)
+        if next == "sub", caption == nil, let track = tracks.first(where: { $0.tag == "en" }) {
+            chose = true
+            choose(track)
+        }
+        let film = item.film
+        Task { await library.choseEdition(next, for: film) }
+    }
+
+    // The sound this title should start on: its edition when the file has
+    // both, else English when the account asks for it. Nil leaves what the
+    // file plays first.
+    private func wantedVoice() -> Voice? {
+        if editions, let kept = library.editionChoice(for: item.film) { return kept == "dub" ? dubbed : original }
+        return library.audioChoice(for: item.film) == "en" ? dubbed : nil
     }
 
     // Reads the file's audio languages and starts on the one the account
     // asks for. A file with one language offers no choice.
     private func loadVoices(_ media: AVPlayerItem) {
-        let wanted = library.audioChoice(for: item.film)
         Task { [weak self] in
             guard let group = try? await media.asset.loadMediaSelectionGroup(for: .audible) else { return }
             guard let self, self.player?.currentItem === media, group.options.count > 1 else { return }
@@ -1465,7 +1511,7 @@ final class PlayerModel {
             self.voices = group.options.enumerated().map { index, option in
                 Voice(id: index, label: option.displayName, code: option.locale?.language.languageCode?.identifier)
             }
-            if let wanted, let match = self.voices.first(where: { $0.code == wanted }) {
+            if let match = self.wantedVoice(), group.options.indices.contains(match.id) {
                 media.select(group.options[match.id], in: group)
                 self.voice = match.id
             } else if let playing = media.currentMediaSelection.selectedMediaOption(in: group) {
@@ -1567,7 +1613,7 @@ final class PlayerModel {
         if ProcessInfo.processInfo.arguments.contains("--audio-tracks") {
             // Test runs can give the stand-in picture two languages.
             voices = [Voice(id: 0, label: "Japanese", code: "ja"), Voice(id: 1, label: "English", code: "en")]
-            voice = library.audioChoice(for: item.film) == "en" ? 1 : 0
+            voice = wantedVoice()?.id ?? 0
         }
         ticker = Task { [weak self] in
             while !Task.isCancelled {

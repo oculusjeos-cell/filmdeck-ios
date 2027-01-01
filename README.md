@@ -38,7 +38,9 @@ Signed in, time actually played is counted in FilmDeck's player and on the outsi
 
 ## Search and sync
 
-Search keeps the fast title search and adds filters: actor, director, genre, years, movie or show, rating and order, with Surprise me opening a title's sheet without playing. Signed in, the library, Continue Watching with measured positions, watched marks for an episode or a whole season, caption and audio choices, and new episode alerts follow the account between the app and the site. Downloads stay on the phone. Profile also has Request a title and About FilmDeck.
+Search keeps the fast title search and adds filters: actor, director, genre, years, movie or show, rating and order, with Surprise me opening a title's sheet without playing. Signed in, the library, Continue Watching with measured positions, watched marks for an episode or a whole season, caption and audio choices, and new episode alerts follow the account between the app and the site. Downloads stay on the phone. Profile also has Request a title and About FilmDeck, which shows the contact address the site's own page gives, read when the page opens and never kept in the app.
+
+In the player, a file that carries English sound and another language offers Sub and Dub. The choice is kept for that title on the account, the site reads the same one, and a file with one language offers and claims nothing. A title's page offers Copy YouTube trailer link when the service names a trailer: the link is copied, and nothing is opened or embedded. Under Live, News shows each channel's lean as the site's guide gives it, always as a named rater's view of the brand's online coverage with its scope, source and the rater's credit, or the reason there is none.
 
 ## Profile
 

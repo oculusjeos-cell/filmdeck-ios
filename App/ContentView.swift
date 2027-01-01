@@ -264,6 +264,9 @@ struct ContentView: View {
             Tab("Search", systemImage: "magnifyingglass") { Root { SearchView() } }
         }
         .tabBarMinimizeBehavior(.onScrollDown)
+        // A title's sheet covers the page whole. Nothing under it, a search
+        // field or a tab, is left for VoiceOver or a switch to land on.
+        .accessibilityHidden(deck.detail != nil)
         .overlay(alignment: .bottom) {
             // A title's sheet shows its own notices.
             if deck.detail == nil { NoticeBar().padding(.bottom, 62) }
@@ -358,14 +361,25 @@ struct Root<Content: View>: View {
     var body: some View {
         NavigationStack {
             content()
+                .modifier(Covered())
                 .navigationDestination(for: ShelfRoute.self) { route in
-                    ShelfPage(route: route)
+                    ShelfPage(route: route).modifier(Covered())
                 }
                 .navigationDestination(for: FindRoute.self) { route in
-                    FindView(route: route)
+                    FindView(route: route).modifier(Covered())
                 }
         }
         .tint(Palette.text)
+    }
+}
+
+// A page under a title's sheet is out of reach: its fields, cards and
+// buttons are not there for VoiceOver, a switch or a keyboard until the
+// sheet is gone. Every page a title can open from carries this.
+struct Covered: ViewModifier {
+    @Environment(Deck.self) private var deck
+    func body(content: Content) -> some View {
+        content.accessibilityHidden(deck.detail != nil)
     }
 }
 

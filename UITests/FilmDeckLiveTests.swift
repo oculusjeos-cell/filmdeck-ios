@@ -515,7 +515,7 @@ final class FilmDeckLiveTests: DeckCase {
     }
 
     // One read of the service with no session and no cookie.
-    private func read(_ path: String, client: Bool = true) -> (code: Int, body: [String: Any]) {
+    private func read(_ path: String, client: Bool = true, origin: String? = nil) -> (code: Int, body: [String: Any]) {
         guard let url = URL(string: "https://movies.navideck.xyz" + path) else { return (0, [:]) }
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -523,6 +523,7 @@ final class FilmDeckLiveTests: DeckCase {
         request.timeoutInterval = 30
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if client { request.setValue("web-v1", forHTTPHeaderField: "X-FilmDeck-Client") }
+        if let origin { request.setValue(origin, forHTTPHeaderField: "Origin") }
         var code = 0
         var body: [String: Any] = [:]
         let done = expectation(description: "read " + path)
@@ -551,14 +552,21 @@ final class FilmDeckLiveTests: DeckCase {
             XCTAssertTrue(Set(user.keys).isSubset(of: allowed),
                           "A row carries \(Set(user.keys).subtracting(allowed).count) fields the list should not have.")
         }
+        // Reading the public list needs no marker: the marker guards changes.
         let bare = read("/api/v1/loserboard?limit=2", client: false)
-        XCTAssertNotEqual(bare.code, 200, "The list answered a request that did not name its client.")
+        XCTAssertEqual(bare.code, 200, "The public list refused an anonymous reader.")
+        XCTAssertNotNil(bare.body["users"] as? [[String: Any]], "The anonymous answer has no users field.")
+        // Another site's page may not read it.
+        let foreign = read("/api/v1/loserboard?limit=2", origin: "https://other.example")
+        XCTAssertEqual(foreign.code, 403, "The list answered a page from another site.")
+        XCTAssertNil(foreign.body["users"], "The list was told to a page from another site.")
 
         let privacy = read("/api/v1/me/watch-privacy")
-        XCTAssertTrue([401, 403].contains(privacy.code), "Sharing answered \(privacy.code) with no session.")
+        XCTAssertEqual(privacy.code, 401, "Sharing answered \(privacy.code) with no session.")
         XCTAssertNil(privacy.body["historyPublic"], "Sharing was told to a reader with no session.")
         let library = read("/api/v1/library")
-        XCTAssertTrue([401, 403].contains(library.code), "The library answered \(library.code) with no session.")
+        XCTAssertEqual(library.code, 401, "The library answered \(library.code) with no session.")
+        XCTAssertNil(library.body["library"], "A library was told to a reader with no session.")
 
         let find = read("/find?director=Christopher%20Nolan&type=movie&sort=rating&page=1")
         XCTAssertEqual(find.code, 200, "Advanced search did not answer.")
@@ -571,7 +579,7 @@ final class FilmDeckLiveTests: DeckCase {
         let total = (find.body["total"] as? NSNumber)?.intValue ?? 0
         let indexed = (find.body["indexed"] as? NSNumber)?.intValue ?? 0
         XCTAssertGreaterThanOrEqual(total, items.count, "The total is smaller than the page.")
-        note("Live public reads", "list rows: \(users?.count ?? -1), list without client: \(bare.code), "
+        note("Live public reads", "list rows: \(users?.count ?? -1), list without marker: \(bare.code), list from another site: \(foreign.code), "
              + "sharing without session: \(privacy.code), library without session: \(library.code), "
              + "search matches: \(total) of \(indexed) indexed, partial: \(find.body["partial"] as? Bool ?? false)")
     }

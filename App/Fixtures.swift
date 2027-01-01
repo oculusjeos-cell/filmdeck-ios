@@ -168,10 +168,25 @@ final class FixtureTransport: Transport, @unchecked Sendable {
     {"categories":[{"id":"sports","label":"Sports"},{"id":"news","label":"News"},{"id":"movies","label":"Movies"}],
      "channels":[
       {"id":"court-one","name":"Court One","category":"sports","country":"US","quality":"HD","now":{"title":"Championship Replay"}},
-      {"id":"world-desk","name":"World Desk","category":"news","country":"UK","quality":"HD","now":{"title":"Evening Report"}},
+      {"id":"world-desk","name":"World Desk","category":"news","country":"UK","quality":"HD","now":{"title":"Evening Report"},
+       "bias":{"position":-0.5,"label":"Lean Left","sourceUrl":"https://www.allsides.com/news-source/world-desk-example",
+               "scope":"World Desk online coverage, not this channel",
+               "attribution":"AllSides Media Bias Rating, CC BY-NC 4.0, checked 2026-10-20","method":"allsides","rater":"AllSides",
+               "basis":"brand","outlet":"World Desk (Online)","confidence":"medium","reviewed":"2026-03","stale":false,
+               "range":[-0.5,0],"marker":true,"disputed":true,
+               "summary":"AllSides rates World Desk (Online) Lean Left, but its own reviews since 2024 ranged Lean Left to Center.",
+               "dissent":[{"label":"Center","what":"April 2024 blind survey"}],
+               "caveat":"AllSides rates World Desk online content only, not its television.","quote":"","checkedOn":"2026-10-20"},
+       "biasNote":null},
+      {"id":"town-hall","name":"Town Hall","category":"news","country":"US","quality":"HD",
+       "bias":null,"biasNote":{"kind":"none","title":"Not rated",
+                               "text":"AllSides had no rating on 2026-10-20. No other usable rating was found.","sourceUrl":""}},
+      {"id":"open-mic","name":"Open Mic","category":"news","country":"US","quality":"SD",
+       "bias":{"position":3,"label":"Far out","sourceUrl":"http://plain.example/","scope":"x","attribution":"x","method":"guess"},
+       "biasNote":null},
       {"id":"cinema-classics","name":"Cinema Classics","category":"movies","country":"US","quality":"SD"},
       {"id":"pitch-side","name":"Pitch Side","category":"sports","country":"UK","quality":"HD","now":{"title":"Matchday Live"}}
-     ]}
+     ],"biasExplainPath":"/news-bias"}
     """#
     private static let scores = #"""
     {"stale":false,"generatedAt":1766000400000,
@@ -963,6 +978,8 @@ final class FixtureTransport: Transport, @unchecked Sendable {
             leases[id] = fresh
             holder = id
             return try reply(201, ["ok": true, "session": lease(id, fresh, now: now)])
+        case ("GET", "/live-guide"):
+            return try raw(200, Data(Self.guide.utf8))
         case ("GET", "/sports"):
             return try raw(200, Data(Self.scores.utf8))
         default:
@@ -1063,6 +1080,17 @@ final class FixtureTransport: Transport, @unchecked Sendable {
                                      generation: stamp, status: "queued"), at: 0)
             return try reply(200, ["ok": true, "job": ["status": "queued"]])
         }
+        if method == "GET", path == "/" {
+            // The site's own page, cut down to the part the app reads.
+            let page = """
+            <!doctype html><html><body><section class="legalPicker__pane" data-legal-pane="about"><p>About.</p></section>
+            <section class="legalPicker__pane" data-legal-pane="contact" hidden><p>Write to
+            <a href="mailto:hello@filmdeck.example">hello@filmdeck.example</a>.</p></section>
+            <section class="legalPicker__pane" data-legal-pane="dmca" hidden>
+            <a href="mailto:other@filmdeck.example">other@filmdeck.example</a></section></body></html>
+            """
+            return try raw(200, Data(page.utf8), headers: ["Content-Type": "text/html; charset=utf-8"])
+        }
         if path.hasPrefix("/info/") {
             let id = String(path.dropFirst("/info/".count))
             guard let film = films[id] else { return try fail(404, "not_found", "That title was not found.") }
@@ -1077,12 +1105,15 @@ final class FixtureTransport: Transport, @unchecked Sendable {
                 out["actor"] = "Leonardo DiCaprio, Joseph Gordon-Levitt, Elliot Page"
                 out["director"] = "Christopher Nolan"
                 out["description"] = "A thief who steals secrets through dreams is offered one last job: planting an idea."
+                out["trailer"] = "https://www.youtube.com/embed/fixture_0001"
             }
             if id == "tt0903747" {
                 out["actor"] = "Bryan Cranston, Aaron Paul, Anna Gunn"
                 out["creator"] = "Vince Gilligan"
                 out["description"] = "A chemistry teacher with a diagnosis turns to making drugs to provide for his family."
             }
+            // Not the address the service promises, so never offered.
+            if id == "tt0816692" { out["trailer"] = "https://www.youtube.com/embed/fixture_0002?autoplay=1" }
             if let credits = Self.people[id] {
                 if out["actor"] == nil, !credits.cast.isEmpty { out["actor"] = credits.cast.joined(separator: ", ") }
                 if out["director"] == nil, !credits.director.isEmpty {

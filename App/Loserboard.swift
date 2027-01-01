@@ -239,7 +239,8 @@ struct LoserboardView: View {
                                 row(user, place: place + 1, lead: lead, mine: user.id == me)
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("\(place + 1). \(user.username), \(BoardWords.time(user.totalMs))")
+                            .accessibilityLabel("\(place + 1). \(user.username)\(user.id == me ? ", You" : ""), "
+                                                + BoardWords.time(user.totalMs))
                             .accessibilityIdentifier("board-row-" + user.username)
                             if place < users.count - 1 {
                                 Rectangle().fill(Palette.line).frame(height: 1).padding(.leading, 58)

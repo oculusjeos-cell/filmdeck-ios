@@ -384,7 +384,8 @@ final class WatchTime {
         endRun()
         holder = nil
         opening = nil
-        if standing != .waiting { standing = .idle }
+        // That another device has the count stays on the account page until the next title plays.
+        if standing != .waiting && standing != .elsewhere { standing = .idle }
     }
 
     // The app is leaving the front. What has been measured is cut and sent now.

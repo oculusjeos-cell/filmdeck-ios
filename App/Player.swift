@@ -139,6 +139,14 @@ struct PlayerView: View {
                         .accessibilityIdentifier("player-presses")
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                         .allowsHitTesting(false)
+                    // And the edition that is playing, when the file has both.
+                    Color.clear
+                        .frame(width: 1, height: 1)
+                        .accessibilityElement()
+                        .accessibilityLabel(model.edition ?? "none")
+                        .accessibilityIdentifier("player-edition")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                        .allowsHitTesting(false)
                     // And where the watch-time count stands.
                     Color.clear
                         .frame(width: 1, height: 1)
@@ -462,11 +470,30 @@ struct PlayerView: View {
 
     private func voiceMenu(_ model: PlayerModel) -> some View {
         Menu {
-            ForEach(model.voices) { choice in
-                Button {
-                    model.pickVoice(choice)
-                } label: {
-                    if model.voice == choice.id { Label(choice.label, systemImage: "checkmark") } else { Text(choice.label) }
+            // Only a file with English sound and another language has editions.
+            if model.editions {
+                Section("Edition") {
+                    Button {
+                        model.pickEdition("sub")
+                    } label: {
+                        if model.edition == "sub" { Label("Sub", systemImage: "checkmark") } else { Text("Sub") }
+                    }
+                    .accessibilityIdentifier("player-edition-sub")
+                    Button {
+                        model.pickEdition("dub")
+                    } label: {
+                        if model.edition == "dub" { Label("Dub", systemImage: "checkmark") } else { Text("Dub") }
+                    }
+                    .accessibilityIdentifier("player-edition-dub")
+                }
+            }
+            Section("Audio language") {
+                ForEach(model.voices) { choice in
+                    Button {
+                        model.pickVoice(choice)
+                    } label: {
+                        if model.voice == choice.id { Label(choice.label, systemImage: "checkmark") } else { Text(choice.label) }
+                    }
                 }
             }
         } label: {

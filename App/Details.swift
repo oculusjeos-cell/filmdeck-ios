@@ -26,6 +26,8 @@ struct DetailSheet: View {
         }
         .tint(Palette.text)
         .overlay(alignment: .bottom) { NoticeBar().padding(.bottom, 12) }
+        // The player covers the sheet whole, so the sheet is out of reach under it.
+        .accessibilityHidden(deck.inner != nil)
         .modifier(PlayerCover(destination: $state.inner))
         .environment(\.openTitle, { item, origin in path.append(Step(item: item, origin: origin)) })
         .environment(\.shut, { dismiss() })
@@ -41,16 +43,21 @@ struct DetailSheet: View {
 // The one way out that is always in the same place: a cross at the top
 // right of every page in a title's sheet. Pulling the sheet down works too.
 struct SheetClose: ViewModifier {
+    @Environment(Deck.self) private var deck
     @Environment(\.shut) private var shut
 
     func body(content: Content) -> some View {
-        content.toolbar {
+        // Under the sheet's player, the page and its close button are out of reach.
+        content.accessibilityHidden(deck.inner != nil).toolbar {
             if let shut {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { shut() } label: {
                         Image(systemName: "xmark")
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Close")
+                    .accessibilityHidden(deck.inner != nil)
                     .accessibilityIdentifier("detail-close")
                 }
             }
@@ -115,6 +122,7 @@ struct DetailView: View {
                 } else if let by = details?.creator, !by.isEmpty {
                     credit("Created by", by, role: nil)
                 }
+                if let link = Trailer.link(details?.trailer) { trailer(link) }
                 footer
                 let similar = related
                 if !similar.isEmpty { ShelfView(title: "More Like This", films: similar) }
@@ -426,6 +434,26 @@ struct DetailView: View {
 
     // Under the credits: the watched mark for a movie, and the report, which
     // names the exact movie or the episode picked above.
+    // The trailer is on YouTube. Copying its link is the viewer's own step:
+    // nothing is opened, embedded or played here.
+    private func trailer(_ link: URL) -> some View {
+        Button {
+            UIPasteboard.general.url = link
+            deck.library.notice = Notice(text: "Trailer link copied. It opens on YouTube.")
+        } label: {
+            Label("Copy YouTube trailer link", systemImage: "link")
+                .font(.deck(14, .semibold, relativeTo: .subheadline))
+                .foregroundStyle(Palette.dim)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, Palette.gutter)
+        .accessibilityHint("Copies the link. Nothing opens.")
+        .accessibilityValue(link.absoluteString)
+        .accessibilityIdentifier("detail-trailer")
+    }
+
     private var footer: some View {
         HStack(spacing: 18) {
             if !film.isSeries {

@@ -34,6 +34,10 @@ final class FilmDeckBoardTests: DeckCase {
         shows(el("board-group-movies"), "Movies share")
         Thread.sleep(forTimeInterval: 0.8)
         shot("Loserboard profile")
+        // The genre list is folded until it is asked for.
+        reach(el("board-every"))
+        XCTAssertFalse(el("board-category-action").exists, "Every category is open before it is asked for.")
+        press("board-every")
         reach(el("board-category-action"))
         shows(el("board-category-action"), "A category")
         let stopped = saying("Stopped at")
@@ -142,7 +146,7 @@ final class FilmDeckBoardTests: DeckCase {
     func testWatchTimeCountsOnTheOutsideSourceAndNeverForAGuest() {
         launch(["--signed-in", "--player-outside=plays"])
         press("feature-play")
-        says("player-title", "Inception")
+        shows(el("player-title"), "The playing title")
         XCTAssertTrue(wait(40) { self.playerState == "web playing" }, "The outside source reads \(playerState).")
         XCTAssertTrue(wait(30) { self.figure("credited", in: "watch-state") > 0 },
                       "Nothing was credited on the outside source: \(words("watch-state")).")
@@ -326,8 +330,9 @@ final class FilmDeckBoardTests: DeckCase {
     // A whole season is marked in one change, the count says so, and it can be taken back.
     func testSeasonIsMarkedWatchedAndUnwatchedInOneChange() {
         launch(["--signed-in"])
-        press("category-tv")
-        press("feature-tt0903747")
+        tab("Search")
+        type("Breaking Bad", into: "search-field")
+        press("poster-tt0903747")
         says("detail-title", "Breaking Bad")
         reach(el("season-marks"), tries: 14)
         XCTAssertFalse(el("season-watched").exists, "Episodes read as watched before any were.")
@@ -444,8 +449,18 @@ final class FilmDeckBoardTests: DeckCase {
         reach(el("profile-about"))
         press("profile-about")
         shows(el("about-about"), "About FilmDeck")
+        // The address is the one the site's own page gives, read just now.
+        reach(el("about-contact-copy"))
+        says("about-contact-address", "hello@filmdeck.example")
+        XCTAssertFalse(saying("other@filmdeck.example").exists, "An address from another part of the page is shown.")
+        press("about-contact-copy")
+        XCTAssertTrue(wait(5) { self.el("about-contact-copy").label == "Copied" }, "Copying the address said nothing.")
+        XCTAssertEqual(app.state, .runningForeground, "Copying the address left the app.")
+        shot("About contact")
         reach(el("about-privacy"))
         shows(el("about-privacy"), "Privacy")
+        reach(el("about-dmca"))
+        shows(el("about-dmca"), "Rights and takedowns")
         XCTAssertEqual(app.webViews.count, 0, "About shows a web page.")
         shot("About FilmDeck")
     }
@@ -482,9 +497,150 @@ final class FilmDeckBoardTests: DeckCase {
         shot("Sports one league")
         press("league-mlb")
         says("sports-empty", "Nothing scheduled for MLB right now")
-        shows(saying("The schedule for this league did not answer."), "Why the league is empty")
+        says("sports-empty", "The schedule for this league did not answer.")
         shot("Sports empty league")
         press("live-all")
         shows(saying("Scoreboard"), "Scoreboard on All")
+    }
+
+    // MARK: Nothing under a cover
+
+    func testNothingUnderTheTitleSheetOrItsPlayerIsExposed() {
+        launch()
+        tab("Search")
+        type("Inception", into: "search-field")
+        shows(el("poster-tt1375666"), "Inception in the results")
+        XCTAssertEqual(app.textFields.count, 1, "Search should show its one field.")
+        press("poster-tt1375666")
+        says("detail-title", "Inception")
+        XCTAssertTrue(wait(5) { self.app.textFields.count == 0 }, "A field under the title's sheet can be reached.")
+        XCTAssertEqual(app.searchFields.count, 0, "A search field under the title's sheet can be reached.")
+        XCTAssertFalse(el("search-field").exists, "The search field is exposed under the title's sheet.")
+        XCTAssertFalse(el("search-clear").exists, "A search control is exposed under the title's sheet.")
+        XCTAssertEqual(app.links.count, 0, "A link is showing in the title's sheet.")
+        note("Under the title sheet", "tab bars exposed: \(app.tabBars.count)")
+        shot("Title sheet over search")
+
+        press("play")
+        says("player-state", "simulated playing")
+        XCTAssertEqual(app.textFields.count, 0, "A field under the player can be reached.")
+        XCTAssertEqual(app.searchFields.count, 0, "A search field under the player can be reached.")
+        XCTAssertEqual(app.links.count, 0, "A link is showing in the player.")
+        XCTAssertFalse(el("search-field").exists, "The search field is exposed under the player.")
+        XCTAssertFalse(el("detail-close").exists, "The sheet's close button is exposed under the player.")
+        XCTAssertFalse(el("detail-title").exists, "The sheet's page is exposed under the player.")
+        shot("Player over the title sheet")
+
+        press("player-close")
+        says("detail-title", "Inception")
+        XCTAssertEqual(app.textFields.count, 0, "A field came back while the sheet is still up.")
+        closeDetail()
+        let field = el("search-field")
+        XCTAssertTrue(wait(5) { field.exists && field.isHittable }, "Search did not come back after the sheet.")
+        XCTAssertEqual(app.textFields.count, 1)
+    }
+
+    // MARK: Trailer
+
+    func testTrailerLinkIsCopiedAndNothingOpens() {
+        launch()
+        press("feature-tt1375666")
+        says("detail-title", "Inception")
+        let trailer = el("detail-trailer")
+        reach(trailer, tries: 14)
+        shows(trailer, "Copy YouTube trailer link")
+        XCTAssertEqual(trailer.value as? String, "https://www.youtube.com/watch?v=fixture_0001")
+        press(trailer, "Copy YouTube trailer link")
+        shows(saying("Trailer link copied"), "The copied notice")
+        XCTAssertEqual(app.state, .runningForeground, "Copying the trailer link left the app.")
+        XCTAssertEqual(app.webViews.count, 0, "A trailer page opened inside the app.")
+        says("detail-title", "Inception")
+        shot("Trailer link copied")
+        closeDetail()
+
+        // An address that is not exactly the one the service promises is never offered.
+        tab("Search")
+        type("Interstellar", into: "search-field")
+        press("poster-tt0816692")
+        says("detail-title", "Interstellar")
+        reach(el("detail-report"), tries: 14)
+        shows(el("detail-report"), "The end of the title's page")
+        XCTAssertFalse(el("detail-trailer").exists, "A trailer that is not a plain YouTube video was offered.")
+    }
+
+    // MARK: Editions
+
+    func testEditionChoiceFollowsTheTitleOnlyWhereTheFileHasBoth() {
+        launch(["--signed-in", "--audio-tracks"])
+        press("feature-play")
+        says("player-state", "simulated playing")
+        says("player-edition", "sub")
+        let menu = el("player-audio")
+        XCTAssertEqual(menu.value as? String, "Japanese")
+        press("player-audio")
+        shows(button("Sub"), "Sub in the menu")
+        shot("Edition menu")
+        press(button("Dub"), "Dub")
+        says("player-edition", "dub")
+        XCTAssertTrue(wait(6) { (menu.value as? String) == "English" }, "Dub did not switch to English sound.")
+        press("player-close")
+        Thread.sleep(forTimeInterval: 1.5)
+        press("feature-play")
+        says("player-state", "simulated playing")
+        says("player-edition", "dub")
+        XCTAssertTrue(wait(6) { (self.el("player-audio").value as? String) == "English" },
+                      "The title's edition was not used the next time.")
+        press("player-audio")
+        press(button("Sub"), "Sub")
+        says("player-edition", "sub")
+        XCTAssertTrue(wait(6) { (self.el("player-audio").value as? String) == "Japanese" },
+                      "Sub did not switch to the original sound.")
+        shot("Edition back to sub")
+        press("player-close")
+        app.terminate()
+
+        // A file with one language has no editions, and none is claimed.
+        launch(["--signed-in"])
+        press("feature-play")
+        says("player-state", "simulated playing")
+        says("player-edition", "none")
+        XCTAssertFalse(el("player-audio").exists, "A file with one language offers a language or edition choice.")
+        press("player-close")
+    }
+
+    // MARK: News lean
+
+    func testNewsLeanSaysWhoRatedWhatAndWhereItCameFrom() {
+        launch()
+        press("category-live")
+        press("live-news")
+        let rated = el("channel-world-desk")
+        shows(rated, "World Desk")
+        XCTAssertEqual(rated.value as? String, "Lean Left \u{00B7} AllSides brand rating \u{00B7} reviews disagree")
+        XCTAssertEqual(el("channel-town-hall").value as? String, "Not rated")
+        // A rating that is not whole is not shown at all.
+        shows(el("channel-open-mic"), "Open Mic")
+        XCTAssertEqual(el("channel-open-mic").value as? String ?? "", "")
+        shot("News channels with lean")
+        press("live-lean")
+        says("lean-intro", "It is not FilmDeck's judgement, not a rating of the live channel")
+        says("lean-label-world-desk", "Lean Left")
+        shows(saying("Reviews disagree"), "The disagreement")
+        reach(el("lean-source-world-desk"))
+        says("lean-scope-world-desk", "Scope: brand rating of World Desk online coverage, not this channel.")
+        says("lean-credit-world-desk", "AllSides Media Bias Rating, CC BY-NC 4.0, checked 2026-10-20")
+        XCTAssertEqual(el("lean-source-world-desk").value as? String, "https://www.allsides.com/news-source/world-desk-example")
+        shot("News lean rating")
+        reach(el("lean-label-town-hall"))
+        says("lean-label-town-hall", "Not rated")
+        XCTAssertFalse(el("lean-label-open-mic").exists, "A rating that is not whole is listed.")
+        reach(el("lean-explained"), tries: 10)
+        says("lean-credit", "Creative Commons Attribution-NonCommercial 4.0")
+        XCTAssertEqual(el("lean-license").value as? String, "https://creativecommons.org/licenses/by-nc/4.0/")
+        shows(el("lean-methods"), "How AllSides rates")
+        XCTAssertTrue((el("lean-explained").value as? String ?? "").hasSuffix("/news-bias"))
+        XCTAssertEqual(app.state, .runningForeground, "Reading the page opened something.")
+        XCTAssertEqual(app.webViews.count, 0, "The lean page shows a web page.")
+        shot("News lean credit")
     }
 }

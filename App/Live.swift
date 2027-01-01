@@ -10,9 +10,35 @@ struct Channel: Decodable, Identifiable {
     let quality: String?
     let logoUrl: String?
     let now: Program?
+    // The guide's two lean fields for a news channel: a rating, or why there
+    // is none. One that is not whole is not shown.
+    var bias: Lean? = nil
+    var biasNote: LeanNote? = nil
+    var lean: Lean? { bias?.usable == true ? bias : nil }
+    var leanNote: LeanNote? { lean == nil && biasNote?.usable == true ? biasNote : nil }
+    var leanLine: String? { lean?.line ?? leanNote?.title }
     var route: String? {
         guard id.range(of: #"^[a-z0-9][a-z0-9-]{0,63}\z"#, options: .regularExpression) != nil else { return nil }
         return "/live/\(id)?format=json"
+    }
+}
+
+extension Channel {
+    private enum CodingKeys: String, CodingKey {
+        case id, name, category, country, quality, logoUrl, now, bias, biasNote
+    }
+    init(from decoder: Decoder) throws {
+        let box = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(id: try box.decode(String.self, forKey: .id),
+                  name: try box.decode(String.self, forKey: .name),
+                  category: try box.decode(String.self, forKey: .category),
+                  country: try box.decodeIfPresent(String.self, forKey: .country),
+                  quality: try box.decodeIfPresent(String.self, forKey: .quality),
+                  logoUrl: try box.decodeIfPresent(String.self, forKey: .logoUrl),
+                  now: try box.decodeIfPresent(Program.self, forKey: .now))
+        // A rating that cannot be read leaves the channel playable, unrated.
+        bias = (try? box.decodeIfPresent(Lean.self, forKey: .bias)) ?? nil
+        biasNote = (try? box.decodeIfPresent(LeanNote.self, forKey: .biasNote)) ?? nil
     }
 }
 
@@ -33,6 +59,7 @@ private struct Guide: Decodable {
     struct Category: Decodable, Identifiable { let id: String; let label: String }
     let categories: [Category]
     let channels: [Channel]
+    var biasExplainPath: String?
 }
 
 struct Scores: Decodable {
@@ -163,6 +190,36 @@ struct LiveView: View {
                     }
                     .scrollIndicators(.hidden)
                     if category == "sports" { sports } else if category == "all" { scoreboard }
+                    if category == "news", let guide, guide.channels.contains(where: { $0.leanLine != nil }) {
+                        NavigationLink {
+                            LeanPage(channels: guide.channels.filter { $0.leanLine != nil },
+                                     explained: Lean.explained(guide.biasExplainPath))
+                        } label: {
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("News lean")
+                                        .font(.deck(16, .semibold, relativeTo: .headline))
+                                        .foregroundStyle(Palette.text)
+                                    Text("Who rated each channel's brand, what it covers and the sources.")
+                                        .font(.deck(13, .medium, relativeTo: .footnote))
+                                        .foregroundStyle(Palette.mute)
+                                        .multilineTextAlignment(.leading)
+                                }
+                                Spacer(minLength: 8)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(Palette.mute)
+                                    .accessibilityHidden(true)
+                            }
+                            .padding(14)
+                            .frame(minHeight: 56)
+                            .background(Palette.raised, in: .rect(cornerRadius: Palette.corner))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, Palette.gutter)
+                        .accessibilityIdentifier("live-lean")
+                    }
                 }
                 SectionTitle(text: "Channels").padding(.horizontal, Palette.gutter)
                 if failed {
@@ -257,6 +314,14 @@ struct LiveView: View {
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
                     }
+                    // A brand's rating by a named rater, never of this channel.
+                    if let lean = channel.leanLine {
+                        Text(lean)
+                            .font(.deck(12, .medium, relativeTo: .caption))
+                            .foregroundStyle(Palette.mute)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
                 }
                 Spacer(minLength: 8)
                 Image(systemName: "play.fill")
@@ -269,6 +334,7 @@ struct LiveView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Watch \(channel.name)")
+        .accessibilityValue(channel.leanLine ?? "")
         .accessibilityIdentifier("channel-" + channel.id)
         .padding(.leading, Palette.gutter)
         .padding(.trailing, 8)
@@ -336,6 +402,7 @@ struct LiveView: View {
             if buckets.isEmpty {
                 let words = scores.empty(shown)
                 StateNotice(title: words.title, detail: words.detail, symbol: "sportscourt")
+                    .accessibilityElement(children: .combine)
                     .accessibilityIdentifier("sports-empty")
             }
         } else if !scoreError {

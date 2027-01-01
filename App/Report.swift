@@ -664,7 +664,37 @@ extension ReportFailure {
 
 // What FilmDeck is and how it treats what it knows, in the site's own words
 // where they apply to the app.
+// The address FilmDeck's own page gives under Contact. It is read from that
+// page each time it is asked for, so the app carries no address of its own
+// and always shows the one the site shows.
+enum SiteContact {
+    static func address(in page: String) -> String? {
+        guard let start = page.range(of: #"data-legal-pane="contact""#),
+              let end = page.range(of: "</section>", range: start.upperBound..<page.endIndex) else { return nil }
+        let pane = page[start.upperBound..<end.lowerBound]
+        let shape = #"mailto:[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63}){1,4}""#
+        guard let found = pane.range(of: shape, options: .regularExpression) else { return nil }
+        let address = String(pane[found].dropFirst("mailto:".count).dropLast())
+        return address.count <= 120 && !address.contains("..") ? address : nil
+    }
+
+    static func load() async -> String? {
+        guard let data = try? await Site.data("/"), data.count <= 4_000_000,
+              let page = String(data: data, encoding: .utf8) else { return nil }
+        return address(in: page)
+    }
+}
+
 struct AboutView: View {
+    private enum Contact: Equatable {
+        case loading
+        case found(String)
+        case missing
+    }
+    @State private var contact = Contact.loading
+    @State private var copied = false
+    @State private var retry = 0
+
     private struct Part: Identifiable {
         let id: String
         let title: String
@@ -678,8 +708,10 @@ struct AboutView: View {
             "Artwork and metadata come from IMDb, OMDb and Cinemeta and belong to their respective owners."
         ]),
         Part(id: "help", title: "Help", lines: [
-            "Open Profile, then choose Report a problem or Request a title. Include the title and what happened so it can be looked into.",
-            "Rights and takedown notices are handled through the DMCA section of FilmDeck's website."
+            "Open Profile, then choose Report a problem or Request a title. Include the title and what happened so it can be looked into."
+        ]),
+        Part(id: "contact", title: "Contact", lines: [
+            "For anything else, including rights and takedown correspondence, write to the address FilmDeck's page gives."
         ]),
         Part(id: "terms", title: "Terms", lines: [
             "FilmDeck is provided as-is, with no warranty of availability, accuracy or fitness for any purpose. Sources are third-party and can change or disappear without notice.",
@@ -691,6 +723,11 @@ struct AboutView: View {
             "Guest lists, viewing progress and appearance settings stay on this iPhone. An account privately syncs your saved films, viewing history and progress across your devices. Downloads stay on the iPhone that made them.",
             "Watch time counts toward the Loserboard for signed-in accounts. What you watched is shown to others only while you turn sharing on in Profile.",
             "Playback requests identify the title and episode and may include your resume position. FilmDeck, its hosting providers and media sources process the network information needed to serve those requests."
+        ]),
+        Part(id: "dmca", title: "Rights and takedowns", lines: [
+            "FilmDeck indexes third-party sources and may temporarily cache media pieces during playback. Rights concerns about a title or its playback can be sent to the contact address above.",
+            "If you own the rights to a title indexed here and want it removed from the catalog, send a notice that includes: the exact title and IMDb identifier, proof of your rights or authority to act, your contact details, and a good-faith statement that the use is not authorised.",
+            "Valid notices are actioned by removing the identity from the catalog. Repeat or automated notices without the identity information above cannot be processed."
         ])
     ]
 
@@ -710,6 +747,7 @@ struct AboutView: View {
                                 .foregroundStyle(Palette.dim)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
+                        if part.id == "contact" { reach }
                     }
                 }
             }
@@ -721,5 +759,48 @@ struct AboutView: View {
         .background(Palette.canvas)
         .navigationTitle("About FilmDeck")
         .navigationBarTitleDisplayMode(.inline)
+        .task(id: retry) {
+            contact = .loading
+            copied = false
+            if let address = await SiteContact.load() { contact = .found(address) } else { contact = .missing }
+        }
+    }
+
+    // The address as the site gives it right now. It can be copied. Nothing
+    // opens and nothing is sent from here.
+    @ViewBuilder private var reach: some View {
+        switch contact {
+        case .loading:
+            ProgressView().tint(Palette.dim).frame(minHeight: 44)
+        case .found(let address):
+            VStack(alignment: .leading, spacing: 4) {
+                Text(address)
+                    .font(.deck(16, .semibold, relativeTo: .headline))
+                    .foregroundStyle(Palette.text)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("about-contact-address")
+                Button(copied ? "Copied" : "Copy address") {
+                    UIPasteboard.general.string = address
+                    copied = true
+                }
+                .font(.deck(15, .semibold, relativeTo: .subheadline))
+                .foregroundStyle(Palette.text)
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("about-contact-copy")
+            }
+        case .missing:
+            VStack(alignment: .leading, spacing: 4) {
+                Text("The address could not be read from FilmDeck's page. Check your connection and try again.")
+                    .font(.deck(15, relativeTo: .subheadline))
+                    .foregroundStyle(Palette.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("about-contact-missing")
+                Button("Try again") { retry += 1 }
+                    .font(.deck(15, .semibold, relativeTo: .subheadline))
+                    .foregroundStyle(Palette.text)
+                    .frame(minHeight: 44)
+                    .accessibilityIdentifier("about-contact-retry")
+            }
+        }
     }
 }

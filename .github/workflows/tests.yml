@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [screens, account, appearance, playback]
+        suite: [screens, account, appearance, playback, sync]
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 120
     steps:
@@ -99,7 +99,8 @@ jobs:
           SIMULATOR: ${{ steps.simulator.outputs.udid }}
         run: |
           # Run each test in one suite. Screens includes new cases by default.
-          extra=(FilmDeckUITests/FilmDeckLookTests FilmDeckUITests/FilmDeckLiveTests)
+          # The Loserboard, title sheet, search and sync cases run beside them.
+          extra=(FilmDeckUITests/FilmDeckLookTests FilmDeckUITests/FilmDeckLiveTests FilmDeckUITests/FilmDeckBoardTests)
           account=()
           while read -r name; do
             account+=("FilmDeckUITests/FilmDeckUITests/$name")
@@ -114,6 +115,7 @@ jobs:
               for test in "${account[@]}"; do selectors+=("-only-testing:$test"); done ;;
             appearance) selectors+=("-only-testing:${extra[0]}") ;;
             playback) selectors+=("-only-testing:${extra[1]}") ;;
+            sync) selectors+=("-only-testing:${extra[2]}") ;;
           esac
           # Observe only the synthetic Profile test. No real accounts are used.
           if [[ "${{ matrix.suite }}" == appearance && "${{ inputs.record_profile }}" == true ]]; then
