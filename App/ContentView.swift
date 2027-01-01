@@ -412,6 +412,9 @@ struct Art: View {
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
+            // A filled picture is wider or taller than its frame. Clipping only
+            // hides the rest, so touches are held to the frame as well.
+            .contentShape(Rectangle())
         }
         .accessibilityHidden(true)
     }
@@ -580,9 +583,10 @@ struct ShelfPage: View {
     }
 }
 
-// A wide card with a progress line, for a title in progress. It opens the
-// title's page at the episode it stopped on, where Resume picks up the spot.
-// Holding it offers the same two choices without leaving the row.
+// A wide card with a progress line, for a title in progress. All of it, the
+// picture, the progress line and the words, opens the title's page at the
+// episode it stopped on. Nothing on the card starts the player: Resume is on
+// the page. Holding the card offers only to take it out of the row.
 struct ContinueCard: View {
     @Environment(Deck.self) private var deck
     let record: Record
@@ -602,11 +606,12 @@ struct ContinueCard: View {
                     .font(.deck(12, .medium, relativeTo: .caption))
                     .foregroundStyle(Palette.mute).lineLimit(1)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
             .contentShape(.contextMenuPreview, .rect(cornerRadius: Palette.corner))
         }
         .buttonStyle(.plain)
         .contextMenu {
-            Button("Resume", systemImage: "play.fill") { deck.play(item) }
             Button("Remove from Continue Watching", systemImage: "minus.circle", role: .destructive) {
                 Task { await deck.library.stopWatching(item.film) }
             }

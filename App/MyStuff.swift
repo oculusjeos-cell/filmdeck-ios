@@ -397,22 +397,34 @@ struct LibraryView: View {
                         }
                     }
                     Spacer(minLength: 0)
+                    if stack == .continueWatching {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Palette.mute)
+                            .frame(width: 36, height: 44)
+                            .accessibilityHidden(true)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(item.heading)
             .accessibilityIdentifier("library-" + item.film.id)
-            Button { deck.play(item) } label: {
-                Image(systemName: "play.fill")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(Palette.text)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
+            // A title in progress has no Play of its own here: the whole row
+            // opens its page, where the episode can be changed before Resume.
+            if stack != .continueWatching {
+                Button { deck.play(item) } label: {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(Palette.text)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Play \(item.heading)")
+                .accessibilityIdentifier("library-play-" + item.film.id)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Play \(item.heading)")
-            .accessibilityIdentifier("library-play-" + item.film.id)
             Menu {
                 Button(mode.removal, systemImage: "trash", role: .destructive) {
                     Task { await library.remove(record, from: stack) }

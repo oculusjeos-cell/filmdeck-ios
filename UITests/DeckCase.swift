@@ -60,6 +60,70 @@ class DeckCase: XCTestCase {
         }
     }
 
+    // A tap at a point of the screen, the way a finger lands: it goes to
+    // whatever is on top there, not to an element the test names.
+    func tapScreen(_ point: CGPoint) {
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
+            .withOffset(CGVector(dx: point.x, dy: point.y)).tap()
+    }
+
+    // A slow drag between two points of the screen, held at the end so the page stops.
+    func dragScreen(from start: CGPoint, to end: CGPoint) {
+        let origin = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
+        let from = origin.withOffset(CGVector(dx: start.x, dy: start.y))
+        let to = origin.withOffset(CGVector(dx: end.x, dy: end.y))
+        from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.4)
+        Thread.sleep(forTimeInterval: 0.4)
+    }
+
+    // The lowest line a finger can reach a page at: the top of the tab bar.
+    var reachFloor: CGFloat {
+        let bar = app.tabBars.firstMatch
+        let screen = app.windows.firstMatch.frame
+        return (bar.exists ? min(bar.frame.minY, screen.maxY) : screen.maxY) - 8
+    }
+
+    // Taps spots of one element by their place on the screen. Each spot is a
+    // share of the element's width and height. Every tap has to open the
+    // title's page and must not start the player. A spot that is off the
+    // screen, above the given line or under the tab bar is passed over and
+    // written down. Returns how many spots were tapped.
+    @discardableResult
+    func spotsOpenDetails(_ id: String, title: String, spots: [(name: String, x: CGFloat, y: CGFloat)],
+                          below ceiling: CGFloat, arrange: () -> Void = {},
+                          file: StaticString = #filePath, line: UInt = #line) -> Int {
+        var tapped = 0
+        for spot in spots {
+            let target = el(id)
+            shows(target, id, file: file, line: line)
+            arrange()
+            let frame = target.frame
+            let screen = app.windows.firstMatch.frame
+            let point = CGPoint(x: frame.minX + frame.width * spot.x, y: frame.minY + frame.height * spot.y)
+            guard point.x > 6, point.x < screen.maxX - 6, point.y > ceiling, point.y < reachFloor else {
+                note("Passed over \(spot.name) of \(id)", "\(point) is out of reach. Frame \(frame).")
+                continue
+            }
+            tapScreen(point)
+            tapped += 1
+            let opened = el("detail-title").waitForExistence(timeout: 8)
+            Thread.sleep(forTimeInterval: 0.7)
+            let playing = el("player-title").exists || el("player-state").exists
+            if !opened || playing {
+                note("Tap on \(spot.name) of \(id)", "At \(point) in \(frame): page opened \(opened), player showing \(playing).")
+                shot("Tap on \(spot.name) of \(id) went wrong")
+            }
+            XCTAssertFalse(playing, "A tap on \(spot.name) of \(id) at \(point) started the player.", file: file, line: line)
+            XCTAssertTrue(opened, "A tap on \(spot.name) of \(id) at \(point) did not open the title's page.",
+                          file: file, line: line)
+            guard opened, !playing else { return tapped }
+            says("detail-title", title, file: file, line: line)
+            back(file: file, line: line)
+            leaves(el("detail-title"), "The title's page", file: file, line: line)
+        }
+        return tapped
+    }
+
     // Pulls the page down from its top, the way a finger asks for a fresh copy.
     func pull() {
         let window = app.windows.firstMatch
