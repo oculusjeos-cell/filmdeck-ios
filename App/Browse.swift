@@ -33,7 +33,10 @@ struct HomeView: View {
         .background(Palette.canvas)
         .toolbar(.hidden, for: .navigationBar)
         .task(id: section) { await keepCurrent() }
-        .task(id: Taste.signature(deck.library.data)) { await deck.learnTastes() }
+        .task(id: Taste.signature(deck.library.data)) {
+            await deck.learnTastes()
+            await deck.checkEpisodes()
+        }
         .onChange(of: phase) { _, new in
             // Back in the app: anything older than a minute is asked for again.
             if new == .active, deck.destination == nil, let kind = section.kind {
@@ -59,12 +62,14 @@ struct HomeView: View {
         let rows = waiting ? [] : feeds.rows(kind, catalog: deck.catalog)
         let lead = waiting ? [] : deck.featured(kind)
         let watching = deck.library.data.continueWatching
+        let mine = waiting ? [] : deck.forYou(kind, lead: lead)
         return VStack(spacing: 0) {
             FeedNotice(standing: standing) { Task { await feeds.refresh(section: kind, olderThan: 0) } }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: Palette.section) {
                     if !lead.isEmpty { Spotlight(films: lead).id(lead.map(\.id).joined(separator: ",")) }
                     if !watching.isEmpty { continueRail(watching) }
+                    if !mine.isEmpty { ShelfView(title: "For You", films: mine) }
                     if waiting {
                         ProgressView().tint(Palette.dim).frame(maxWidth: .infinity, minHeight: 240)
                     } else if rows.isEmpty {
@@ -84,14 +89,19 @@ struct HomeView: View {
             }
         }
         .overlay(alignment: .topLeading) {
-            if deck.mode != .normal { probes(kind, lead: lead) }
+            if deck.mode != .normal { probes(kind, lead: lead, mine: mine) }
         }
     }
 
     // For test runs: the rows as they stand, how each list answered, and the
     // featured titles in order.
-    private func probes(_ kind: SectionKind, lead: [Film]) -> some View {
+    private func probes(_ kind: SectionKind, lead: [Film], mine: [Film]) -> some View {
         HStack(spacing: 1) {
+            Color.clear
+                .frame(width: 1, height: 1)
+                .accessibilityElement()
+                .accessibilityLabel(mine.map(\.id).joined(separator: ","))
+                .accessibilityIdentifier("home-foryou")
             Color.clear
                 .frame(width: 1, height: 1)
                 .accessibilityElement()
@@ -275,7 +285,7 @@ private struct Spotlight: View {
         let item = deck.library.resume(film)
         return VStack(alignment: .leading, spacing: 12) {
             Spacer(minLength: 0)
-            NavigationLink(value: item) {
+            TitleLink(item: item) { source in
                 VStack(alignment: .leading, spacing: 8) {
                     LogoArt(film: film, height: low ? 48 : 64, size: 28, onArt: true)
                     if !film.meta.isEmpty {
@@ -287,14 +297,15 @@ private struct Spotlight: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
+                .titleSource(source)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(film.title + ", " + film.meta)
             .accessibilityIdentifier("feature-" + film.id)
             HStack(spacing: 12) {
                 PlayButton(item: item, id: "feature-play")
-                NavigationLink(value: item) {
-                    Label("More info", systemImage: "info.circle")
+                TitleLink(item: item) { source in
+                    Label("More info", systemImage: "info.circle").titleSource(source)
                 }
                 .buttonStyle(QuietButtonStyle())
                 .accessibilityIdentifier("feature-info")
@@ -446,7 +457,7 @@ struct SearchView: View {
     var body: some View {
         VStack(spacing: 0) {
             DeckHeader(title: "Search")
-            field
+            bar
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
                     if input.isEmpty {
@@ -501,6 +512,27 @@ struct SearchView: View {
         .frame(minHeight: 48)
         .background(Palette.raised, in: .rect(cornerRadius: Palette.corner))
         .overlay(RoundedRectangle(cornerRadius: Palette.corner).strokeBorder(focused ? Palette.strongLine : Palette.line))
+    }
+
+    // The field, and the way into a search by actor, director, genre, years
+    // and score. What is typed so far goes along as the title.
+    private var bar: some View {
+        HStack(spacing: 10) {
+            field
+            NavigationLink(value: FindRoute(query: FindQuery(title: input))) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(Palette.text)
+                    .frame(width: 48, height: 48)
+                    .background(Palette.raised, in: .rect(cornerRadius: Palette.corner))
+                    .overlay(RoundedRectangle(cornerRadius: Palette.corner).strokeBorder(Palette.line))
+                    .contentShape(.rect(cornerRadius: Palette.corner))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Advanced search")
+            .accessibilityHint("Search by actor, director, genre, year and rating")
+            .accessibilityIdentifier("search-advanced")
+        }
         .padding(.horizontal, Palette.gutter)
         .padding(.bottom, 8)
     }
@@ -515,6 +547,20 @@ struct SearchView: View {
         } else if found.isEmpty {
             StateNotice(title: "No results for \"\(input)\"", detail: "Check the spelling or try another title.",
                         symbol: "magnifyingglass")
+            // A name that is no title may still be a person.
+            HStack(spacing: 12) {
+                NavigationLink(value: FindRoute(query: FindQuery(actor: input))) { Text("Search actors") }
+                    .accessibilityIdentifier("search-as-actor")
+                NavigationLink(value: FindRoute(query: FindQuery(director: input))) { Text("Search directors") }
+                    .accessibilityIdentifier("search-as-director")
+            }
+            .buttonStyle(QuietButtonStyle())
+            .padding(.horizontal, Palette.gutter)
+            // Not in FilmDeck yet: it can be asked for.
+            NavigationLink { RequestView(title: input) } label: { Text("Request this title") }
+                .buttonStyle(QuietButtonStyle())
+                .padding(.horizontal, Palette.gutter)
+                .accessibilityIdentifier("search-request")
         } else {
             FilmGrid(films: found)
         }

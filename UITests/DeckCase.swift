@@ -131,7 +131,7 @@ class DeckCase: XCTestCase {
             guard opened, !playing else { return tapped }
             XCTAssertTrue(page.label.contains(title), "A tap on \(spot.name) of \(id) opened \"\(page.label)\".",
                           file: file, line: line)
-            app.navigationBars.buttons.element(boundBy: 0).tap()
+            back(file: file, line: line)
             leaves(page, "The title's page", file: file, line: line)
         }
         return tapped
@@ -241,6 +241,8 @@ class DeckCase: XCTestCase {
     // The tab bar shrinks while a page scrolls down. Scrolling back up, or a
     // tap on what is left of it, brings every tab back.
     func tab(_ name: String, file: StaticString = #filePath, line: UInt = #line) {
+        // A title's sheet covers the tabs. It closes first, the way a viewer would.
+        if el("detail-close").exists { closeDetail(file: file, line: line) }
         let target = app.tabBars.buttons[name].firstMatch
         if !(target.exists && target.isHittable) { restoreTabs() }
         shows(target, name + " tab", file: file, line: line)
@@ -307,8 +309,87 @@ class DeckCase: XCTestCase {
         }
     }
 
+    // One step back. Inside a title's sheet that is the page before, and
+    // from the sheet's first page it is the sheet's own close button.
     func back(file: StaticString = #filePath, line: UInt = #line) {
+        if el("detail-close").exists {
+            var pop = app.navigationBars.buttons
+                .matching(NSPredicate(format: "identifier == 'BackButton' OR label == 'Back'")).firstMatch
+            if !pop.exists {
+                // A back button that carries the last page's name instead.
+                let first = app.navigationBars.buttons.element(boundBy: 0)
+                if first.exists, !["detail-close", "detail-share"].contains(first.identifier) { pop = first }
+            }
+            if pop.exists && pop.isHittable {
+                pop.tap()
+                Thread.sleep(forTimeInterval: 0.7)
+            } else {
+                closeDetail(file: file, line: line)
+            }
+            return
+        }
         press(app.navigationBars.buttons.element(boundBy: 0), "Back", file: file, line: line)
+    }
+
+    // MARK: Title sheet
+
+    // Closes a title's sheet with its close button and waits for it to go.
+    func closeDetail(file: StaticString = #filePath, line: UInt = #line) {
+        let close = el("detail-close")
+        shows(close, "Close on the title's sheet", file: file, line: line)
+        close.tap()
+        leaves(close, "The title's sheet", file: file, line: line)
+        Thread.sleep(forTimeInterval: 0.6)
+    }
+
+    // A title's sheet opens at its full height: its close button sits at the
+    // top of the screen, where a half-open sheet has it near the middle.
+    func detailOpensFull(_ place: String, file: StaticString = #filePath, line: UInt = #line) {
+        let close = el("detail-close")
+        shows(close, "Close on the title's sheet from " + place, file: file, line: line)
+        let screen = app.windows.firstMatch.frame.height
+        let full = wait(4) { close.frame.minY < screen * 0.2 }
+        note("Title sheet height from " + place, "Close at \(close.frame.minY) of \(screen) points.")
+        if !full { shot("Title sheet not at full height from " + place) }
+        XCTAssertTrue(full, "The title's sheet did not open at its full height from \(place).", file: file, line: line)
+        XCTAssertGreaterThanOrEqual(close.frame.height, 44, "Close is too small to press.", file: file, line: line)
+    }
+
+    // Drags a title's sheet off the bottom of the screen from its top edge.
+    func dragDetailAway(file: StaticString = #filePath, line: UInt = #line) {
+        let close = el("detail-close")
+        shows(close, "Close on the title's sheet", file: file, line: line)
+        let window = app.windows.firstMatch
+        var tries = 2
+        while tries > 0 && close.exists {
+            let from = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0))
+                .withOffset(CGVector(dx: 0, dy: close.frame.midY))
+            let to = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.99))
+            from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .fast, thenHoldForDuration: 0)
+            _ = wait(2) { !close.exists }
+            tries -= 1
+        }
+        leaves(close, "The title's sheet after a drag", file: file, line: line)
+        Thread.sleep(forTimeInterval: 0.6)
+    }
+
+    // Once a title's sheet is gone, what opened it is back where it was.
+    func rests(_ source: XCUIElement, at place: CGRect, after way: String,
+               file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(wait(5) { source.exists && source.isHittable },
+                      "The card is out of reach after \(way).", file: file, line: line)
+        let now = source.frame
+        note("Card after " + way, "\(now), was \(place)")
+        XCTAssertTrue(abs(now.midX - place.midX) < 1 && abs(now.midY - place.midY) < 1 && abs(now.width - place.width) < 1,
+                      "The card moved after \(way): \(now), was \(place).", file: file, line: line)
+    }
+
+    // The number after a name in a probe's words, such as credited=4000.
+    func figure(_ name: String, in id: String) -> Int {
+        for part in words(id).components(separatedBy: " ") where part.hasPrefix(name + "=") {
+            return Int(part.dropFirst(name.count + 1)) ?? -1
+        }
+        return -1
     }
 
     func words(_ id: String) -> String {

@@ -59,6 +59,11 @@ enum Fixtures {
         return entry
     }
 
+    // An episode watched to the end some days ago.
+    static func finished(_ catalog: Catalog, _ id: String, season: Int, episode: Int, daysAgo: Double) -> Record? {
+        record(catalog, id, season: season, episode: episode, progress: 1, length: 2_820, daysAgo: daysAgo)
+    }
+
     // What a guest has on the phone before signing in.
     static func guestLibrary(_ catalog: Catalog) -> LibraryData {
         var data = LibraryData()
@@ -101,12 +106,63 @@ enum Fixtures {
 final class FixtureTransport: Transport, @unchecked Sendable {
     private struct Patch: Decodable {
         struct Change: Decodable {
-            let collection: Stack
-            let key: String
-            let entry: Record?
+            let change: LibraryChange
+            private enum Keys: String, CodingKey { case collection, key, entry }
+
+            init(from decoder: Decoder) throws {
+                let box = try decoder.container(keyedBy: Keys.self)
+                let key = try box.decode(String.self, forKey: .key)
+                let name = try box.decode(String.self, forKey: .collection)
+                if name == "preferences" {
+                    // A synced choice: "playback", or one title's own.
+                    guard key == Preference.playback || Site.validID(key) else { throw URLError(.cannotParseResponse) }
+                    let choice = try box.decode(Preference.self, forKey: .entry)
+                    guard choice.ts > 0 else { throw URLError(.cannotParseResponse) }
+                    change = LibraryChange(preference: choice, key: key)
+                } else {
+                    guard let stack = Stack(rawValue: name) else { throw URLError(.cannotParseResponse) }
+                    change = LibraryChange(collection: stack, key: key,
+                                           entry: try box.decodeIfPresent(Record.self, forKey: .entry))
+                }
+            }
         }
         let changes: [Change]
     }
+
+    // One watch session as the service keeps it.
+    private struct Lease {
+        let mediaKey: String
+        let group: String
+        let issuedAt: Int
+        var lastSequence = 0
+        var lastEnd = 0
+        var closed = false
+        // When a newer session took the count from this one.
+        var cutoff: Int?
+        var receipts: [Int: String] = [:]
+        var credits: [Int: Int] = [:]
+    }
+
+    // Public film credits for the in-depth search and the title pages.
+    private static let people: [String: (cast: [String], director: [String])] = [
+        "tt1375666": (["Leonardo DiCaprio", "Joseph Gordon-Levitt", "Elliot Page"], ["Christopher Nolan"]),
+        "tt0816692": (["Matthew McConaughey", "Anne Hathaway"], ["Christopher Nolan"]),
+        "tt15398776": (["Cillian Murphy", "Emily Blunt"], ["Christopher Nolan"]),
+        "tt1877830": (["Robert Pattinson", "Zo\u{00EB} Kravitz"], ["Matt Reeves"]),
+        "tt1160419": (["Timoth\u{00E9}e Chalamet", "Zendaya"], ["Denis Villeneuve"]),
+        "tt0903747": (["Bryan Cranston", "Aaron Paul", "Anna Gunn"], [])
+    ]
+
+    // The Loserboard's other accounts. None of them is a real person.
+    private static let viewers: [(name: String, total: Int)] = {
+        var out = [("cinephile_kay", 151_920_000), ("slowburn", 64_800_000), ("reel.nomad", 3_000_000)]
+        for number in 1...26 { out.append((String(format: "viewer%02d", number), 60_000_000 - number * 2_000_000)) }
+        return out
+    }()
+    private static let ownBase = ["movies": 30_000_000, "shows": 15_000_000]
+    private static let channels: Set<String> = ["court-one", "world-desk", "cinema-classics", "pitch-side"]
+    private static let groups = [("movies", "Movies"), ("docs", "Docs"), ("shows", "Shows"), ("anime", "Anime"),
+                                 ("sports", "Sports"), ("live", "Live TV")]
 
     private static let guide = #"""
     {"categories":[{"id":"sports","label":"Sports"},{"id":"news","label":"News"},{"id":"movies","label":"Movies"}],
@@ -118,11 +174,18 @@ final class FixtureTransport: Transport, @unchecked Sendable {
      ]}
     """#
     private static let scores = #"""
-    {"stale":false,"games":[
-      {"id":"g1","league":"cup","detail":"Q3 4:12","state":"in","start":1766000000000,
+    {"stale":false,"generatedAt":1766000400000,
+     "leagues":[{"id":"nfl","name":"NFL","sport":"football"},{"id":"mlb","name":"MLB","sport":"baseball","available":false},
+                {"id":"nba","name":"NBA","sport":"basketball"},{"id":"nhl","name":"NHL","sport":"hockey"}],
+     "games":[
+      {"id":"nba-1","league":"nba","detail":"Q3 4:12","state":"in","start":1766000000000,"broadcasts":["Court One"],
        "home":{"short":"Harbor","score":"78"},"away":{"short":"Rivers","score":"74"}},
-      {"id":"g2","league":"league","detail":"Final","state":"post","start":1765990000000,
-       "home":{"short":"North","score":"27","winner":true},"away":{"short":"South","score":"24","winner":false}}
+      {"id":"nfl-1","league":"nfl","detail":"Final","state":"post","start":1765990000000,"broadcasts":["Pitch Side"],
+       "home":{"short":"North","score":"27","winner":true},"away":{"short":"South","score":"24","winner":false}},
+      {"id":"nfl-2","league":"nfl","detail":"","state":"pre","start":1766090000000,"broadcasts":[],
+       "home":{"short":"Lakes"},"away":{"short":"Pines"}},
+      {"id":"nhl-1","league":"nhl","detail":"","state":"pre","start":1766050000000,
+       "home":{"short":"Frost"},"away":{"short":"Gale"}}
     ]}
     """#
     private static let cookie = "__Host-filmdeck-session=fixture-session; Path=/; Secure; HttpOnly; SameSite=Lax"
@@ -147,6 +210,7 @@ final class FixtureTransport: Transport, @unchecked Sendable {
     ]
     private let expireSession: Bool
     private let reportDown: Bool
+    private let newEpisode: Bool
     // The service says its charts are old.
     private let feedsStale: Bool
     // Every list fails the second time it is asked for, then answers again.
@@ -155,6 +219,22 @@ final class FixtureTransport: Transport, @unchecked Sendable {
     private let feedsShift: Bool
     // The service has only its first lists, and says nothing about their age.
     private let feedsBare: Bool
+    // The Loserboard has nobody on it, or cannot be reached.
+    private let boardEmpty: Bool
+    private let boardDown: Bool
+    // A shared history changes while its second page is being read.
+    private let boardChanged: Bool
+    // Watch sessions cannot be opened, or another device has the count.
+    private let watchDown: Bool
+    private let watchElsewhere: Bool
+    private let findDown: Bool
+    // Another device changes the sharing choice before this one saves its own.
+    private var sharingStale: Bool
+    private var sharing: Bool
+    private var sharingRevision = 3
+    private var leases: [String: Lease] = [:]
+    private var holder: String?
+    private var credited: [String: Int] = [:]
     private var asks: [String: Int] = [:]
     private var reports = 0
     private var library: LibraryData
@@ -178,7 +258,20 @@ final class FixtureTransport: Transport, @unchecked Sendable {
         feedsCut = arguments.contains("--feeds-cut")
         feedsShift = arguments.contains("--feeds-shift")
         feedsBare = arguments.contains("--feeds-bare")
+        boardEmpty = arguments.contains("--board-empty")
+        boardDown = arguments.contains("--board-down")
+        boardChanged = arguments.contains("--board-changed")
+        watchDown = arguments.contains("--watch-down")
+        watchElsewhere = arguments.contains("--watch-elsewhere")
+        findDown = arguments.contains("--find-down")
+        sharingStale = arguments.contains("--privacy-stale")
+        sharing = arguments.contains("--share-history")
         library = Fixtures.accountLibrary(catalog)
+        newEpisode = arguments.contains("--new-episode")
+        if newEpisode, let caught = Fixtures.finished(catalog, "tt0903747", season: 2, episode: 3, daysAgo: 1) {
+            // The account finished an episode yesterday, and the next one has aired since.
+            library.history.insert(caught, at: 0)
+        }
         if arguments.contains("--drive") {
             imports = [
                 DriveItem(imdb: "tt1160419", mediaKey: "tt1160419", title: "Dune", year: 2021,
@@ -395,6 +488,14 @@ final class FixtureTransport: Transport, @unchecked Sendable {
         return (200, out)
     }
 
+    // A calendar day in UTC, as the service writes air dates.
+    private static func day(daysAgo: Int) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+        let parts = calendar.dateComponents([.year, .month, .day], from: Date().addingTimeInterval(-86_400 * Double(daysAgo)))
+        return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+    }
+
     private func seasons(_ film: Film) -> [[String: Any]] {
         let named = ["Seven Thirty-Seven", "Grilled", "Bit by a Dead Bee", "Down", "Breakage", "Peekaboo",
                      "Negro y Azul", "Better Call Saul", "4 Days Out", "Over", "Mandala", "Phoenix", "ABQ"]
@@ -402,12 +503,238 @@ final class FixtureTransport: Transport, @unchecked Sendable {
         return source.map { season -> [String: Any] in
             if film.id == "tt0903747" && season.n == 2 {
                 let episodes: [[String: Any]] = named.enumerated().map { offset, title -> [String: Any] in
-                    ["n": offset + 1, "title": title, "runtime": "47 min"]
+                    var out: [String: Any] = ["n": offset + 1, "title": title, "runtime": "47 min"]
+                    // With --new-episode the fourth episode aired today and the rest have no date yet.
+                    if newEpisode, offset < 4 { out["released"] = Self.day(daysAgo: offset == 3 ? 0 : 30) }
+                    return out
                 }
                 return ["n": 2, "episodes": episodes]
             }
             return ["n": season.n, "eps": season.eps ?? season.entries.count]
         }
+    }
+
+    // MARK: Watch time and the Loserboard
+
+    private var ownName: String { user["username"] as? String ?? "mara" }
+    private var ownTotal: Int {
+        Self.ownBase.values.reduce(0, +) + credited.values.reduce(0, +)
+    }
+
+    private func standings() -> [(name: String, total: Int)] {
+        guard !boardEmpty else { return [] }
+        let all = Self.viewers + [(ownName, ownTotal)]
+        return all.sorted { $0.total == $1.total ? $0.name < $1.name : $0.total > $1.total }
+    }
+
+    private func shares(_ totals: [String: Int]) -> [[String: Any]] {
+        Self.groups.map { ["id": $0.0, "label": $0.1, "totalMs": totals[$0.0] ?? 0] }
+    }
+
+    // A history with every kind of position: stopped part way, finished,
+    // only marked watched, a share with no clock, and a start with neither.
+    private static func sharedHistory() -> [[String: Any]] {
+        let stamp = 1_798_600_000_000
+        var out: [[String: Any]] = [
+            ["mediaKey": "tt1375666|movie", "imdb": "tt1375666", "kind": "movie", "title": "Inception", "year": "2010",
+             "ts": stamp, "status": "in_progress", "elapsedSec": 3_108, "durationSec": 8_880, "progress": 0.35],
+            ["mediaKey": "tt0903747|tv|S2E3", "imdb": "tt0903747", "kind": "tv", "title": "Breaking Bad", "year": "2008",
+             "season": 2, "episode": 3, "ts": stamp - 1, "status": "finished", "elapsedSec": 2_790,
+             "durationSec": 2_820, "progress": 0.99],
+            ["mediaKey": "tt0816692|movie", "imdb": "tt0816692", "kind": "movie", "title": "Interstellar",
+             "year": "2014", "ts": stamp - 2, "status": "watched"],
+            ["mediaKey": "tt1160419|movie", "imdb": "tt1160419", "kind": "movie", "title": "Dune", "year": "2021",
+             "ts": stamp - 3, "status": "in_progress", "progress": 0.5],
+            ["mediaKey": "tt15398776|movie", "imdb": "tt15398776", "kind": "movie", "title": "Oppenheimer",
+             "year": "2023", "ts": stamp - 4, "status": "in_progress", "elapsedSec": 3_725, "durationSec": 10_800,
+             "progress": 0.345],
+            ["mediaKey": "tt1877830|movie", "imdb": "tt1877830", "kind": "movie", "title": "The Batman",
+             "year": "2022", "ts": stamp - 5, "status": "in_progress"]
+        ]
+        for number in 1...54 {
+            out.append(["mediaKey": "tt90000\(String(format: "%02d", number))|movie",
+                        "imdb": "tt90000\(String(format: "%02d", number))", "kind": "movie",
+                        "title": "Late Show \(number)", "year": "2019", "ts": stamp - 5 - number,
+                        "status": "finished", "elapsedSec": 5_400, "durationSec": 5_400, "progress": 1])
+        }
+        return out
+    }
+
+    // The fixture account's own history, as the service would share it.
+    private func ownHistory() -> [[String: Any]] {
+        library.history.map { record in
+            var out: [String: Any] = ["mediaKey": record.id, "imdb": record.imdb, "kind": record.kind ?? "movie",
+                                      "title": record.title, "ts": record.posAt ?? record.ts ?? 0]
+            if let year = record.year { out["year"] = year }
+            if record.kind == "tv" {
+                out["season"] = record.season ?? 1
+                out["episode"] = record.episode ?? 1
+            }
+            let started = (record.progress ?? 0) > 0 || (record.elapsedSec ?? 0) > 0
+            out["status"] = started ? (record.completed ? "finished" : "in_progress") : "watched"
+            if started {
+                if let value = record.elapsedSec { out["elapsedSec"] = value }
+                if let value = record.durationSec { out["durationSec"] = value }
+                if let value = record.progress { out["progress"] = value }
+            }
+            return out
+        }
+    }
+
+    // One account's page. Nil for a name the board does not know.
+    private func boardProfile(_ name: String, cursor: String?) -> (Int, [String: Any])? {
+        guard let found = standings().first(where: { $0.name.lowercased() == name.lowercased() }) else { return nil }
+        var out: [String: Any] = ["ok": true, "username": found.name, "totalMs": found.total]
+        var history: [[String: Any]]?
+        switch found.name {
+        case "cinephile_kay":
+            out["groups"] = shares(["movies": 90_000_000, "shows": 48_000_000, "anime": 9_000_000,
+                                    "docs": 3_600_000, "live": 1_320_000])
+            out["categories"] = [
+                ["id": "action", "label": "Action", "group": "movies", "totalMs": 41_000_000],
+                ["id": "sci-fi", "label": "Sci-Fi", "group": "movies", "totalMs": 38_000_000],
+                ["id": "drama", "label": "Drama", "group": "movies", "totalMs": 30_000_000],
+                ["id": "crime-shows", "label": "Crime", "group": "shows", "totalMs": 31_000_000],
+                ["id": "drama-shows", "label": "Drama", "group": "shows", "totalMs": 29_000_000],
+                ["id": "anime-fantasy", "label": "Fantasy", "group": "anime", "totalMs": 9_000_000],
+                ["id": "nature", "label": "Nature", "group": "docs", "totalMs": 3_600_000],
+                ["id": "news", "label": "News", "group": "live", "totalMs": 1_320_000]
+            ]
+            history = Self.sharedHistory()
+        case "reel.nomad":
+            out["groups"] = shares(["movies": found.total])
+            out["categories"] = [["id": "comedy", "label": "Comedy", "group": "movies", "totalMs": found.total]]
+            history = []
+        case ownName:
+            var totals = Self.ownBase
+            for (group, amount) in credited { totals[group, default: 0] += amount }
+            out["groups"] = shares(totals)
+            out["categories"] = [
+                ["id": "sci-fi", "label": "Sci-Fi", "group": "movies", "totalMs": totals["movies"] ?? 0],
+                ["id": "crime-shows", "label": "Crime", "group": "shows", "totalMs": totals["shows"] ?? 0]
+            ]
+            if sharing { history = ownHistory() }
+        default:
+            out["groups"] = shares(["movies": found.total])
+            out["categories"] = [["id": "drama", "label": "Drama", "group": "movies", "totalMs": found.total]]
+        }
+        guard let history else {
+            out["historyShared"] = false
+            // A private history never leaves the service. This one answer carries
+            // a title anyway, so a test can show the app does not keep it.
+            if found.name == "slowburn" {
+                out["history"] = [["mediaKey": "tt0468569|movie", "imdb": "tt0468569", "kind": "movie",
+                                   "title": "Private Title", "ts": 1, "status": "finished"]]
+            }
+            return (200, out)
+        }
+        let start = min(max(Int(cursor ?? "0") ?? 0, 0), history.count)
+        if start > 0, boardChanged {
+            return (409, ["ok": false, "error": ["code": "history_changed", "message": "History changed."]])
+        }
+        let stop = min(start + 50, history.count)
+        out["historyShared"] = true
+        out["history"] = Array(history[start..<stop])
+        if stop < history.count { out["nextHistoryCursor"] = String(stop) }
+        return (200, out)
+    }
+
+    // The same checks the service makes on a watch session's title.
+    private func watchGroup(_ media: [String: Any]) -> (key: String, group: String)? {
+        let allowed: Set<String> = ["type", "imdb", "title", "group", "season", "episode", "channelId"]
+        guard Set(media.keys).isSubset(of: allowed), let type = media["type"] as? String else { return nil }
+        if type == "live" {
+            guard Set(media.keys) == ["type", "channelId"], let channel = media["channelId"] as? String,
+                  Self.channels.contains(channel) else { return nil }
+            return ("live|" + channel, "live")
+        }
+        guard type == "movie" || type == "series", media["channelId"] == nil, let imdb = media["imdb"] as? String,
+              imdb.range(of: #"^tt\d{5,12}\z"#, options: .regularExpression) != nil else { return nil }
+        if let title = media["title"] {
+            guard let text = title as? String, text.utf16.count <= 240,
+                  text.unicodeScalars.allSatisfy({ $0.value >= 0x20 }) else { return nil }
+        }
+        var group = type == "series" ? "shows" : "movies"
+        if let named = media["group"] {
+            guard let text = named as? String, ["movies", "docs", "shows", "anime"].contains(text) else { return nil }
+            group = text
+        }
+        if type == "series" {
+            guard let season = media["season"] as? Int, let episode = media["episode"] as? Int,
+                  (0...999).contains(season), (0...9_999).contains(episode) else { return nil }
+            return ("\(imdb)|tv|S\(season)E\(episode)", group)
+        }
+        guard media["season"] == nil, media["episode"] == nil else { return nil }
+        return (imdb + "|movie", group)
+    }
+
+    private func lease(_ id: String, _ held: Lease, now: Int) -> [String: Any] {
+        ["id": id, "mediaKey": held.mediaKey, "issuedAt": held.issuedAt, "expiresAt": held.issuedAt + 14_400_000,
+         "submitUntil": held.issuedAt + 14_400_000 + 172_800_000, "serverNow": now,
+         "lastSequence": held.lastSequence, "lastEndMs": held.lastEnd,
+         "active": holder == id && !held.closed, "closed": held.closed]
+    }
+
+    // The in-depth search over the bundled titles, with the service's rules.
+    private func find(_ url: URL) -> (Int, [String: Any]) {
+        let invalid: (Int, [String: Any]) = (400, ["ok": false, "error": "invalid_filters"])
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let known: Set<String> = ["q", "actor", "director", "genre", "from", "to", "type", "minRating", "sort", "page"]
+        guard items.allSatisfy({ known.contains($0.name) }), Set(items.map(\.name)).count == items.count else {
+            return invalid
+        }
+        func value(_ name: String) -> String {
+            (items.first { $0.name == name }?.value ?? "").trimmingCharacters(in: .whitespaces)
+        }
+        func fold(_ text: String) -> String {
+            text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+        }
+        let year = Calendar(identifier: .gregorian).component(.year, from: Date())
+        for name in ["from", "to"] where !value(name).isEmpty {
+            guard let number = Int(value(name)), value(name).count == 4, (1_900...year).contains(number) else {
+                return invalid
+            }
+        }
+        let from = Int(value("from")) ?? 1_900
+        let to = Int(value("to")) ?? year
+        let type = value("type")
+        let sort = value("sort").isEmpty ? "relevance" : value("sort")
+        let least = value("minRating").isEmpty ? 0 : Double(value("minRating")) ?? -1
+        let page = value("page").isEmpty ? 1 : Int(value("page")) ?? 0
+        guard ["", "movie", "tv"].contains(type), from <= to, (0...10).contains(least), page >= 1,
+              ["relevance", "newest", "oldest", "rating", "title"].contains(sort) else { return invalid }
+        let (title, actor, director, genre) = (fold(value("q")), fold(value("actor")), fold(value("director")),
+                                               fold(value("genre")))
+        let all = catalog.unique(catalog.rows.flatMap(\.movies))
+        var found = all.filter { film in
+            let credits = Self.people[film.id] ?? ([], [])
+            let made = film.year ?? 0
+            if made < from || made > to || (film.rating ?? 0) < least { return false }
+            if !type.isEmpty, (type == "tv") != film.isSeries { return false }
+            if !title.isEmpty, !fold(film.title).contains(title) { return false }
+            if !actor.isEmpty, !credits.cast.contains(where: { fold($0).contains(actor) }) { return false }
+            if !director.isEmpty, !credits.director.contains(where: { fold($0).contains(director) }) { return false }
+            if !genre.isEmpty, !(film.genres ?? []).contains(where: { fold($0) == genre }) { return false }
+            return true
+        }
+        switch sort {
+        case "newest": found.sort { ($0.year ?? 0, $1.imdb) > ($1.year ?? 0, $0.imdb) }
+        case "oldest": found.sort { ($0.year ?? 0, $0.imdb) < ($1.year ?? 0, $1.imdb) }
+        case "rating": found.sort { ($0.rating ?? 0, $1.imdb) > ($1.rating ?? 0, $0.imdb) }
+        case "title": found.sort { fold($0.title) < fold($1.title) }
+        default: break
+        }
+        let start = min((page - 1) * 30, found.count)
+        let stop = min(start + 30, found.count)
+        let shown: [[String: Any]] = found[start..<stop].map { film in
+            var out = (plain(film) as? [String: Any]) ?? [:]
+            let credits = Self.people[film.id] ?? ([], [])
+            out["cast"] = credits.cast
+            out["director"] = credits.director
+            return out
+        }
+        return (200, ["ok": true, "items": shown, "total": found.count, "indexed": all.count, "page": page,
+                      "nextPage": stop < found.count ? page + 1 : NSNull(), "partial": false])
     }
 
     private func answer(_ request: URLRequest) throws -> (Data, HTTPURLResponse) {
@@ -492,9 +819,7 @@ final class FixtureTransport: Transport, @unchecked Sendable {
             guard let bytes = request.httpBody, let patch = try? JSONDecoder().decode(Patch.self, from: bytes) else {
                 return try fail(400, "invalid_changes", "Those changes could not be read.")
             }
-            for change in patch.changes {
-                library.apply(LibraryChange(collection: change.collection, key: change.key, entry: change.entry))
-            }
+            for change in patch.changes { library.apply(change.change) }
             revision += 1
             return try reply(200, ["ok": true, "revision": revision, "library": plain(library)])
         case ("GET", "/api/v1/shared-library"):
@@ -535,7 +860,18 @@ final class FixtureTransport: Transport, @unchecked Sendable {
             guard request.value(forHTTPHeaderField: "Cookie") == nil, !request.httpShouldHandleCookies else {
                 return try reply(400, ["error": "cookie-sent"])
             }
-            guard body["type"] as? String == "broken" else { return try reply(400, ["error": "invalid-type"]) }
+            let type = body["type"] as? String
+            guard type == "broken" || type == "request" else { return try reply(400, ["error": "invalid-type"]) }
+            if type == "request" {
+                // A request names a title and nothing about playback.
+                let allowed: Set<String> = ["type", "title", "year", "kind", "details", "ua", "ts"]
+                guard Set(body.keys).isSubset(of: allowed),
+                      ["movie", "tv", "documentary", "anime"].contains(body["kind"] as? String ?? ""),
+                      ((body["details"] as? String) ?? "").count <= 1_000,
+                      body["year"] == nil || body["year"] is NSNull || body["year"] is NSNumber else {
+                    return try reply(400, ["error": "invalid-report"])
+                }
+            }
             guard let title = body["title"] as? String, !title.isEmpty, title.count <= 240,
                   ((body["notes"] as? String) ?? "").count <= 1_000 else {
                 return try reply(400, ["error": "invalid-report"])
@@ -551,14 +887,154 @@ final class FixtureTransport: Transport, @unchecked Sendable {
         case ("GET", "/discover"):
             let (status, object) = discover(url)
             return try reply(status, object)
-        case ("GET", "/live-guide"):
-            return try raw(200, Data(Self.guide.utf8))
+        case ("GET", "/find"):
+            if findDown { return try fail(503, "service_unavailable", "Search is unavailable right now.") }
+            let (status, object) = find(url)
+            return try reply(status, object)
+        case ("GET", "/api/v1/loserboard"):
+            // The list is public. It answers only the app's own client, and a
+            // request that carries the session is refused, so none ever does.
+            guard request.value(forHTTPHeaderField: "X-FilmDeck-Client") == "web-v1" else {
+                return try fail(403, "forbidden", "This client is not allowed.")
+            }
+            guard request.value(forHTTPHeaderField: "Cookie") == nil, !request.httpShouldHandleCookies,
+                  request.value(forHTTPHeaderField: "X-FilmDeck-Account") == nil else {
+                return try fail(400, "cookie_sent", "A public request carried the session.")
+            }
+            if boardDown { return try fail(503, "watch_unavailable", "Watch time is unavailable right now.") }
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let limit = Int(query.first { $0.name == "limit" }?.value ?? "25") ?? 0
+            guard (1...50).contains(limit) else { return try fail(400, "invalid_request", "Invalid limit.") }
+            let all = standings()
+            let start = min(max(Int(query.first { $0.name == "cursor" }?.value ?? "0") ?? 0, 0), all.count)
+            let stop = min(start + limit, all.count)
+            var out: [String: Any] = ["ok": true, "users": all[start..<stop].map { ["username": $0.name, "totalMs": $0.total] }]
+            if stop < all.count { out["nextCursor"] = String(stop) }
+            return try reply(200, out)
+        case ("GET", "/api/v1/me/watch-privacy"):
+            guard signedIn else { return try signIn() }
+            return try reply(200, ["ok": true, "historyPublic": sharing, "revision": sharingRevision])
+        case ("PATCH", "/api/v1/me/watch-privacy"):
+            guard signedIn, !expireSession else { return try signIn() }
+            guard request.value(forHTTPHeaderField: "X-FilmDeck-Account") == user["id"] as? String else {
+                return try fail(409, "account_changed", "The account changed.")
+            }
+            guard let match = request.value(forHTTPHeaderField: "If-Match") else {
+                return try fail(428, "precondition_required", "If-Match is required.")
+            }
+            if sharingStale {
+                // Another device turned sharing on and off again in the meantime.
+                sharingStale = false
+                sharingRevision += 2
+                sharing = false
+            }
+            guard match == "\"\(sharingRevision)\"" else {
+                return try fail(412, "revision_conflict", "Sharing changed on another device.")
+            }
+            guard body.count == 1, let wanted = body["historyPublic"] as? Bool else {
+                return try fail(400, "invalid_request", "That choice could not be read.")
+            }
+            sharing = wanted
+            sharingRevision += 1
+            return try reply(200, ["ok": true, "historyPublic": sharing, "revision": sharingRevision])
+        case ("POST", "/api/v1/watch/sessions"):
+            guard signedIn, !expireSession else { return try signIn() }
+            guard request.value(forHTTPHeaderField: "X-FilmDeck-Account") == user["id"] as? String else {
+                return try fail(409, "account_changed", "The account changed.")
+            }
+            if watchDown { return try fail(503, "watch_unavailable", "Watch time is unavailable right now.") }
+            let now = Int(Date().timeIntervalSince1970 * 1000)
+            guard Set(body.keys) == ["schema", "sessionId", "startedAt", "media"], body["schema"] as? Int == 1,
+                  let id = (body["sessionId"] as? String)?.lowercased(),
+                  id.range(of: #"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\z"#, options: .regularExpression) != nil,
+                  let started = body["startedAt"] as? Int, abs(started - now) <= 300_000 else {
+                return try fail(400, "invalid_watch", "Invalid watch request.")
+            }
+            guard let media = body["media"] as? [String: Any], let named = watchGroup(media) else {
+                return try fail(400, "invalid_watch_media", "Invalid title identity.")
+            }
+            if let held = leases[id] {
+                guard held.mediaKey == named.key else { return try fail(409, "watch_session_conflict", "Session in use.") }
+                return try reply(200, ["ok": true, "session": lease(id, held, now: now)])
+            }
+            // One session counts at a time. The newer one takes it from the older.
+            if let old = holder, leases[old]?.closed == false { leases[old]?.cutoff = now }
+            let fresh = Lease(mediaKey: named.key, group: named.group, issuedAt: now)
+            leases[id] = fresh
+            holder = id
+            return try reply(201, ["ok": true, "session": lease(id, fresh, now: now)])
         case ("GET", "/sports"):
             return try raw(200, Data(Self.scores.utf8))
         default:
             break
         }
 
+        if method == "GET", path.hasPrefix("/api/v1/loserboard/users/") {
+            guard request.value(forHTTPHeaderField: "X-FilmDeck-Client") == "web-v1" else {
+                return try fail(403, "forbidden", "This client is not allowed.")
+            }
+            guard request.value(forHTTPHeaderField: "Cookie") == nil, !request.httpShouldHandleCookies,
+                  request.value(forHTTPHeaderField: "X-FilmDeck-Account") == nil else {
+                return try fail(400, "cookie_sent", "A public request carried the session.")
+            }
+            if boardDown { return try fail(503, "watch_unavailable", "Watch time is unavailable right now.") }
+            let name = String(path.dropFirst("/api/v1/loserboard/users/".count))
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            guard let (status, object) = boardProfile(name, cursor: query.first { $0.name == "historyCursor" }?.value) else {
+                return try fail(404, "not_found", "That profile was not found.")
+            }
+            return try reply(status, object)
+        }
+        if method == "PUT", path.hasPrefix("/api/v1/watch/sessions/"), path.hasSuffix("/chunks") {
+            guard signedIn, !expireSession else { return try signIn() }
+            guard request.value(forHTTPHeaderField: "X-FilmDeck-Account") == user["id"] as? String else {
+                return try fail(409, "account_changed", "The account changed.")
+            }
+            let id = String(path.dropFirst("/api/v1/watch/sessions/".count).dropLast("/chunks".count))
+            guard var held = leases[id] else { return try fail(410, "watch_session_unavailable", "Session unavailable.") }
+            guard Set(body.keys) == ["schema", "sequence", "intervals", "ended"], body["schema"] as? Int == 1,
+                  let sequence = body["sequence"] as? Int, (1...1_024).contains(sequence),
+                  let spans = body["intervals"] as? [[Int]], let ended = body["ended"] as? Bool,
+                  spans.count <= 32, !spans.isEmpty || ended else {
+                return try fail(400, "invalid_watch", "Invalid watch request.")
+            }
+            let now = Int(Date().timeIntervalSince1970 * 1000)
+            let mark = "\(sequence)|\(spans)|\(ended)"
+            func credit(_ amount: Int, replay: Bool) throws -> (Data, HTTPURLResponse) {
+                try reply(200, ["ok": true, "creditedMs": amount, "replay": replay,
+                                "active": holder == id && !held.closed && !watchElsewhere, "closed": held.closed,
+                                "nextSequence": held.lastSequence + 1, "totalMs": ownTotal])
+            }
+            // The same receipt again is answered the same way and counts once.
+            if let sent = held.receipts[sequence] {
+                guard sent == mark else { return try fail(409, "watch_chunk_conflict", "That receipt was already sent.") }
+                return try credit(held.credits[sequence] ?? 0, replay: true)
+            }
+            guard !held.closed else { return try fail(410, "watch_session_closed", "Session closed.") }
+            guard sequence == held.lastSequence + 1 else { return try fail(409, "watch_sequence", "Out of order.") }
+            var last = held.lastEnd
+            var whole = 0
+            var earned = 0
+            let limit = max(min(held.issuedAt + 14_400_000, held.cutoff ?? Int.max, now) - held.issuedAt, 0)
+            for span in spans {
+                guard span.count == 2, span[0] >= 0, (1...30_000).contains(span[1] - span[0]) else {
+                    return try fail(400, "invalid_watch", "Invalid watch request.")
+                }
+                guard span[0] >= last else { return try fail(409, "watch_interval_overlap", "Overlapping time.") }
+                last = span[1]
+                whole += span[1] - span[0]
+                earned += max(min(span[1], limit) - min(span[0], limit), 0)
+            }
+            guard whole <= 30_000 else { return try fail(400, "invalid_watch", "Invalid watch request.") }
+            held.lastSequence = sequence
+            held.lastEnd = last
+            held.closed = ended
+            held.receipts[sequence] = mark
+            held.credits[sequence] = earned
+            leases[id] = held
+            credited[held.group, default: 0] += earned
+            return try credit(earned, replay: false)
+        }
         if path.hasPrefix("/api/v1/my-imports/play/") {
             let key = String(path.dropFirst("/api/v1/my-imports/play/".count))
             let listed = driveShared && Self.sharedTitles.contains { $0.key == key }
@@ -606,6 +1082,12 @@ final class FixtureTransport: Transport, @unchecked Sendable {
                 out["actor"] = "Bryan Cranston, Aaron Paul, Anna Gunn"
                 out["creator"] = "Vince Gilligan"
                 out["description"] = "A chemistry teacher with a diagnosis turns to making drugs to provide for his family."
+            }
+            if let credits = Self.people[id] {
+                if out["actor"] == nil, !credits.cast.isEmpty { out["actor"] = credits.cast.joined(separator: ", ") }
+                if out["director"] == nil, !credits.director.isEmpty {
+                    out["director"] = credits.director.joined(separator: ", ")
+                }
             }
             if film.isSeries { out["seasons"] = seasons(film) }
             return try reply(200, out)

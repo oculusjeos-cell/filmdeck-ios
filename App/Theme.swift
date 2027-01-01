@@ -137,9 +137,22 @@ extension EnvironmentValues {
 }
 
 // Where a sheet or the player grew from, so it can shrink back there.
-struct Origin {
+struct Origin: Hashable {
     let id: String
     let space: Namespace.ID
+}
+
+private struct OpenTitleKey: EnvironmentKey {
+    static let defaultValue: ((Selection, Origin) -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    // Inside a title's sheet, another title opens as the next page of that
+    // sheet. Nil on a main page, where a title opens the sheet itself.
+    var openTitle: ((Selection, Origin) -> Void)? {
+        get { self[OpenTitleKey.self] }
+        set { self[OpenTitleKey.self] = newValue }
+    }
 }
 
 struct Zoom: ViewModifier {

@@ -58,6 +58,16 @@ struct Record: Codable, Identifiable, Equatable {
     // A title this far along counts as watched and leaves Continue Watching.
     static let finished = 0.95
 
+    // Watched to the end, as the site counts it: a mark with no position, or
+    // a position near the end. A title stopped half way is not watched.
+    var completed: Bool {
+        let fraction = progress ?? ((durationSec ?? 0) > 0 ? (elapsedSec ?? 0) / (durationSec ?? 1) : 0)
+        if fraction <= 0 && (elapsedSec ?? 0) <= 0 { return progress == nil && elapsedSec == nil }
+        if fraction >= 0.9 { return true }
+        guard let durationSec, let elapsedSec, durationSec > 0 else { return false }
+        return fraction >= 0.5 && durationSec - elapsedSec <= 120
+    }
+
     // Seconds to resume from, when the record has a measured position.
     var resumeSeconds: Double? {
         if let progress, progress >= Self.finished { return nil }
@@ -89,14 +99,62 @@ private struct LossyRecord: Decodable {
     init(from decoder: Decoder) throws { value = try? Record(from: decoder) }
 }
 
+// A choice that follows the account to its other devices: how titles play
+// under "playback", and one title's own choices under its IMDb id. Each part
+// of a title's entry carries the moment it was chosen, so the newest wins.
+struct Preference: Codable, Equatable {
+    var ts: Int
+    var audio: String?
+    var captions: String?
+    var captionsAt: Int?
+    var edition: String?
+    var editionAt: Int?
+    var alert: String?
+    var alertAt: Int?
+
+    static let playback = "playback"
+
+    // Takes the parts of a newer choice and keeps the rest.
+    func merged(with next: Preference, title: Bool) -> Preference {
+        var out = self
+        out.ts = max(ts, next.ts)
+        guard title else {
+            if next.ts >= ts {
+                out.audio = next.audio ?? audio
+                out.captions = next.captions ?? captions
+            }
+            return out
+        }
+        if let value = next.captions, let at = next.captionsAt, at >= captionsAt ?? 0 {
+            out.captions = value
+            out.captionsAt = at
+        }
+        if let value = next.edition, let at = next.editionAt, at >= editionAt ?? 0 {
+            out.edition = value
+            out.editionAt = at
+        }
+        if let value = next.alert, let at = next.alertAt, at >= alertAt ?? 0 {
+            out.alert = value
+            out.alertAt = at
+        }
+        return out
+    }
+}
+
+private struct LossyPreference: Decodable {
+    let value: Preference?
+    init(from decoder: Decoder) throws { value = try? Preference(from: decoder) }
+}
+
 struct LibraryData: Codable, Equatable {
     var watchLater: [Record] = []
     var continueWatching: [Record] = []
     var history: [Record] = []
+    var preferences: [String: Preference] = [:]
     // Records the service or the phone held that this app could not read.
     var rejected = 0
 
-    enum CodingKeys: String, CodingKey { case watchLater, continueWatching, history }
+    enum CodingKeys: String, CodingKey { case watchLater, continueWatching, history, preferences }
 
     init() {}
 
@@ -114,7 +172,23 @@ struct LibraryData: Codable, Equatable {
         watchLater = lists[.watchLater] ?? []
         continueWatching = lists[.continueWatching] ?? []
         history = lists[.history] ?? []
+        let choices = (try? box.decodeIfPresent([String: LossyPreference].self, forKey: .preferences)) ?? [:]
+        for (key, choice) in choices {
+            if let value = choice.value, key == Preference.playback || Site.validID(key) {
+                preferences[key] = value
+            } else {
+                unreadable += 1
+            }
+        }
         rejected = unreadable
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var box = encoder.container(keyedBy: CodingKeys.self)
+        try box.encode(watchLater, forKey: .watchLater)
+        try box.encode(continueWatching, forKey: .continueWatching)
+        try box.encode(history, forKey: .history)
+        if !preferences.isEmpty { try box.encode(preferences, forKey: .preferences) }
     }
 
     subscript(stack: Stack) -> [Record] {
@@ -137,6 +211,11 @@ struct LibraryData: Codable, Equatable {
     var isEmpty: Bool { watchLater.isEmpty && continueWatching.isEmpty && history.isEmpty }
 
     mutating func apply(_ change: LibraryChange) {
+        if let choice = change.preference {
+            let title = change.key != Preference.playback
+            preferences[change.key] = preferences[change.key]?.merged(with: choice, title: title) ?? choice
+            return
+        }
         var list = self[change.collection]
         let existing = list.firstIndex { change.collection.key($0) == change.key }
         list.removeAll { change.collection.key($0) == change.key }
@@ -157,6 +236,9 @@ struct LibraryChange: Encodable, Equatable {
     let entry: Record?
     // Where a restored record returns on this phone. Never sent.
     var index: Int?
+    // A synced choice instead of a record. It carries only the parts that
+    // changed, and the service keeps the rest.
+    var preference: Preference?
 
     init(collection: Stack, key: String, entry: Record?, index: Int? = nil) {
         self.collection = collection
@@ -165,9 +247,22 @@ struct LibraryChange: Encodable, Equatable {
         self.index = index
     }
 
+    init(preference: Preference, key: String) {
+        collection = .history
+        self.key = key
+        entry = nil
+        self.preference = preference
+    }
+
     enum CodingKeys: String, CodingKey { case collection, key, entry }
     func encode(to encoder: Encoder) throws {
         var box = encoder.container(keyedBy: CodingKeys.self)
+        if let preference {
+            try box.encode("preferences", forKey: .collection)
+            try box.encode(key, forKey: .key)
+            try box.encode(preference, forKey: .entry)
+            return
+        }
         try box.encode(collection.rawValue, forKey: .collection)
         try box.encode(key, forKey: .key)
         // Omitting the entry and sending an explicit null have different meanings.
@@ -177,6 +272,12 @@ struct LibraryChange: Encodable, Equatable {
 
 // Works out a change from the library as it stands when the change is sent.
 typealias Plan = @MainActor (LibraryData) -> [LibraryChange]
+
+// Whether a planned change found room for what it adds.
+@MainActor
+final class Room {
+    var full = false
+}
 
 // What a planned removal took, with each record's place, for Undo.
 @MainActor
@@ -362,6 +463,11 @@ final class Library {
     @ObservationIgnored private var epoch = 0
     @ObservationIgnored private var writer: Task<Bool, Never>?
     @ObservationIgnored private var device: UUID?
+    @ObservationIgnored private var checking = false
+    // Told whenever the account on this phone changes, and before a sign-out
+    // while the account can still be reached.
+    @ObservationIgnored var onAccount: ((Account?) -> Void)?
+    @ObservationIgnored var beforeSignOut: (() async -> Void)?
     private let guestKey = "guestLibrary"
     private let deviceKey = "importDevice"
 
@@ -493,6 +599,210 @@ final class Library {
             LibraryChange(collection: .continueWatching, key: entry.id, entry: done ? nil : entry),
             LibraryChange(collection: .history, key: entry.id, entry: entry)
         ], quiet: true)
+    }
+
+    // MARK: Choices that follow the account
+
+    // Captions on by default, off, or never chosen.
+    var captionChoice: String? {
+        let value = data.preferences[Preference.playback]?.captions
+        return value == "en" || value == "off" ? value : nil
+    }
+
+    // The viewer turned captions on or off. A guest's choice stays on this
+    // iPhone, and an account's goes to its other devices.
+    func choseCaptions(_ value: String) async {
+        guard value == "en" || value == "off" else { return }
+        let moment = Int(Date().timeIntervalSince1970 * 1000)
+        await commit(quiet: true) { library in
+            let held = library.preferences[Preference.playback]
+            guard held?.captions != value else { return [] }
+            return [LibraryChange(preference: Preference(ts: max(moment, (held?.ts ?? 0) + 1), audio: held?.audio ?? "",
+                                                         captions: value),
+                                  key: Preference.playback)]
+        }
+    }
+
+    // The captions one title starts with: its own choice when it has one,
+    // then what its edition means (a subbed edition is read in English), then
+    // the account's default. "off", a language, or nil for never chosen.
+    func captionChoice(for film: Film) -> String? {
+        let own = data.preferences[film.id]
+        if let value = own?.captions, own?.captionsAt != nil,
+           value.range(of: #"^[a-z0-9-]{1,16}\z"#, options: .regularExpression) != nil {
+            return value
+        }
+        if own?.edition == "sub" { return "en" }
+        return captionChoice
+    }
+
+    // The audio language one title asks for: English for a dubbed edition,
+    // the original for a subbed one, else the account's default. Nil means
+    // whatever the file plays first.
+    func audioChoice(for film: Film) -> String? {
+        switch data.preferences[film.id]?.edition {
+        case "dub": return "en"
+        case "sub": return nil
+        default: return data.preferences[Preference.playback]?.audio == "en" ? "en" : nil
+        }
+    }
+
+    // The viewer turned captions on or off while watching one title. The
+    // title remembers it, and it becomes the default for the rest.
+    func choseCaptions(_ value: String, for film: Film) async {
+        guard value == "en" || value == "off", film.valid else { return }
+        let moment = Int(Date().timeIntervalSince1970 * 1000)
+        await commit(quiet: true) { library in
+            var changes: [LibraryChange] = []
+            let own = library.preferences[film.id]
+            if own?.captions != value || own?.captionsAt == nil {
+                let at = max(moment, (own?.captionsAt ?? 0) + 1)
+                changes.append(LibraryChange(preference: Preference(ts: max(at, own?.ts ?? 0), captions: value, captionsAt: at),
+                                             key: film.id))
+            }
+            let held = library.preferences[Preference.playback]
+            if held?.captions != value {
+                changes.append(LibraryChange(preference: Preference(ts: max(moment, (held?.ts ?? 0) + 1),
+                                                                    audio: held?.audio ?? "", captions: value),
+                                             key: Preference.playback))
+            }
+            return changes
+        }
+    }
+
+    // The viewer picked an audio language. English is kept as the account's
+    // default. Any other pick clears it, so titles play their first track.
+    func choseAudio(_ value: String) async {
+        guard value == "en" || value.isEmpty else { return }
+        let moment = Int(Date().timeIntervalSince1970 * 1000)
+        await commit(quiet: true) { library in
+            let held = library.preferences[Preference.playback]
+            guard (held?.audio ?? "") != value else { return [] }
+            return [LibraryChange(preference: Preference(ts: max(moment, (held?.ts ?? 0) + 1), audio: value,
+                                                         captions: held?.captions ?? ""),
+                                  key: Preference.playback)]
+        }
+    }
+
+    // MARK: New episodes
+
+    // Asks about at most six shows a run, each at most every twelve hours on
+    // this iPhone, one after another. Nothing is written unless an episode is new.
+    func checkNewEpisodes(now: @escaping () -> Double = { Date().timeIntervalSince1970 * 1000 },
+                          seasons lookup: (Film) async -> [Season]?) async {
+        guard !checking else { return }
+        checking = true
+        defer { checking = false }
+        let owner = account?.id
+        let key = "episodeChecks." + (owner ?? "guest")
+        let started = now()
+        var seen: [String: Double] = [:]
+        for (imdb, at) in defaults?.dictionary(forKey: key) ?? [:] {
+            if let at = at as? Double, at > started - NewEpisodes.recheck { seen[imdb] = at }
+        }
+        for frontier in NewEpisodes.candidates(data, now: started, checks: seen) {
+            let found = await lookup(frontier.film)
+            // The account changed while waiting: its checks are not this one's.
+            guard account?.id == owner else { return }
+            seen[frontier.imdb] = now()
+            guard let found, !found.isEmpty else { continue }
+            let imdb = frontier.imdb
+            let moment = now()
+            await commit(quiet: true) { library in
+                // The library may have moved on while waiting (a sync, a finish).
+                guard let held = NewEpisodes.frontiers(library.history)[imdb], held.id == frontier.id, held.ts == frontier.ts,
+                      NewEpisodes.candidates(library, now: moment).contains(where: { $0.imdb == imdb }),
+                      let item = NewEpisodes.target(held, seasons: found, library: library, now: moment) else { return [] }
+                return NewEpisodes.raise(item, poster: held.poster, now: moment)
+            }
+            guard account?.id == owner else { return }
+        }
+        defaults?.set(seen, forKey: key)
+    }
+
+    // What came of marking titles watched or not.
+    enum Marked: Equatable {
+        case done
+        // The change did not reach the account. Nothing was marked.
+        case failed
+        // More titles than one change may carry. Nothing was marked.
+        case tooMany
+        // History has no room left without dropping other titles. Nothing was marked.
+        case full
+    }
+
+    // The most titles one mark may carry, the same as on the site.
+    static let markLimit = 100
+
+    // Marks one movie or episode as watched, or takes the mark away. A mark
+    // carries no position, so it never claims how far the title was played.
+    @discardableResult
+    func setWatched(_ item: Selection, _ watched: Bool) async -> Marked {
+        await setWatched([item], watched)
+    }
+
+    // Marks every given episode of a show watched in one change, or clears
+    // them. A watched title leaves Continue Watching, as it does on the site.
+    // It is all or nothing: a request too large to send whole is refused, and
+    // history never pushes another title's records out to make room. When
+    // history is full, this show's own oldest records go first, and if that is
+    // not enough nothing changes.
+    @discardableResult
+    func setWatched(_ items: [Selection], _ watched: Bool) async -> Marked {
+        var seen = Set<String>()
+        let wanted = items.filter { $0.valid && seen.insert($0.id).inserted }
+        guard !wanted.isEmpty else { return .done }
+        guard wanted.count <= Self.markLimit else { return .tooMany }
+        let room = Room()
+        let saved = await commit { library in
+            room.full = false
+            var held: [String: Record] = [:]
+            for record in library.history { held[Stack.history.key(record)] = record }
+            let going = Set(library.continueWatching.map { Stack.continueWatching.key($0) })
+            let keys = Set(wanted.map { Stack.history.key(Record($0)) })
+            var changes: [LibraryChange] = []
+            var added = 0
+            // The list is newest first, so the last episode is written last and lands on top.
+            for item in wanted {
+                let entry = Record(item)
+                let key = Stack.history.key(entry)
+                if watched {
+                    if held[key]?.completed != true {
+                        changes.append(LibraryChange(collection: .history, key: key, entry: entry))
+                        if held[key] == nil { added += 1 }
+                    }
+                } else if held[key] != nil {
+                    changes.append(LibraryChange(collection: .history, key: key, entry: nil))
+                }
+                if going.contains(key) {
+                    changes.append(LibraryChange(collection: .continueWatching, key: key, entry: nil))
+                }
+            }
+            var over = library.history.count + added - Stack.history.limit
+            if over > 0 {
+                let titles = Set(wanted.map(\.film.id))
+                var making: [LibraryChange] = []
+                for record in library.history.reversed() where over > 0 {
+                    let key = Stack.history.key(record)
+                    guard titles.contains(record.imdb), !keys.contains(key) else { continue }
+                    making.append(LibraryChange(collection: .history, key: key, entry: nil))
+                    over -= 1
+                }
+                guard over <= 0 else {
+                    room.full = true
+                    return []
+                }
+                changes = making + changes
+            }
+            return changes
+        }
+        if room.full { return .full }
+        return saved ? .done : .failed
+    }
+
+    // Watched to the end, or marked so. A title stopped part way is not.
+    func watched(_ item: Selection) -> Bool {
+        data.history.contains { $0.id == item.id && $0.completed }
     }
 
     // Changes run one at a time so a later answer never replaces a newer one.
@@ -667,6 +977,8 @@ final class Library {
     func signOut() async {
         guard let account else { return }
         _ = await writer?.value
+        await beforeSignOut?()
+        guard self.account?.id == account.id else { return }
         if let request = try? await api.request("auth/logout", method: "POST", account: account.id) {
             _ = try? await api.send(request)
         }
@@ -751,6 +1063,7 @@ final class Library {
         epoch += 1
         let current = epoch
         account = user
+        onAccount?(user)
         revision = nil
         data = LibraryData()
         imports = []
@@ -773,6 +1086,7 @@ final class Library {
         epoch += 1
         await api.jar.clear()
         account = nil
+        onAccount?(nil)
         revision = nil
         data = guest
         imports = []
@@ -795,7 +1109,10 @@ final class Library {
     private var guestSignature: String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        return Self.digest((try? encoder.encode(guest)) ?? Data())
+        // Only what was watched and saved. A caption choice is not history.
+        var watched = guest
+        watched.preferences = [:]
+        return Self.digest((try? encoder.encode(watched)) ?? Data())
     }
     private func choiceKey(_ id: String) -> String { "guestChoice." + String(Self.digest(Data(id.utf8)).prefix(24)) }
     private static func digest(_ data: Data) -> String {

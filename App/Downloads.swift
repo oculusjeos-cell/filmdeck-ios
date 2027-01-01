@@ -276,6 +276,11 @@ enum Disk {
         keepLocal(folder)
         return folder
     }
+
+    // One small file the app keeps for itself.
+    static func support(_ name: String) -> URL? {
+        home("State")?.appendingPathComponent(name)
+    }
 }
 
 @MainActor @Observable

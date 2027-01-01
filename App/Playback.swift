@@ -227,6 +227,13 @@ struct CaptionTrack: Decodable, Identifiable, Equatable {
     var id: String { code }
 }
 
+// One audio language a file carries.
+struct Voice: Identifiable, Equatable {
+    let id: Int
+    let label: String
+    var code: String?
+}
+
 struct Cue: Equatable {
     let start: Double
     let end: Double
@@ -366,8 +373,16 @@ enum Playback {
     }
 
     // Asks for media FilmDeck hosts itself, as data. No page is loaded.
-    static func direct(_ item: Selection, token: String) -> URL? {
-        guard let items = identity(item, token: token) else { return nil }
+    // `audio` and `caption` are the account's choices for this title, which
+    // FilmDeck uses when it picks the file.
+    static func direct(_ item: Selection, token: String, audio: String? = nil, caption: String? = nil) -> URL? {
+        guard var items = identity(item, token: token) else { return nil }
+        if let audio, audio.range(of: #"^[a-z]{2}\z"#, options: .regularExpression) != nil {
+            items.append(URLQueryItem(name: "fd-audio", value: audio))
+        }
+        if let caption, caption.range(of: #"^[a-z0-9-]{1,16}\z"#, options: .regularExpression) != nil {
+            items.append(URLQueryItem(name: "fd-caption", value: caption))
+        }
         return address("/p/direct/" + item.film.imdb, [URLQueryItem(name: "fd-session", value: "1")] + items)
     }
 
@@ -639,6 +654,9 @@ final class PlayerModel {
     private(set) var muted = false
     private(set) var tracks: [CaptionTrack] = []
     private(set) var caption: CaptionTrack?
+    // The audio languages the file carries, when it has more than one.
+    private(set) var voices: [Voice] = []
+    private(set) var voice: Int?
     private(set) var captionText: String?
     // The outside server being loaded or played now.
     private(set) var server = WebServer.auto
@@ -679,7 +697,10 @@ final class PlayerModel {
     // Presses of play and pause that reached the player, for test runs.
     private(set) var presses = 0
     @ObservationIgnored private var lastSaved = 0.0
+    // The viewer picked captions in this player, so nothing picks for them.
+    @ObservationIgnored private var chose = false
     @ObservationIgnored private var cues: [Cue] = []
+    @ObservationIgnored private var voiceGroup: AVMediaSelectionGroup?
     @ObservationIgnored private var timeObserver: Any?
     @ObservationIgnored private var endObserver: NSObjectProtocol?
     @ObservationIgnored private var observations: [NSKeyValueObservation] = []
@@ -712,12 +733,32 @@ final class PlayerModel {
     // not asked for then.
     @ObservationIgnored var stage: (@MainActor (URL, WebServer, Double) -> any OutsideSurface)?
 
-    init(item: Selection, library: Library, store: WKWebsiteDataStore, simulated: Bool, local: URL? = nil) {
+    // Counts the time the picture is really playing, whichever source it
+    // comes from: this iPhone, FilmDeck's own media, or the outside source.
+    @ObservationIgnored private let meter: WatchMeter?
+    @ObservationIgnored private var gauge: Task<Void, Never>?
+
+    init(item: Selection, library: Library, store: WKWebsiteDataStore, simulated: Bool, local: URL? = nil,
+         meter: WatchMeter? = nil) {
         self.item = item
         self.library = library
         self.store = store
         self.simulated = simulated
         self.local = local
+        self.meter = meter
+    }
+
+    // Looks at the picture once a second. Loading, a pause, a stall and time
+    // behind another app are not watching, so none of them is counted.
+    private func armGauge() {
+        guard gauge == nil, let meter else { return }
+        gauge = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, !Task.isCancelled, !self.closed else { return }
+                meter.sample(playing: self.phase == .playing && !self.buffering && !self.away)
+            }
+        }
     }
 
     // One line for tests and VoiceOver: which player, and what it is doing.
@@ -806,6 +847,7 @@ final class PlayerModel {
     // source is only asked when there is none or it cannot play.
     func start() async {
         guard !closed else { return }
+        armGauge()
         // A second start keeps the spot the picture had reached.
         let kept = run > 0 ? spot : 0
         reset()
@@ -832,7 +874,8 @@ final class PlayerModel {
                 startSimulated(resume)
                 return
             }
-            if let url = Playback.direct(item, token: token) {
+            if let url = Playback.direct(item, token: token, audio: library.audioChoice(for: item.film),
+                                         caption: library.captionChoice(for: item.film)) {
                 do {
                     var request = URLRequest(url: url)
                     request.timeoutInterval = 12
@@ -981,6 +1024,7 @@ final class PlayerModel {
         engine.play()
         armWatchdog(seconds: 30)
         loadTracks()
+        loadVoices(media)
     }
 
     // How much of the film past the current moment is already loaded.
@@ -1381,6 +1425,55 @@ final class PlayerModel {
         }
     }
 
+    // The viewer's own choice. English captions and captions off follow the
+    // account to its other devices. Another language stays with this player.
+    func pick(_ track: CaptionTrack?) {
+        chose = true
+        choose(track)
+        let value = track == nil ? "off" : (track?.tag == "en" ? "en" : nil)
+        let film = item.film
+        if let value { Task { await library.choseCaptions(value, for: film) } }
+    }
+
+    // Captions come on by themselves when this title, its edition or the
+    // account's default asks for them.
+    private func applyChoice() {
+        guard !chose, caption == nil, let wanted = library.captionChoice(for: item.film), wanted != "off",
+              let track = tracks.first(where: { $0.tag == wanted || $0.code == wanted }) else { return }
+        choose(track)
+    }
+
+    // The viewer's own pick of audio language. English becomes the account's default.
+    func pickVoice(_ next: Voice) {
+        guard voices.contains(next) else { return }
+        voice = next.id
+        if let group = voiceGroup, group.options.indices.contains(next.id) {
+            player?.currentItem?.select(group.options[next.id], in: group)
+        }
+        let value = next.code == "en" ? "en" : ""
+        Task { await library.choseAudio(value) }
+    }
+
+    // Reads the file's audio languages and starts on the one the account
+    // asks for. A file with one language offers no choice.
+    private func loadVoices(_ media: AVPlayerItem) {
+        let wanted = library.audioChoice(for: item.film)
+        Task { [weak self] in
+            guard let group = try? await media.asset.loadMediaSelectionGroup(for: .audible) else { return }
+            guard let self, self.player?.currentItem === media, group.options.count > 1 else { return }
+            self.voiceGroup = group
+            self.voices = group.options.enumerated().map { index, option in
+                Voice(id: index, label: option.displayName, code: option.locale?.language.languageCode?.identifier)
+            }
+            if let wanted, let match = self.voices.first(where: { $0.code == wanted }) {
+                media.select(group.options[match.id], in: group)
+                self.voice = match.id
+            } else if let playing = media.currentMediaSelection.selectedMediaOption(in: group) {
+                self.voice = group.options.firstIndex(of: playing)
+            }
+        }
+    }
+
     func choose(_ track: CaptionTrack?) {
         caption = track
         cues = []
@@ -1410,10 +1503,14 @@ final class PlayerModel {
         run += 1
         save(ended: false)
         reset()
+        gauge?.cancel()
+        gauge = nil
+        meter?.finish()
     }
 
     func background() {
         away = true
+        meter?.sample(playing: false)
         save(ended: false)
     }
 
@@ -1452,6 +1549,7 @@ final class PlayerModel {
         Task { [weak self] in
             guard let manifest: Manifest = try? await Site.get(path) else { return }
             self?.tracks = Array(manifest.tracks.prefix(40))
+            self?.applyChoice()
         }
     }
 
@@ -1465,6 +1563,12 @@ final class PlayerModel {
         phase = .playing
         tracks = [CaptionTrack(code: "eng", label: "English", tag: "en"),
                   CaptionTrack(code: "spa", label: "Spanish", tag: "es")]
+        applyChoice()
+        if ProcessInfo.processInfo.arguments.contains("--audio-tracks") {
+            // Test runs can give the stand-in picture two languages.
+            voices = [Voice(id: 0, label: "Japanese", code: "ja"), Voice(id: 1, label: "English", code: "en")]
+            voice = library.audioChoice(for: item.film) == "en" ? 1 : 0
+        }
         ticker = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
@@ -1502,6 +1606,9 @@ final class PlayerModel {
         player = nil
         loader?.cancel()
         loader = nil
+        voiceGroup = nil
+        voices = []
+        voice = nil
         surface?.teardown()
         surface = nil
         source = nil

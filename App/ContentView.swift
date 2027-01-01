@@ -12,6 +12,20 @@ enum Destination: Identifiable {
     }
 }
 
+// A title's sheet, and the control it grew from. Each opening is its own,
+// so the same title can open again from another card.
+struct Opened: Identifiable {
+    let id = UUID()
+    let item: Selection
+    let origin: Origin?
+}
+
+// One page deeper inside a title's sheet.
+struct Step: Hashable {
+    let item: Selection
+    let origin: Origin
+}
+
 struct ShelfRoute: Hashable {
     let title: String
     let films: [Film]
@@ -38,7 +52,12 @@ final class Deck {
     let library: Library
     let downloads: Downloads
     let store: WKWebsiteDataStore
+    let watchTime: WatchTime
     var destination: Destination?
+    // The title whose sheet is open. One sheet at a time, on every tab.
+    var detail: Opened?
+    // The player over a title's sheet. The sheet shows it, so it has its own place.
+    var inner: Destination?
     // The control that opened the player, so it shrinks back to it.
     private(set) var origin: Origin?
     private let preferences: UserDefaults?
@@ -80,6 +99,19 @@ final class Deck {
         api.readOnly = chosen == .live
         let shelf = Library(defaults: persistent ? UserDefaults.standard : nil, api: api)
         library = shelf
+        // Measured watch time waits on this iPhone until the service has it.
+        // Test runs keep none, and a read-only run measures nothing.
+        let meter = WatchTime(api: api, file: persistent ? Disk.support("watch-v1.json") : nil)
+        watchTime = meter
+        shelf.onAccount = { [weak meter] account in meter?.follow(account) }
+        shelf.beforeSignOut = { [weak meter] in await meter?.settle() }
+        #if DEBUG
+        if chosen == .fixture {
+            // Test runs cut a receipt every two seconds, so none waits on the clock.
+            meter.cut = 2_000
+            meter.pace = .seconds(2)
+        }
+        #endif
         jar.onLateRestore = { [weak shelf] in Task { [weak shelf] in await shelf?.refresh() } }
         // Downloads live on this iPhone only. Read-only runs keep none.
         var folder = persistent ? Disk.home("Downloads") : nil
@@ -142,7 +174,21 @@ final class Deck {
 
     func play(_ item: Selection, from origin: Origin? = nil) {
         self.origin = origin
-        destination = .play(item)
+        if detail != nil { inner = .play(item) } else { destination = .play(item) }
+    }
+
+    // Opens a title's sheet. Nothing here starts the player.
+    func open(_ item: Selection, from origin: Origin? = nil) {
+        guard detail == nil else { return }
+        detail = Opened(item: item, origin: origin)
+    }
+
+    // What the service is told is playing: the exact title or episode, and
+    // the tab it belongs to when a list on this phone says.
+    func watchMedia(_ item: Selection) -> WatchMedia {
+        let tab = groups[item.film.id]
+        let group = ["movies": "movies", "tv": "shows", "anime": "anime", "documentaries": "docs"][tab ?? ""]
+        return WatchMedia(item, group: group)
     }
 
     func watch(_ channel: Channel, from origin: Origin? = nil) {
@@ -217,8 +263,45 @@ struct ContentView: View {
             Tab("Search", systemImage: "magnifyingglass") { Root { SearchView() } }
         }
         .tabBarMinimizeBehavior(.onScrollDown)
-        .overlay(alignment: .bottom) { NoticeBar().padding(.bottom, 62) }
-        .fullScreenCover(item: $state.destination, onDismiss: { Task { await deck.library.refreshLibrary() } }) { destination in
+        .overlay(alignment: .bottom) {
+            // A title's sheet shows its own notices.
+            if deck.detail == nil { NoticeBar().padding(.bottom, 62) }
+        }
+        .modifier(PlayerCover(destination: $state.destination))
+        .sheet(item: $state.detail) { opened in
+            DetailSheet(opened: opened)
+                .modifier(Zoom(origin: opened.origin))
+        }
+        .environment(deck)
+        .environment(\.theme, deck.theme)
+        .tint(Palette.text)
+        .preferredColorScheme(deck.theme.scheme)
+        .task {
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            await deck.prepare()
+        }
+        .onChange(of: phase) { _, new in
+            if new == .active && deck.destination == nil && deck.inner == nil {
+                Task { await deck.library.refresh() }
+            }
+            if new == .active {
+                deck.downloads.wake()
+                deck.watchTime.wake()
+            } else {
+                deck.watchTime.rest()
+            }
+        }
+    }
+}
+
+// The player, over whatever asked for it. It grows out of the control that
+// was pressed and shrinks back into it.
+struct PlayerCover: ViewModifier {
+    @Environment(Deck.self) private var deck
+    @Binding var destination: Destination?
+
+    func body(content: Content) -> some View {
+        content.fullScreenCover(item: $destination, onDismiss: { Task { await deck.library.refreshLibrary() } }) { destination in
             Group {
                 switch destination {
                 case .play(let item): PlayerView(item: item)
@@ -231,17 +314,40 @@ struct ContentView: View {
             .tint(Palette.onArt)
             .modifier(Zoom(origin: deck.origin))
         }
-        .environment(deck)
-        .environment(\.theme, deck.theme)
-        .tint(Palette.text)
-        .preferredColorScheme(deck.theme.scheme)
-        .task {
-            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-            await deck.prepare()
+    }
+}
+
+// Where a title's sheet grows from. Every link has its own space, so two
+// cards for one title on a page are two sources, and the sheet closes back
+// into the one that was tapped.
+struct TitleSource {
+    static let id = "title"
+    let space: Namespace.ID
+}
+
+extension View {
+    func titleSource(_ source: TitleSource, corner: CGFloat = Palette.corner) -> some View {
+        matchedTransitionSource(id: TitleSource.id, in: source.space) { shape in
+            shape.clipShape(RoundedRectangle(cornerRadius: corner))
         }
-        .onChange(of: phase) { _, new in
-            if new == .active && deck.destination == nil { Task { await deck.library.refresh() } }
-            if new == .active { deck.downloads.wake() }
+    }
+}
+
+// Opens a title from the thing that was tapped: its sheet on a main page, the
+// next page of the sheet inside one. It never starts the player.
+struct TitleLink<Label: View>: View {
+    @Environment(Deck.self) private var deck
+    @Environment(\.openTitle) private var openTitle
+    @Namespace private var space
+    let item: Selection
+    @ViewBuilder var label: (TitleSource) -> Label
+
+    var body: some View {
+        Button {
+            let origin = Origin(id: TitleSource.id, space: space)
+            if let openTitle { openTitle(item, origin) } else { deck.open(item, from: origin) }
+        } label: {
+            label(TitleSource(space: space))
         }
     }
 }
@@ -251,11 +357,11 @@ struct Root<Content: View>: View {
     var body: some View {
         NavigationStack {
             content()
-                .navigationDestination(for: Selection.self) { selection in
-                    DetailView(item: selection).id(selection.id)
-                }
                 .navigationDestination(for: ShelfRoute.self) { route in
                     ShelfPage(route: route)
+                }
+                .navigationDestination(for: FindRoute.self) { route in
+                    FindView(route: route)
                 }
         }
         .tint(Palette.text)
@@ -488,12 +594,13 @@ struct Poster: View {
     let item: Selection
     var subtitle: String?
     var body: some View {
-        NavigationLink(value: item) {
+        TitleLink(item: item) { source in
             VStack(alignment: .leading, spacing: 4) {
                 Art(url: item.film.artwork(width: 360), fallback: item.film.alternatePoster, label: item.film.title)
                     .aspectRatio(2 / 3, contentMode: .fit)
                     .clipShape(.rect(cornerRadius: Palette.corner))
                     .overlay(RoundedRectangle(cornerRadius: Palette.corner).strokeBorder(Palette.line))
+                    .titleSource(source)
                     .padding(.bottom, 4)
                 Text(item.film.title)
                     .font(.deck(14, .semibold, relativeTo: .subheadline))
@@ -584,7 +691,7 @@ struct ShelfPage: View {
 }
 
 // A wide card with a progress line, for a title in progress. All of it, the
-// picture, the progress line and the words, opens the title's page at the
+// picture, the progress line and the words, opens the title's sheet at the
 // episode it stopped on. Nothing on the card starts the player: Resume is on
 // the page. Holding the card offers only to take it out of the row.
 struct ContinueCard: View {
@@ -592,13 +699,27 @@ struct ContinueCard: View {
     let record: Record
     var body: some View {
         let item = deck.selection(record)
-        let caption = Self.caption(record, label: item.label)
-        NavigationLink(value: item) {
+        let fresh = deck.library.fresh(record)
+        let caption = Self.caption(record, label: item.label, fresh: fresh)
+        TitleLink(item: item) { source in
             VStack(alignment: .leading, spacing: 6) {
                 Art(url: item.film.backdrop, fallback: item.film.artwork(width: 720), label: item.film.title)
                     .aspectRatio(16 / 9, contentMode: .fit)
                     .overlay(alignment: .bottom) { DeckProgress(value: record.progress ?? 0, onArt: true) }
+                    .overlay(alignment: .topLeading) {
+                        // An episode that aired since the viewer caught up.
+                        if fresh {
+                            Text("New episode")
+                                .font(.deck(11, .heavy, relativeTo: .caption2))
+                                .foregroundStyle(Palette.onLamp)
+                                .padding(.horizontal, 8).padding(.vertical, 4)
+                                .background(Palette.lamp, in: Capsule())
+                                .padding(8)
+                                .accessibilityHidden(true)
+                        }
+                    }
                     .clipShape(.rect(cornerRadius: Palette.corner))
+                    .titleSource(source)
                 Text(item.film.title)
                     .font(.deck(14, .semibold, relativeTo: .subheadline))
                     .foregroundStyle(Palette.text).lineLimit(1)
@@ -620,10 +741,15 @@ struct ContinueCard: View {
         .accessibilityIdentifier("continue-" + item.film.id)
     }
 
-    static func caption(_ record: Record, label: String) -> String {
+    static func caption(_ record: Record, label: String, fresh: Bool = false) -> String {
         var parts: [String] = []
         if !label.isEmpty { parts.append(label) }
-        if let total = record.durationSec, let seen = record.elapsedSec, total > seen {
+        if fresh {
+            parts.append("New episode")
+        } else if (record.progress ?? 0) <= 0, (record.elapsedSec ?? 0) <= 0, record.durationSec != nil || record.progress != nil {
+            // Queued and not started: there is no progress to tell.
+            parts.append("Up next")
+        } else if let total = record.durationSec, let seen = record.elapsedSec, total > seen {
             let minutes = max(Int((total - seen) / 60), 1)
             parts.append(minutes >= 60 ? "\(minutes / 60)h \(minutes % 60)m left" : "\(minutes)m left")
         } else if let progress = record.progress {

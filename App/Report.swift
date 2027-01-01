@@ -122,7 +122,9 @@ enum ReportFailure: Error, Equatable {
 enum Reports {
     // A plain request to FilmDeck's report address. It carries no cookie,
     // no account and no device ID.
-    static func request(_ report: Report) throws -> URLRequest {
+    static func request(_ report: Report) throws -> URLRequest { try request(fields: report.fields) }
+
+    static func request(fields: [String: Any]) throws -> URLRequest {
         guard let url = URL(string: Site.base + "/report"), Site.firstParty(url) else { throw ReportFailure.refused }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -132,16 +134,20 @@ enum Reports {
         request.setValue(Site.base, forHTTPHeaderField: "Origin")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.httpBody = try JSONSerialization.data(withJSONObject: report.fields, options: [.sortedKeys])
+        request.httpBody = try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])
         return request
     }
 
     // Sends one report and returns its receipt. A report counts as sent only
     // when the service says it was stored.
     static func send(_ report: Report, transport: any Transport, readOnly: Bool) async throws -> String {
+        try await send(fields: report.fields, transport: transport, readOnly: readOnly)
+    }
+
+    static func send(fields: [String: Any], transport: any Transport, readOnly: Bool) async throws -> String {
         struct Answer: Decodable { let ok: Bool?; let id: String? }
         if readOnly { throw ReportFailure.readOnly }
-        let outgoing = try request(report)
+        let outgoing = try request(fields: fields)
         let data: Data
         let response: HTTPURLResponse
         do {
@@ -414,5 +420,306 @@ struct ReportSheet: View {
         .presentationDetents([.medium, .large], selection: $detent)
         .presentationDragIndicator(.visible)
         .modifier(Zoom(origin: origin))
+    }
+}
+
+// A title someone wants added. It names the title and nothing about the
+// person: no account, no device ID.
+struct TitleRequest: Equatable {
+    struct Kind: Identifiable, Equatable {
+        let id: String
+        let name: String
+    }
+
+    static let kinds = [Kind(id: "movie", name: "Movie"), Kind(id: "tv", name: "TV show"),
+                        Kind(id: "documentary", name: "Documentary"), Kind(id: "anime", name: "Anime")]
+    static let detailLimit = 1_000
+
+    var title = ""
+    var year = ""
+    var kind = "movie"
+    var details = ""
+
+    var name: String { String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(240)) }
+    var notes: String { String(details.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Self.detailLimit)) }
+    private var yearText: String { year.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var number: Int? { Int(yearText) }
+
+    // What stops the request from being sent, in plain words.
+    var problem: String? {
+        if name.isEmpty { return "Enter the title you are looking for." }
+        if !yearText.isEmpty {
+            let latest = Calendar.current.component(.year, from: Date()) + 5
+            guard yearText.count == 4, let number, (1888...latest).contains(number) else {
+                return "Enter a four digit year, or leave it empty."
+            }
+        }
+        return nil
+    }
+
+    // Exactly what leaves the phone, and nothing else.
+    func fields(now: Date = Date()) -> [String: Any] {
+        [
+            "type": "request",
+            "title": name,
+            "year": number.map { $0 as Any } ?? NSNull(),
+            "kind": Self.kinds.contains { $0.id == kind } ? kind : "movie",
+            "details": notes,
+            "ua": Report.client,
+            "ts": Int(now.timeIntervalSince1970 * 1000)
+        ]
+    }
+}
+
+// Asks FilmDeck to add a title. It sends only when the person presses Send,
+// and keeps their words if sending fails.
+struct RequestView: View {
+    @Environment(Deck.self) private var deck
+    @Environment(\.dismiss) private var dismiss
+    @State private var wanted: TitleRequest
+    @State private var busy = false
+    @State private var problem: String?
+    @State private var sent = false
+    @FocusState private var field: Field?
+
+    private enum Field { case title, year, details }
+
+    init(title: String = "") {
+        _wanted = State(initialValue: TitleRequest(title: String(title.prefix(240))))
+    }
+
+    var body: some View {
+        ScrollView {
+            if sent { done } else { form }
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .background(Palette.canvas)
+        .navigationTitle("Request a title")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("Done") { field = nil }
+                    .font(.deck(16, .semibold))
+                    .accessibilityIdentifier("request-keyboard-done")
+            }
+        }
+    }
+
+    private var form: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text("Not finding something? Name the title and year and FilmDeck will look for it. Extra detail helps tell remakes apart.")
+                .font(.deck(15, relativeTo: .subheadline))
+                .foregroundStyle(Palette.dim)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("request-intro")
+            entry("Title", text: $wanted.title, id: "request-title", focus: .title)
+            entry("Year (optional)", text: $wanted.year, id: "request-year", focus: .year, digits: true)
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Type")
+                    .font(.deck(13, .semibold, relativeTo: .footnote))
+                    .foregroundStyle(Palette.mute)
+                ScrollView(.horizontal) {
+                    HStack(spacing: 8) {
+                        ForEach(TitleRequest.kinds) { kind in
+                            Chip(title: kind.name, selected: wanted.kind == kind.id) { wanted.kind = kind.id }
+                                .accessibilityIdentifier("request-kind-" + kind.id)
+                        }
+                    }
+                }
+                .scrollIndicators(.hidden)
+            }
+            TextEditor(text: $wanted.details)
+                .font(.deckBody)
+                .foregroundStyle(Palette.text)
+                .scrollContentBackground(.hidden)
+                .focused($field, equals: .details)
+                .frame(minHeight: 96)
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(Palette.tile, in: .rect(cornerRadius: Palette.corner))
+                .overlay(alignment: .topLeading) {
+                    if wanted.details.isEmpty {
+                        Text("Director, country or anything that helps. Optional.")
+                            .font(.deckBody)
+                            .foregroundStyle(Palette.mute)
+                            .padding(.horizontal, 15).padding(.vertical, 14)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .overlay(RoundedRectangle(cornerRadius: Palette.corner)
+                    .strokeBorder(field == .details ? Palette.text : Palette.strongLine, lineWidth: field == .details ? 1.5 : 1))
+                .accessibilityLabel("Extra details")
+                .accessibilityIdentifier("request-details")
+                .onChange(of: wanted.details) { _, new in
+                    if new.count > TitleRequest.detailLimit { wanted.details = String(new.prefix(TitleRequest.detailLimit)) }
+                }
+            Text("Only the title, year, type and your details are sent. No account name or device ID is included.")
+                .font(.deck(13, relativeTo: .footnote))
+                .foregroundStyle(Palette.dim)
+                .fixedSize(horizontal: false, vertical: true)
+            if let problem {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: "exclamationmark.circle.fill").accessibilityHidden(true)
+                    Text(problem).fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("request-error")
+                }
+                .font(.deck(14, .medium, relativeTo: .subheadline))
+                .foregroundStyle(Palette.alert)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Button(action: send) {
+                if busy { ProgressView().tint(Palette.onLamp) } else { Text("Send request") }
+            }
+            .buttonStyle(LampButtonStyle())
+            .disabled(busy)
+            .accessibilityLabel("Send request")
+            .accessibilityIdentifier("request-submit")
+        }
+        .padding(.horizontal, Palette.gutter)
+        .padding(.top, 12)
+        .padding(.bottom, 40)
+    }
+
+    private func entry(_ name: String, text: Binding<String>, id: String, focus: Field, digits: Bool = false) -> some View {
+        TextField(name, text: text, prompt: Text(name).foregroundStyle(Palette.mute))
+            .font(.deckBody)
+            .foregroundStyle(Palette.text)
+            .keyboardType(digits ? .numberPad : .default)
+            .autocorrectionDisabled()
+            .focused($field, equals: focus)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 48)
+            .background(Palette.tile, in: .rect(cornerRadius: Palette.corner))
+            .overlay(RoundedRectangle(cornerRadius: Palette.corner)
+                .strokeBorder(field == focus ? Palette.text : Palette.strongLine, lineWidth: field == focus ? 1.5 : 1))
+            .accessibilityLabel(name)
+            .accessibilityIdentifier(id)
+    }
+
+    private var done: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 44))
+                .foregroundStyle(Palette.text)
+                .accessibilityHidden(true)
+            Text("Request added")
+                .font(.deck(22, .bold, relativeTo: .title2))
+                .foregroundStyle(Palette.text)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("request-sent")
+            Text("Thanks. FilmDeck will look for \(wanted.name).")
+                .font(.deckBody)
+                .foregroundStyle(Palette.dim)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Done") { dismiss() }
+                .buttonStyle(LampButtonStyle())
+                .padding(.top, 6)
+                .accessibilityIdentifier("request-done")
+        }
+        .padding(.horizontal, Palette.gutter)
+        .padding(.top, 36)
+        .padding(.bottom, 40)
+    }
+
+    private func send() {
+        guard !busy else { return }
+        if let trouble = wanted.problem {
+            problem = trouble
+            return
+        }
+        busy = true
+        problem = nil
+        field = nil
+        let fields = wanted.fields()
+        let transport = deck.library.api.transport
+        let readOnly = deck.library.api.readOnly
+        Task {
+            do {
+                _ = try await Reports.send(fields: fields, transport: transport, readOnly: readOnly)
+                sent = true
+            } catch let failure as ReportFailure {
+                problem = failure == .readOnly ? "Requests are turned off in this run." : failure.requestWords
+            } catch {
+                problem = ReportFailure.refused.requestWords
+            }
+            busy = false
+        }
+    }
+}
+
+extension ReportFailure {
+    // The same failures, said about a request.
+    var requestWords: String {
+        switch self {
+        case .busy: return "Too many requests from this network. Wait a few minutes and try again."
+        case .unavailable: return "Requests cannot be saved right now. Try again soon."
+        case .offline: return "Check your connection and try again."
+        case .refused: return "This request was not accepted. Try again later."
+        case .readOnly: return "Requests are turned off in this run."
+        }
+    }
+}
+
+// What FilmDeck is and how it treats what it knows, in the site's own words
+// where they apply to the app.
+struct AboutView: View {
+    private struct Part: Identifiable {
+        let id: String
+        let title: String
+        let lines: [String]
+    }
+
+    private static let parts = [
+        Part(id: "about", title: "About FilmDeck", lines: [
+            "FilmDeck brings films, series, documentaries and anime into one place. Watch as a guest, or make an account to carry your saved films and viewing progress between devices.",
+            "FilmDeck is not a licensed streaming service. It uses publicly reachable third-party sources and may temporarily cache media pieces on a hosted server while you watch. Playback stays in FilmDeck's own player.",
+            "Artwork and metadata come from IMDb, OMDb and Cinemeta and belong to their respective owners."
+        ]),
+        Part(id: "help", title: "Help", lines: [
+            "Open Profile, then choose Report a problem or Request a title. Include the title and what happened so it can be looked into.",
+            "Rights and takedown notices are handled through the DMCA section of FilmDeck's website."
+        ]),
+        Part(id: "terms", title: "Terms", lines: [
+            "FilmDeck is provided as-is, with no warranty of availability, accuracy or fitness for any purpose. Sources are third-party and can change or disappear without notice.",
+            "You are responsible for making sure your use of any linked source is lawful where you live. Do not use FilmDeck to infringe copyright.",
+            "No scraping, automated bulk access or resale of this catalog. Availability, playback quality and the catalog itself may change at any time."
+        ]),
+        Part(id: "privacy", title: "Privacy", lines: [
+            "An account is optional. FilmDeck does not create advertising or analytics profiles.",
+            "Guest lists, viewing progress and appearance settings stay on this iPhone. An account privately syncs your saved films, viewing history and progress across your devices. Downloads stay on the iPhone that made them.",
+            "Watch time counts toward the Loserboard for signed-in accounts. What you watched is shown to others only while you turn sharing on in Profile.",
+            "Playback requests identify the title and episode and may include your resume position. FilmDeck, its hosting providers and media sources process the network information needed to serve those requests."
+        ])
+    ]
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                ForEach(Self.parts) { part in
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(part.title)
+                            .font(.deck(20, .bold, relativeTo: .title3))
+                            .foregroundStyle(Palette.text)
+                            .accessibilityAddTraits(.isHeader)
+                            .accessibilityIdentifier("about-" + part.id)
+                        ForEach(part.lines, id: \.self) { line in
+                            Text(line)
+                                .font(.deck(15, relativeTo: .subheadline))
+                                .foregroundStyle(Palette.dim)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, Palette.gutter)
+            .padding(.top, 12)
+            .padding(.bottom, 40)
+        }
+        .background(Palette.canvas)
+        .navigationTitle("About FilmDeck")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

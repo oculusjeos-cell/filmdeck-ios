@@ -26,6 +26,20 @@ A download to the phone copies the Drive's MP4 in bounded byte ranges, checks ev
 
 Profile, Storage shows what FilmDeck uses on the phone: downloads, cache and free space, each download with a way to remove it, and Clear Cache, which empties saved pictures, web caches and temporary files and keeps downloads, the library and the sign-in.
 
+## Title sheet
+
+Every title opens in one native sheet at full height, from Home, search, My Stuff, Continue Watching, Drive, related rows and the Loserboard. It grows out of the card that was tapped and shrinks back into that same card, also when the title shows twice on a page. It closes by its close button or a drag. Cast, director, related titles and episodes open inside the same sheet, and the player covers it and returns to it. Reduce Motion replaces the zoom with the plain system transition.
+
+## Loserboard and watch time
+
+The Loserboard lists viewers by watch time with the same pages, groups and categories as the site. A viewer who shares history shows every title with where it stopped: finished, part way with time and percent, or watched with no known position. A private viewer shows totals only. Sharing is a switch in Profile. When it changed on another device the app shows the current setting and waits for a new choice; it never turns sharing back on by itself.
+
+Signed in, time actually played is counted in FilmDeck's player and on the outside source, partial plays and rewatches included, and is sent when playback stops, the app leaves the screen or the player closes. A guest is never counted. One device counts at a time for an account.
+
+## Search and sync
+
+Search keeps the fast title search and adds filters: actor, director, genre, years, movie or show, rating and order, with Surprise me opening a title's sheet without playing. Signed in, the library, Continue Watching with measured positions, watched marks for an episode or a whole season, caption and audio choices, and new episode alerts follow the account between the app and the site. Downloads stay on the phone. Profile also has Request a title and About FilmDeck.
+
 ## Profile
 
 Each main page has one control in its top right: the profile button, a person mark for a guest and the account's initial once signed in. It opens one native sheet at full height, Profile, with the account, Appearance, Storage, Report a problem and the version. Sign-in, sign-up, password reset, sync, email and password changes, sign-out and account deletion all happen inside that sheet. The sheet grows out of the button on the page that is showing and shrinks back into the same button when it is closed with Done or dragged down.

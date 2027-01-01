@@ -1,5 +1,63 @@
 import SwiftUI
 
+// A title's page is one tall sheet, like Profile. It grows out of the card
+// that was tapped and closes back into that card. Another title, a person's
+// work or a longer list opens as the next page of the same sheet, and the
+// player opens over it, so nothing stacks a second sheet on the first.
+struct DetailSheet: View {
+    @Environment(Deck.self) private var deck
+    @Environment(\.dismiss) private var dismiss
+    @State private var path = NavigationPath()
+    let opened: Opened
+
+    var body: some View {
+        @Bindable var state = deck
+        NavigationStack(path: $path) {
+            DetailView(item: opened.item)
+                .navigationDestination(for: Step.self) { step in
+                    DetailView(item: step.item).modifier(Zoom(origin: step.origin))
+                }
+                .navigationDestination(for: PersonRoute.self) { route in
+                    PersonPage(route: route)
+                }
+                .navigationDestination(for: ShelfRoute.self) { route in
+                    ShelfPage(route: route).modifier(SheetClose())
+                }
+        }
+        .tint(Palette.text)
+        .overlay(alignment: .bottom) { NoticeBar().padding(.bottom, 12) }
+        .modifier(PlayerCover(destination: $state.inner))
+        .environment(\.openTitle, { item, origin in path.append(Step(item: item, origin: origin)) })
+        .environment(\.shut, { dismiss() })
+        .environment(\.theme, deck.theme)
+        .preferredColorScheme(deck.theme.scheme)
+        // Full height every time, on every tab, with the grabber to pull it down.
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(Palette.canvas)
+    }
+}
+
+// The one way out that is always in the same place: a cross at the top
+// right of every page in a title's sheet. Pulling the sheet down works too.
+struct SheetClose: ViewModifier {
+    @Environment(\.shut) private var shut
+
+    func body(content: Content) -> some View {
+        content.toolbar {
+            if let shut {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { shut() } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .accessibilityLabel("Close")
+                    .accessibilityIdentifier("detail-close")
+                }
+            }
+        }
+    }
+}
+
 struct DetailView: View {
     @Environment(Deck.self) private var deck
     @Namespace private var space
@@ -51,23 +109,31 @@ struct DetailView: View {
                         .lineSpacing(4)
                         .padding(.horizontal, Palette.gutter)
                 }
-                if let cast = details?.actor, !cast.isEmpty { credit("Starring", cast) }
-                if let by = details?.director ?? details?.creator, !by.isEmpty {
-                    credit(details?.director == nil ? "Created by" : "Directed by", by)
+                if let cast = details?.actor, !cast.isEmpty { credit("Starring", cast, role: .actor) }
+                if let by = details?.director, !by.isEmpty {
+                    credit("Directed by", by, role: .director)
+                } else if let by = details?.creator, !by.isEmpty {
+                    credit("Created by", by, role: nil)
                 }
-                reportRow
+                footer
                 let similar = related
                 if !similar.isEmpty { ShelfView(title: "More Like This", films: similar) }
             }
             .padding(.bottom, 32)
         }
+        // The picture runs to the top edge of the sheet, under the controls.
+        .ignoresSafeArea(.container, edges: .top)
         .background(Palette.canvas)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(.hidden, for: .navigationBar)
         .toolbar {
             if let url = selected.url {
-                ToolbarItem(placement: .topBarTrailing) { ShareLink(item: url) }
+                ToolbarItem(placement: .topBarTrailing) {
+                    ShareLink(item: url).accessibilityIdentifier("detail-share")
+                }
             }
         }
+        .modifier(SheetClose())
         .alert("Save to Google Drive first?", isPresented: Binding(
             get: { needsDrive != nil }, set: { if !$0 { needsDrive = nil } }
         ), presenting: needsDrive) { selection in
@@ -358,19 +424,57 @@ struct DetailView: View {
         }
     }
 
-    // Names the exact movie or the episode picked above.
-    private var reportRow: some View {
-        Button { reporting = ReportSubject(item: selected) } label: {
-            Label("Report a problem", systemImage: "exclamationmark.bubble")
-                .font(.deck(14, .semibold, relativeTo: .subheadline))
-                .foregroundStyle(Palette.dim)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+    // Under the credits: the watched mark for a movie, and the report, which
+    // names the exact movie or the episode picked above.
+    private var footer: some View {
+        HStack(spacing: 18) {
+            if !film.isSeries {
+                let seen = deck.library.watched(selected)
+                Button { mark([selected], !seen, words: film.title) } label: {
+                    Label(seen ? "Watched" : "Mark as watched", systemImage: seen ? "checkmark.circle.fill" : "checkmark.circle")
+                        .font(.deck(14, .semibold, relativeTo: .subheadline))
+                        .foregroundStyle(seen ? Palette.text : Palette.dim)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(seen ? "Watched. Mark as unwatched" : "Mark as watched")
+                .accessibilityIdentifier("detail-watched")
+            }
+            Button { reporting = ReportSubject(item: selected) } label: {
+                Label("Report a problem", systemImage: "exclamationmark.bubble")
+                    .font(.deck(14, .semibold, relativeTo: .subheadline))
+                    .foregroundStyle(Palette.dim)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .matchedTransitionSource(id: "report", in: space)
+            .accessibilityIdentifier("detail-report")
+            Spacer(minLength: 0)
         }
-        .buttonStyle(.plain)
-        .matchedTransitionSource(id: "report", in: space)
         .padding(.horizontal, Palette.gutter)
-        .accessibilityIdentifier("detail-report")
+    }
+
+    // Marks titles watched or not, and says what happened: the mark, or why
+    // nothing was marked. A failed save has already said so itself.
+    private func mark(_ items: [Selection], _ watched: Bool, words: String) {
+        let library = deck.library
+        Task {
+            switch await library.setWatched(items, watched) {
+            case .done:
+                library.notice = Notice(text: words + (watched ? " marked as watched." : " marked as unwatched."))
+            case .tooMany:
+                library.notice = Notice(text: "That is more than \(Library.markLimit) episodes. Mark them in smaller steps.",
+                                        error: true)
+            case .full:
+                library.notice = Notice(text: "Your history is full. Clear some of it to mark more.", error: true)
+            case .failed:
+                if library.notice?.error != true {
+                    library.notice = Notice(text: "Could not save that change. Try again.", error: true)
+                }
+            }
+        }
     }
 
     private func save(_ selection: Selection) async {
@@ -394,18 +498,84 @@ struct DetailView: View {
             .prefix(10))
     }
 
-    private func credit(_ heading: String, _ names: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(heading).font(.deck(14, .semibold, relativeTo: .subheadline)).foregroundStyle(Palette.text)
-            Text(names).font(.deck(14, relativeTo: .subheadline)).foregroundStyle(Palette.dim)
+    // Who is in it and who made it. Each name opens what else the index has
+    // with that person. Names with no search behind them are plain words.
+    private func credit(_ heading: String, _ names: String, role: PersonRoute.Role?) -> some View {
+        let people = names.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(heading)
+                .font(.deck(14, .semibold, relativeTo: .subheadline))
+                .foregroundStyle(Palette.text)
+                .padding(.horizontal, Palette.gutter)
+            if let role {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 8) {
+                        ForEach(Array(people.enumerated()), id: \.offset) { place, name in
+                            NavigationLink(value: PersonRoute(name: name, role: role)) {
+                                Text(name)
+                                    .font(.deck(14, .medium, relativeTo: .subheadline))
+                                    .foregroundStyle(Palette.text)
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 14)
+                                    .frame(minHeight: 44)
+                                    .background(Palette.raised, in: Capsule())
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(name)
+                            .accessibilityHint("Shows titles with this person")
+                            .accessibilityIdentifier("credit-\(role.rawValue)-\(place)")
+                        }
+                    }
+                    .padding(.horizontal, Palette.gutter)
+                }
+                .scrollIndicators(.hidden)
+            } else {
+                Text(names)
+                    .font(.deck(14, relativeTo: .subheadline))
+                    .foregroundStyle(Palette.dim)
+                    .padding(.horizontal, Palette.gutter)
+            }
         }
-        .padding(.horizontal, Palette.gutter)
     }
 
     @ViewBuilder private var episodes: some View {
+        let listed = (active?.entries ?? []).map { Selection(film, season: season, episode: $0.n) }
+        let seen = listed.filter { deck.library.watched($0) }.count
         HStack {
-            SectionTitle(text: "Episodes")
+            VStack(alignment: .leading, spacing: 2) {
+                SectionTitle(text: "Episodes")
+                if seen > 0 {
+                    Text("\(seen) of \(listed.count) watched")
+                        .font(.deck(12, .medium, relativeTo: .caption))
+                        .foregroundStyle(Palette.mute)
+                        .accessibilityIdentifier("season-watched")
+                }
+            }
             Spacer(minLength: 8)
+            if !listed.isEmpty {
+                let name = active?.label ?? "Season \(season)"
+                Menu {
+                    Button("Mark season as watched", systemImage: "checkmark.circle") {
+                        mark(listed, true, words: name)
+                    }
+                    .disabled(seen == listed.count)
+                    Button("Mark season as unwatched", systemImage: "arrow.uturn.backward") {
+                        mark(listed, false, words: name)
+                    }
+                    .disabled(seen == 0)
+                } label: {
+                    Image(systemName: "checklist")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Palette.text)
+                        .frame(width: 44, height: 44)
+                        .background(Palette.raised, in: Circle())
+                }
+                .accessibilityLabel("Watched episodes in \(name)")
+                .accessibilityIdentifier("season-marks")
+            }
             if !seasons.isEmpty {
                 Menu {
                     ForEach(seasons) { choice in
@@ -451,6 +621,7 @@ struct DetailView: View {
         let facts = [choice.label, row.runtime, row.released.map { String($0.prefix(10)) }]
             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " \u{00B7} ")
         let percent = deck.library.progress(choice) ?? 0
+        let seen = deck.library.watched(choice)
         return HStack(alignment: .top, spacing: 0) {
             Button {
                 episode = row.n
@@ -468,6 +639,15 @@ struct DetailView: View {
                         }
                         .overlay(alignment: .bottom) {
                             if percent > 0 { DeckProgress(value: percent, onArt: true) }
+                        }
+                        .overlay(alignment: .topTrailing) {
+                            if seen {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(Palette.onArt, Palette.scrim)
+                                    .padding(5)
+                                    .accessibilityHidden(true)
+                            }
                         }
                         .clipShape(.rect(cornerRadius: Palette.small))
                         .matchedTransitionSource(id: "episode-\(row.n)", in: space)
@@ -493,15 +673,26 @@ struct DetailView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Play \(choice.label), \(name)")
+            .accessibilityLabel("Play \(choice.label), \(name)" + (seen ? ", watched" : ""))
             .accessibilityIdentifier("episode-\(season)-\(row.n)")
             Menu {
                 Button("Play", systemImage: "play.fill") {
                     episode = row.n
                     deck.play(choice)
                 }
+                Button(seen ? "Mark as unwatched" : "Mark as watched",
+                       systemImage: seen ? "arrow.uturn.backward" : "checkmark.circle") {
+                    mark([choice], !seen, words: choice.label)
+                }
+                if row.n > 1, !seen {
+                    Button("Mark E1 to E\(row.n) as watched", systemImage: "checkmark.circle.badge.plus") {
+                        let earlier = (active?.entries ?? []).filter { $0.n >= 1 && $0.n <= row.n }
+                            .map { Selection(film, season: season, episode: $0.n) }
+                        mark(earlier, true, words: "E1 to E\(row.n)")
+                    }
+                }
                 Section("Download to") { destinations(choice) }
-                Button("Select \(choice.label)", systemImage: "checkmark.circle") { episode = row.n }
+                Button("Select \(choice.label)", systemImage: "scope") { episode = row.n }
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 17, weight: .semibold))

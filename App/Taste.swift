@@ -31,6 +31,9 @@ struct TasteSeed: Equatable {
 // on the phone.
 enum Taste {
     static let seats = 6
+    // How many more picks the For You row holds, and the fewest worth a row.
+    static let rail = 18
+    static let railLeast = 3
     static let seedLimit = 60
     // How much a pick's own score counts against being unlike the picks before it.
     static let variety = 0.8
@@ -177,7 +180,7 @@ enum Taste {
     // service's order, `fresh` its new releases, `rest` its other lists.
     static func picks(chart: [Film], fresh: [Film] = [], rest: [Film] = [], group: String,
                       seeds: [TasteSeed], seen: Set<String> = [], seats: Int = Taste.seats,
-                      now: Date = Date()) -> [Film] {
+                      fill: Bool = true, now: Date = Date()) -> [Film] {
         var order: [Film] = []
         var met = Set<String>()
         for film in chart + fresh + rest {
@@ -249,6 +252,8 @@ enum Taste {
 
         // Seats taste could not fill go to the chart, in its order.
         var films = chosen.map(\.film)
+        // A row that says it is for the viewer holds only what taste chose.
+        guard fill else { return films }
         var used = Set(films.map(\.imdb))
         for film in order {
             if films.count >= seats { break }
@@ -270,6 +275,24 @@ extension Deck {
         let picks = Taste.picks(chart: catalog.distinct(field.chart), fresh: field.fresh, rest: field.rest,
                                 group: kind.rawValue, seeds: seeds, seen: Taste.seen(data), now: now)
         return picks.isEmpty ? usual : picks
+    }
+
+    // The For You row of a tab: what taste picks next, past the titles
+    // featured at the top. Empty until the library says what it likes, and
+    // never padded from the charts. Like the page's row, it is worked out on
+    // the device from the library that is showing, so it follows the account.
+    func forYou(_ kind: SectionKind, lead: [Film], now: Date = Date()) -> [Film] {
+        let field = feeds.field(kind)
+        guard !field.chart.isEmpty else { return [] }
+        let data = library.data
+        let seeds = Taste.seeds(data, known: described, learned: learned, groups: groups, now: now)
+        guard !seeds.isEmpty else { return [] }
+        let shown = Set(lead.map(\.id))
+        let picks = Taste.picks(chart: catalog.distinct(field.chart), fresh: field.fresh, rest: field.rest,
+                                group: kind.rawValue, seeds: seeds, seen: Taste.seen(data),
+                                seats: Taste.seats + Taste.rail, fill: false, now: now)
+        let mine = Array(picks.filter { !shown.contains($0.id) }.prefix(Taste.rail))
+        return mine.count >= Taste.railLeast ? mine : []
     }
 
     // Every title a list on this phone describes: the built-in ones, then the service's.

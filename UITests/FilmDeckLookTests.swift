@@ -259,6 +259,30 @@ final class FilmDeckLookTests: DeckCase {
         resting(button, at: rest, after: "the drag")
         Thread.sleep(forTimeInterval: 0.6)
         shot("Profile closed by the drag")
+
+        // A title does the same: its sheet grows out of what was tapped and
+        // goes back into it, by Close and by a drag. Test data only.
+        let feature = el("feature-tt1375666")
+        let place = feature.frame
+        feature.tap()
+        shot("Title sheet growing out of its card")
+        says("detail-title", "Inception")
+        detailOpensFull("the feature")
+        Thread.sleep(forTimeInterval: 1)
+        shot("Title sheet open")
+        el("detail-close").tap()
+        shot("Title sheet shrinking after Close")
+        leaves(el("detail-title"), "The title's sheet after Close")
+        rests(feature, at: place, after: "Close")
+        Thread.sleep(forTimeInterval: 0.6)
+        shot("Title sheet closed by Close")
+
+        feature.tap()
+        says("detail-title", "Inception")
+        Thread.sleep(forTimeInterval: 1)
+        dragDetailAway()
+        rests(feature, at: place, after: "the drag")
+        shot("Title sheet closed by the drag")
     }
 
     // Every tab has the one button. Its sheet shows who is using the app and

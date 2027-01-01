@@ -377,11 +377,12 @@ struct LibraryView: View {
     private func row(_ record: Record, _ stack: Stack) -> some View {
         let item = deck.selection(record)
         return HStack(spacing: 0) {
-            NavigationLink(value: item) {
+            TitleLink(item: item) { source in
                 HStack(spacing: 14) {
                     Art(url: item.film.artwork(width: 220), fallback: item.film.alternatePoster, label: item.film.title)
                         .frame(width: 64, height: 96)
                         .clipShape(.rect(cornerRadius: Palette.small))
+                        .titleSource(source, corner: Palette.small)
                     VStack(alignment: .leading, spacing: 5) {
                         Text(item.film.title)
                             .font(.deck(16, .semibold, relativeTo: .headline))
@@ -450,12 +451,13 @@ struct LibraryView: View {
         let words = local?.label ?? entry.size.map { Bytes.text($0) } ?? "Ready to play"
         let playable = entry.inDrive || local?.stage == .done
         return HStack(spacing: 2) {
-            NavigationLink(value: selection) {
+            TitleLink(item: selection) { source in
                 HStack(spacing: 14) {
                     Art(url: selection.film.artwork(width: 220), fallback: selection.film.alternatePoster,
                         label: selection.film.title)
                         .frame(width: 64, height: 96)
                         .clipShape(.rect(cornerRadius: Palette.small))
+                        .titleSource(source, corner: Palette.small)
                     VStack(alignment: .leading, spacing: 5) {
                         Text(selection.heading)
                             .font(.deck(16, .semibold, relativeTo: .headline))
@@ -500,12 +502,13 @@ struct LibraryView: View {
     private func driveRow(_ item: DriveItem) -> some View {
         let selection = item.selection(known: deck.titles)
         return HStack(spacing: 6) {
-            NavigationLink(value: selection) {
+            TitleLink(item: selection) { source in
                 HStack(spacing: 14) {
                     Art(url: selection.film.artwork(width: 220), fallback: selection.film.alternatePoster,
                         label: selection.film.title)
                         .frame(width: 64, height: 96)
                         .clipShape(.rect(cornerRadius: Palette.small))
+                        .titleSource(source, corner: Palette.small)
                     VStack(alignment: .leading, spacing: 5) {
                         Text(selection.heading)
                             .font(.deck(16, .semibold, relativeTo: .headline))

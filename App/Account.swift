@@ -426,6 +426,7 @@ private struct SignedInView: View {
                 .frame(minHeight: 52)
                 .background(Palette.tile, in: .rect(cornerRadius: Palette.corner))
                 if library.guestOffer { GuestOfferCard() }
+                SharingCard(account: account)
                 VStack(spacing: 0) {
                     NavigationLink { EmailForm(current: account.email ?? "") } label: {
                         SettingRow(symbol: "envelope", title: "Email", value: account.email == nil ? "Add" : "Change")
@@ -720,6 +721,13 @@ struct ProfileView: View {
                         }
                     }
                 }
+                group("Watch time") {
+                    NavigationLink { LoserboardView() } label: {
+                        SettingRow(symbol: "trophy", title: "Loserboard")
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("profile-loserboard")
+                }
                 group("Storage") {
                     NavigationLink { StorageView() } label: {
                         SettingRow(symbol: "internaldrive", title: "Storage",
@@ -734,6 +742,18 @@ struct ProfileView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("profile-report")
+                    Rectangle().fill(Palette.line).frame(height: 1).padding(.leading, 50)
+                    NavigationLink { RequestView() } label: {
+                        SettingRow(symbol: "plus.bubble", title: "Request a title")
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("profile-request")
+                    Rectangle().fill(Palette.line).frame(height: 1).padding(.leading, 50)
+                    NavigationLink { AboutView() } label: {
+                        SettingRow(symbol: "questionmark.circle", title: "About FilmDeck")
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("profile-about")
                 }
                 group("About") {
                     SettingRow(symbol: "info.circle", title: "Version", value: Self.version, chevron: false)

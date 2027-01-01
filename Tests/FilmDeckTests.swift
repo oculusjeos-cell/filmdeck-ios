@@ -126,6 +126,14 @@ private final class FakeService: @unchecked Sendable {
     }
     private func apply(_ call: StubTransport.Call) {
         for change in call.json["changes"] as? [[String: Any]] ?? [] {
+            // A synced choice, kept the way the service keeps it.
+            if change["collection"] as? String == "preferences", let key = change["key"] as? String,
+               let fields = change["entry"] as? [String: Any],
+               let bytes = try? JSONSerialization.data(withJSONObject: fields),
+               let choice = try? JSONDecoder().decode(Preference.self, from: bytes) {
+                library.apply(LibraryChange(preference: choice, key: key))
+                continue
+            }
             guard let stack = (change["collection"] as? String).flatMap(Stack.init(rawValue:)),
                   let key = change["key"] as? String else { continue }
             var entry: Record?
@@ -2689,4 +2697,448 @@ final class FilmDeckTests: XCTestCase {
         usual.close()
     }
     #endif
+}
+
+// Watch time, the choices that follow the account, new episodes, requests,
+// sports and For You. Nothing here reaches the network.
+final class FilmDeckSyncTests: XCTestCase {
+    private let show = Film(imdb: "tt0903747", title: "Breaking Bad", year: 2008, kind: "tv")
+    private let movie = Film(imdb: "tt1375666", title: "Inception", year: 2010, kind: "movie")
+    private let now = 1_800_000_000_000.0
+
+    @MainActor
+    private func guest() throws -> (Library, UserDefaults, String) {
+        let suite = "FilmDeckSyncTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let library = Library(defaults: defaults, api: API(transport: StubTransport { _ in nil }, jar: MemoryJar()))
+        return (library, defaults, suite)
+    }
+
+    private func record(_ film: Film, season: Int = 1, episode: Int = 1, progress: Double? = nil,
+                        elapsed: Double? = nil, length: Double? = nil, ts: Double) -> Record {
+        var entry = Record(Selection(film, season: season, episode: episode))
+        entry.ts = ts
+        entry.progress = progress
+        entry.elapsedSec = elapsed
+        entry.durationSec = length
+        return entry
+    }
+
+    // A calendar day in UTC, some days from the test's clock.
+    private func day(_ offset: Double) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+        let date = Date(timeIntervalSince1970: now / 1000 + offset * 86_400)
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+    }
+
+    private func finishedShow() -> LibraryData {
+        var library = LibraryData()
+        library.history = [record(show, season: 2, episode: 3, progress: 1, elapsed: 2_800, length: 2_820,
+                                  ts: now - NewEpisodes.day)]
+        return library
+    }
+
+    private func airing(_ released: String?) -> [Season] {
+        [Season(n: 1, eps: 7),
+         Season(n: 2, episodes: [Episode(n: 3, released: day(-30)), Episode(n: 4, released: released), Episode(n: 5)])]
+    }
+
+    // MARK: Watched
+
+    func testWatchedMeansPlayedToTheEndOrMarked() {
+        XCTAssertTrue(record(movie, ts: 1).completed, "A mark with no position is watched.")
+        XCTAssertFalse(record(movie, progress: 0.5, elapsed: 1_400, length: 2_800, ts: 1).completed)
+        XCTAssertTrue(record(movie, progress: 0.95, elapsed: 2_660, length: 2_800, ts: 1).completed)
+        XCTAssertTrue(record(movie, progress: 0.96, elapsed: 2_700, length: 2_800, ts: 1).completed)
+        XCTAssertTrue(record(movie, progress: 0.6, elapsed: 1_700, length: 1_800, ts: 1).completed,
+                      "Past half way with under two minutes left is watched.")
+        XCTAssertFalse(record(movie, progress: 0, elapsed: 0, length: 0, ts: 1).completed,
+                       "An episode queued and never started is not watched.")
+    }
+
+    @MainActor
+    func testMarkingIsAllOrNothing() async throws {
+        let (library, defaults, suite) = try guest()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let episodes = (1...101).map { Selection(show, season: 1, episode: $0) }
+        let refused = await library.setWatched(episodes, true)
+        XCTAssertEqual(refused, .tooMany)
+        XCTAssertTrue(library.data.history.isEmpty, "A request that was too large marked something.")
+
+        let marked = await library.setWatched(Array(episodes.prefix(Library.markLimit)), true)
+        XCTAssertEqual(marked, .done)
+        XCTAssertEqual(library.data.history.count, 100)
+        XCTAssertTrue(library.watched(episodes[0]))
+        XCTAssertTrue(library.watched(episodes[99]))
+        XCTAssertFalse(library.watched(episodes[100]))
+        let cleared = await library.setWatched([episodes[0]], false)
+        XCTAssertEqual(cleared, .done)
+        XCTAssertFalse(library.watched(episodes[0]))
+        XCTAssertEqual(library.data.history.count, 99, "Clearing one mark dropped other records.")
+    }
+
+    @MainActor
+    func testFullHistoryNeverDropsAnotherTitle() async throws {
+        let (library, defaults, suite) = try guest()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var data = LibraryData()
+        data.history = (0..<Stack.history.limit).map { index in
+            record(Film(imdb: "tt" + String(format: "%07d", 2_000_000 + index), title: "Title \(index)", year: 2000,
+                        kind: "movie"), ts: Double(10_000 - index))
+        }
+        library.storeGuest(data)
+        let refused = await library.setWatched(Selection(movie), true)
+        XCTAssertEqual(refused, .full)
+        XCTAssertEqual(library.data.history, data.history, "A full history changed.")
+
+        // The show's own oldest record makes the room, and nothing else goes.
+        data.history[Stack.history.limit - 1] = record(show, season: 1, episode: 1, ts: 1)
+        library.storeGuest(data)
+        let marked = await library.setWatched(Selection(show, season: 1, episode: 2), true)
+        XCTAssertEqual(marked, .done)
+        XCTAssertEqual(library.data.history.count, Stack.history.limit)
+        XCTAssertTrue(library.watched(Selection(show, season: 1, episode: 2)))
+        XCTAssertFalse(library.data.history.contains { $0.id == Selection(show, season: 1, episode: 1).id })
+        let others = library.data.history.filter { $0.imdb != self.show.imdb }.count
+        XCTAssertEqual(others, Stack.history.limit - 1, "Another title's record was dropped.")
+    }
+
+    // MARK: Watch time
+
+    func testTallyCountsOnlyWhatPlayed() {
+        var tally = Tally(floor: 0, cut: 15_000)
+        tally.sample(at: 1_000, playing: true)
+        tally.sample(at: 2_000, playing: true)
+        tally.sample(at: 3_000, playing: true)
+        XCTAssertEqual(tally.measured, 2_000)
+        tally.sample(at: 4_000, playing: false)
+        tally.sample(at: 60_000, playing: true)
+        tally.sample(at: 61_000, playing: true)
+        XCTAssertEqual(tally.measured, 3_000, "A pause was counted.")
+        // Two looks far apart are not one stretch of watching.
+        tally.sample(at: 70_000, playing: true)
+        XCTAssertEqual(tally.measured, 3_000, "A gap was counted.")
+        XCTAssertEqual(tally.take(), [[1_000, 3_000], [60_000, 61_000]])
+        XCTAssertEqual(tally.take(), [], "The same time was handed out twice.")
+    }
+
+    func testTallyNeverHandsOutMoreThanOneReceiptHolds() {
+        var tally = Tally(floor: 0, cut: 15_000)
+        var moment = 0
+        while moment <= 100_000 {
+            tally.sample(at: moment, playing: true)
+            moment += 1_000
+        }
+        var last = 0
+        var total = 0
+        var rounds = 0
+        while rounds < 20 {
+            let spans = tally.take()
+            if spans.isEmpty { break }
+            XCTAssertLessThanOrEqual(spans.reduce(0) { $0 + $1[1] - $1[0] }, Tally.most)
+            for span in spans {
+                XCTAssertGreaterThanOrEqual(span[0], last, "Stretches overlap.")
+                XCTAssertGreaterThan(span[1], span[0])
+                last = span[1]
+                total += span[1] - span[0]
+            }
+            rounds += 1
+        }
+        XCTAssertEqual(total, 100_000, "Watched time was lost or made up.")
+    }
+
+    func testWatchBodiesAreExactlyWhatTheServiceTakes() throws {
+        let media = WatchMedia(Selection(show, season: 2, episode: 3), group: "Shows")
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(media)) as? [String: Any])
+        XCTAssertEqual(object["type"] as? String, "series")
+        XCTAssertEqual(object["imdb"] as? String, "tt0903747")
+        XCTAssertEqual(object["season"] as? Int, 2)
+        XCTAssertEqual(object["episode"] as? Int, 3)
+        let live = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(WatchMedia(channel: "court-one")))
+                                 as? [String: Any])
+        XCTAssertEqual(live["type"] as? String, "live")
+        XCTAssertEqual(live["channelId"] as? String, "court-one")
+        XCTAssertNil(live["imdb"])
+    }
+
+    // MARK: Loserboard
+
+    func testSharedHistorySaysWhereATitleWasLeftAndNeverMakesItUp() throws {
+        func read(_ json: String) throws -> BoardRecord {
+            try JSONDecoder().decode(BoardRecord.self, from: Data(json.utf8))
+        }
+        let part = try read(#"{"imdb":"tt1375666","kind":"movie","title":"Inception","year":"2010","ts":5,"status":"in_progress","elapsedSec":4440,"durationSec":8880,"progress":0.5}"#)
+        XCTAssertTrue(part.position.hasPrefix("Stopped at "), part.position)
+        XCTAssertTrue(part.position.hasSuffix("50%"), part.position)
+        let share = try read(#"{"imdb":"tt1375666","kind":"movie","title":"Inception","ts":5,"status":"in_progress","progress":0.5}"#)
+        XCTAssertEqual(share.position, "50% watched")
+        let done = try read(#"{"imdb":"tt1375666","kind":"movie","title":"Inception","ts":5,"status":"finished","progress":1}"#)
+        XCTAssertEqual(done.position, "Finished")
+        // No state and no position: it was watched, and nothing says how far.
+        let mark = try read(#"{"imdb":"tt0903747","kind":"tv","title":"Breaking Bad","season":2,"episode":3,"ts":5}"#)
+        XCTAssertEqual(mark.position, "Watched")
+        XCTAssertNil(mark.share)
+        XCTAssertEqual(mark.mediaKey, "tt0903747|tv|S2E3")
+        let odd = try read(#"{"imdb":"tt0903747","kind":"tv","title":"Breaking Bad","ts":5,"status":"surprise","elapsedSec":-4}"#)
+        XCTAssertEqual(odd.position, "Watched", "An unknown state was read as finished.")
+    }
+
+    @MainActor
+    func testBoardRequestsCarryNoSessionOrAccount() throws {
+        let request = try Board.request("loserboard?limit=25")
+        XCTAssertFalse(request.httpShouldHandleCookies)
+        XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
+        XCTAssertNil(request.value(forHTTPHeaderField: "X-FilmDeck-Account"))
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-FilmDeck-Client"), "web-v1")
+        XCTAssertEqual(request.httpMethod ?? "GET", "GET")
+    }
+
+    // MARK: Choices that follow the account
+
+    func testChoiceChangeCarriesOnlyWhatChanged() throws {
+        let change = LibraryChange(preference: Preference(ts: 10, captions: "off", captionsAt: 10), key: "tt1375666")
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(change)) as? [String: Any])
+        XCTAssertEqual(object["collection"] as? String, "preferences")
+        XCTAssertEqual(object["key"] as? String, "tt1375666")
+        let entry = try XCTUnwrap(object["entry"] as? [String: Any])
+        XCTAssertEqual(Set(entry.keys), ["ts", "captions", "captionsAt"])
+
+        var data = LibraryData()
+        data.apply(LibraryChange(preference: Preference(ts: 20, captions: "en", captionsAt: 20), key: "tt1375666"))
+        data.apply(LibraryChange(preference: Preference(ts: 10, captions: "off", captionsAt: 10), key: "tt1375666"))
+        XCTAssertEqual(data.preferences["tt1375666"]?.captions, "en", "An older choice replaced a newer one.")
+        data.apply(LibraryChange(preference: Preference(ts: 30, alert: "S2E4", alertAt: 30), key: "tt1375666"))
+        XCTAssertEqual(data.preferences["tt1375666"]?.captions, "en", "Another part of the choice was lost.")
+        XCTAssertEqual(data.preferences["tt1375666"]?.alert, "S2E4")
+        let copy = try JSONDecoder().decode(LibraryData.self, from: JSONEncoder().encode(data))
+        XCTAssertEqual(copy.preferences, data.preferences)
+    }
+
+    @MainActor
+    func testCaptionAudioAndEditionChoicesDecideHowATitleStarts() async throws {
+        let (library, defaults, suite) = try guest()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertNil(library.captionChoice(for: movie))
+        XCTAssertNil(library.audioChoice(for: movie))
+        await library.choseCaptions("en", for: movie)
+        XCTAssertEqual(library.captionChoice(for: movie), "en")
+        XCTAssertEqual(library.captionChoice(for: show), "en", "The choice did not become the default.")
+        await library.choseCaptions("off", for: show)
+        XCTAssertEqual(library.captionChoice(for: show), "off")
+        XCTAssertEqual(library.captionChoice(for: movie), "en", "A title forgot its own choice.")
+        XCTAssertEqual(library.captionChoice, "off")
+
+        await library.choseAudio("en")
+        XCTAssertEqual(library.audioChoice(for: movie), "en")
+        XCTAssertEqual(library.captionChoice, "off", "Picking a language changed the captions.")
+        await library.choseAudio("fr")
+        XCTAssertEqual(library.audioChoice(for: movie), "en", "A value the service does not take was saved.")
+
+        // An edition chosen on the site decides the language here too.
+        var data = library.guestData
+        data.preferences[show.imdb] = Preference(ts: 5, edition: "sub", editionAt: 5)
+        library.storeGuest(data)
+        XCTAssertNil(library.audioChoice(for: show), "A subbed edition asked for English audio.")
+        XCTAssertEqual(library.captionChoice(for: show), "en", "A subbed edition started without captions.")
+        data.preferences[show.imdb] = Preference(ts: 6, edition: "dub", editionAt: 6)
+        library.storeGuest(data)
+        XCTAssertEqual(library.audioChoice(for: show), "en")
+        await library.choseAudio("")
+        XCTAssertNil(library.audioChoice(for: movie))
+        XCTAssertEqual(library.audioChoice(for: show), "en", "The title's edition stopped deciding.")
+    }
+
+    func testDirectRequestCarriesTheAccountsLanguageChoices() throws {
+        let plain = try XCTUnwrap(Playback.direct(Selection(movie), token: "tok"))
+        XCTAssertFalse(plain.absoluteString.contains("fd-audio"))
+        XCTAssertFalse(plain.absoluteString.contains("fd-caption"))
+        let chosen = try XCTUnwrap(Playback.direct(Selection(movie), token: "tok", audio: "en", caption: "off"))
+        let items = URLComponents(url: chosen, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        XCTAssertEqual(items.first { $0.name == "fd-audio" }?.value, "en")
+        XCTAssertEqual(items.first { $0.name == "fd-caption" }?.value, "off")
+        let odd = try XCTUnwrap(Playback.direct(Selection(movie), token: "tok", audio: "en&x=1", caption: "a b"))
+        XCTAssertFalse(odd.absoluteString.contains("fd-audio"))
+        XCTAssertFalse(odd.absoluteString.contains("fd-caption"))
+    }
+
+    // MARK: New episodes
+
+    func testOnlyARecentSingleFinishAsksAboutANewEpisode() {
+        let library = finishedShow()
+        XCTAssertEqual(NewEpisodes.candidates(library, now: now).map(\.id), [Selection(show, season: 2, episode: 3).id])
+        XCTAssertTrue(NewEpisodes.candidates(library, now: now, checks: [show.imdb: now - 1_000]).isEmpty,
+                      "A show checked a moment ago was asked about again.")
+
+        var showing = library
+        showing.continueWatching = [record(show, season: 2, episode: 4, progress: 0.3, elapsed: 800, length: 2_800, ts: now)]
+        XCTAssertTrue(NewEpisodes.candidates(showing, now: now).isEmpty, "A show already in Continue Watching was asked about.")
+
+        var bulk = library
+        bulk.history.append(record(show, season: 2, episode: 2, ts: now - NewEpisodes.day + 400))
+        XCTAssertTrue(NewEpisodes.candidates(bulk, now: now).isEmpty, "Episodes marked together counted as a finish.")
+
+        var old = LibraryData()
+        old.history = [record(show, season: 2, episode: 3, progress: 1, ts: now - 121 * NewEpisodes.day)]
+        XCTAssertTrue(NewEpisodes.candidates(old, now: now).isEmpty, "A show finished long ago was asked about.")
+
+        var alerted = library
+        alerted.preferences[show.imdb] = Preference(ts: Int(now), alert: "S2E4", alertAt: Int(now))
+        XCTAssertTrue(NewEpisodes.candidates(alerted, now: now).isEmpty, "The same finish was alerted twice.")
+
+        var partial = LibraryData()
+        partial.history = [record(show, season: 2, episode: 3, progress: 0.4, elapsed: 1_100, length: 2_820, ts: now - 1_000)]
+        XCTAssertTrue(NewEpisodes.candidates(partial, now: now).isEmpty, "An episode left half way counted as finished.")
+
+        var film = LibraryData()
+        film.history = [record(movie, progress: 1, ts: now - 1_000)]
+        XCTAssertTrue(NewEpisodes.candidates(film, now: now).isEmpty)
+    }
+
+    func testOnlyAnEpisodeThatAiredSinceTheFinishIsAnnounced() throws {
+        let library = finishedShow()
+        let frontier = try XCTUnwrap(NewEpisodes.frontiers(library.history)[show.imdb])
+        let found = NewEpisodes.target(frontier, seasons: airing(day(0)), library: library, now: now)
+        XCTAssertEqual(found?.id, Selection(show, season: 2, episode: 4).id)
+        XCTAssertNil(NewEpisodes.target(frontier, seasons: airing(day(2)), library: library, now: now), "A future episode.")
+        XCTAssertNil(NewEpisodes.target(frontier, seasons: airing(nil), library: library, now: now), "No air date.")
+        XCTAssertNil(NewEpisodes.target(frontier, seasons: airing(day(-30)), library: library, now: now),
+                     "An episode that was already out when the last one was finished.")
+        XCTAssertNil(NewEpisodes.target(frontier, seasons: airing("soon"), library: library, now: now))
+
+        var seen = library
+        seen.history.append(record(show, season: 2, episode: 4, progress: 0.2, elapsed: 500, length: 2_800, ts: now - 3 * NewEpisodes.day))
+        XCTAssertNil(NewEpisodes.target(frontier, seasons: airing(day(0)), library: seen, now: now), "An episode already in history.")
+
+        let seasons = [Season(n: 0, eps: 2), Season(n: 1, eps: 7), Season(n: 2, episodes: [Episode(n: 1), Episode(n: 2)])]
+        XCTAssertEqual(NewEpisodes.next(seasons, season: 1, episode: 3).map { [$0.season, $0.episode] }, [1, 4])
+        XCTAssertEqual(NewEpisodes.next(seasons, season: 1, episode: 7).map { [$0.season, $0.episode] }, [2, 1])
+        XCTAssertNil(NewEpisodes.next(seasons, season: 2, episode: 2))
+        XCTAssertNil(NewEpisodes.next(seasons, season: 5, episode: 1))
+
+        let changes = NewEpisodes.raise(Selection(show, season: 2, episode: 4), poster: nil, now: now)
+        XCTAssertEqual(changes.count, 2)
+        XCTAssertEqual(changes[0].collection, .continueWatching)
+        XCTAssertEqual(changes[0].entry?.elapsedSec, 0)
+        XCTAssertEqual(changes[0].entry?.progress, 0)
+        XCTAssertEqual(changes[0].entry?.posAt, 0)
+        XCTAssertEqual(changes[1].key, show.imdb)
+        XCTAssertEqual(changes[1].preference?.alert, "S2E4")
+        XCTAssertEqual(changes[1].preference?.alertAt, Int(now))
+    }
+
+    @MainActor
+    func testNewEpisodeIsRaisedOnceAndStaysDismissed() async throws {
+        let (library, defaults, suite) = try guest()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        library.storeGuest(finishedShow())
+        let seasons = airing(day(0))
+        let clock = now
+        var asked = 0
+        await library.checkNewEpisodes(now: { clock }) { _ in
+            asked += 1
+            return seasons
+        }
+        XCTAssertEqual(asked, 1)
+        let card = try XCTUnwrap(library.data.continueWatching.first)
+        XCTAssertEqual(card.id, Selection(show, season: 2, episode: 4).id)
+        XCTAssertTrue(library.fresh(card), "The card does not read as a new episode.")
+        XCTAssertFalse(card.completed)
+        XCTAssertEqual(library.data.preferences[show.imdb]?.alert, "S2E4")
+        XCTAssertEqual(ContinueCard.caption(card, label: "S2 E4", fresh: true), "S2 E4 \u{00B7} New episode")
+
+        await library.checkNewEpisodes(now: { clock }) { _ in
+            asked += 1
+            return seasons
+        }
+        XCTAssertEqual(asked, 1, "The show was asked about again at once.")
+
+        // Removing the card dismisses the alert for this finish.
+        await library.stopWatching(show)
+        XCTAssertTrue(library.data.continueWatching.isEmpty)
+        defaults.removeObject(forKey: "episodeChecks.guest")
+        await library.checkNewEpisodes(now: { clock + 13 * 3_600_000 }) { _ in
+            asked += 1
+            return seasons
+        }
+        XCTAssertTrue(library.data.continueWatching.isEmpty, "A dismissed alert came back.")
+        XCTAssertEqual(asked, 1)
+    }
+
+    // MARK: Requests, sports and For You
+
+    func testTitleRequestSendsOnlyWhatItSays() throws {
+        var wanted = TitleRequest(title: "  Heat  ", year: "1995", kind: "movie", details: " Michael Mann ")
+        XCTAssertNil(wanted.problem)
+        let fields = wanted.fields(now: Date(timeIntervalSince1970: 1_800_000_000))
+        XCTAssertEqual(Set(fields.keys), ["type", "title", "year", "kind", "details", "ua", "ts"])
+        XCTAssertEqual(fields["type"] as? String, "request")
+        XCTAssertEqual(fields["title"] as? String, "Heat")
+        XCTAssertEqual(fields["year"] as? Int, 1995)
+        XCTAssertEqual(fields["details"] as? String, "Michael Mann")
+        let request = try Reports.request(fields: fields)
+        XCTAssertEqual(request.url?.path, "/report")
+        XCTAssertFalse(request.httpShouldHandleCookies)
+        XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
+        XCTAssertNil(request.value(forHTTPHeaderField: "X-FilmDeck-Account"))
+
+        wanted.year = ""
+        XCTAssertNil(wanted.problem)
+        XCTAssertTrue(wanted.fields()["year"] is NSNull)
+        wanted.year = "95"
+        XCTAssertNotNil(wanted.problem)
+        wanted.year = "1995"
+        wanted.kind = "game"
+        XCTAssertEqual(wanted.fields()["kind"] as? String, "movie")
+        wanted.title = "   "
+        XCTAssertEqual(wanted.problem, "Enter the title you are looking for.")
+    }
+
+    func testSportsAreSplitIntoLiveNextAndFinals() throws {
+        let json = #"""
+        {"stale":false,"generatedAt":1766000400000,
+         "leagues":[{"id":"nfl","name":"NFL"},{"id":"mlb","available":false}],
+         "games":[
+          {"id":"nba-1","league":"nba","detail":"Q3","state":"in","start":30,"broadcasts":["Court One"],"home":{"short":"A"},"away":{"short":"B"}},
+          {"id":"nfl-1","league":"nfl","detail":"Final","state":"post","start":10,"home":{"short":"C","score":"27","winner":true},"away":{"short":"D","score":"24"}},
+          {"id":"nfl-3","league":"nfl","detail":"Final","state":"post","start":20,"home":{"short":"C"},"away":{"short":"D"}},
+          {"id":"nfl-2","league":"nfl","detail":"","state":"pre","start":90,"broadcasts":[],"home":{"short":"E"},"away":{"short":"F"}},
+          {"id":"nhl-1","league":"nhl","detail":"","state":"pre","start":50,"home":{"short":"G"},"away":{"short":"H"}}
+         ]}
+        """#
+        let scores = try JSONDecoder().decode(Scores.self, from: Data(json.utf8))
+        XCTAssertEqual(scores.choices, ["nfl", "mlb", "nba", "nhl"])
+        let all = scores.buckets("all")
+        XCTAssertEqual(all.map(\.id), ["live", "upcoming", "final"])
+        XCTAssertEqual(all[0].games.map(\.id), ["nba-1"])
+        XCTAssertEqual(all[1].games.map(\.id), ["nhl-1", "nfl-2"], "Up next is not the soonest first.")
+        XCTAssertEqual(all[2].games.map(\.id), ["nfl-3", "nfl-1"], "Finals are not the latest first.")
+        XCTAssertEqual(all[0].heading, "Live now \u{00B7} 1")
+        XCTAssertEqual(scores.status("all", stamp: "6:00 PM"), "5 games \u{00B7} updated 6:00 PM")
+        XCTAssertEqual(scores.status("nhl", stamp: nil), "1 game")
+        XCTAssertTrue(scores.buckets("mlb").allSatisfy { $0.games.isEmpty })
+        XCTAssertEqual(scores.empty("mlb").title, "Nothing scheduled for MLB right now")
+        XCTAssertEqual(scores.empty("mlb").detail, "The schedule for this league did not answer.")
+        XCTAssertEqual(scores.games[0].channel, "Court One")
+        XCTAssertNil(scores.games[3].channel)
+        XCTAssertEqual(Scores.name("nba"), "NBA")
+    }
+
+    func testForYouNeverPadsFromTheCharts() {
+        func film(_ id: Int, _ genres: [String]) -> Film {
+            Film(imdb: "tt" + String(format: "%07d", id), title: "Title \(id)", year: 2020, kind: "movie",
+                 genres: genres, rating: 7.5)
+        }
+        let chart = [film(1, ["Comedy"]), film(2, ["Horror"]), film(3, ["Comedy"]), film(4, ["Horror", "Thriller"]),
+                     film(5, ["Romance"])]
+        let seed = TasteSeed(imdb: "tt0000099", weight: 1, stamp: 0,
+                             traits: Traits(genres: ["horror"], group: "movies", series: false, year: 2019))
+        let date = Date(timeIntervalSince1970: now / 1000)
+        let mine = Taste.picks(chart: chart, group: "movies", seeds: [seed], seats: 5, fill: false, now: date)
+        XCTAssertEqual(Set(mine.map(\.imdb)), ["tt0000002", "tt0000004"], "For You holds a title taste did not choose.")
+        let padded = Taste.picks(chart: chart, group: "movies", seeds: [seed], seats: 5, now: date)
+        XCTAssertEqual(padded.count, 5)
+        XCTAssertEqual(Array(padded.prefix(2).map(\.imdb)).sorted(), ["tt0000002", "tt0000004"])
+    }
 }

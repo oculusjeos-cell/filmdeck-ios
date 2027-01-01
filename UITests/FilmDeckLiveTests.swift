@@ -513,4 +513,66 @@ final class FilmDeckLiveTests: DeckCase {
         XCTAssertFalse(el("report-sent").exists, "A live run sent a report.")
         shot("Live report refused")
     }
+
+    // One read of the service with no session and no cookie.
+    private func read(_ path: String, client: Bool = true) -> (code: Int, body: [String: Any]) {
+        guard let url = URL(string: "https://movies.navideck.xyz" + path) else { return (0, [:]) }
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.httpShouldHandleCookies = false
+        request.timeoutInterval = 30
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if client { request.setValue("web-v1", forHTTPHeaderField: "X-FilmDeck-Client") }
+        var code = 0
+        var body: [String: Any] = [:]
+        let done = expectation(description: "read " + path)
+        let task = URLSession(configuration: .ephemeral).dataTask(with: request) { data, response, _ in
+            code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if let data, let found = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { body = found }
+            done.fulfill()
+        }
+        task.resume()
+        wait(for: [done], timeout: 45)
+        return (code, body)
+    }
+
+    // The public list, the search index and the private routes, read only and
+    // with no account. Only counts reach the log: a viewer's name never does,
+    // and nothing here opens a screen that would show one.
+    func testLoserboardAndSearchAnswerAReaderAndPrivateRoutesDoNot() {
+        let list = read("/api/v1/loserboard?limit=2")
+        XCTAssertEqual(list.code, 200, "The public list did not answer.")
+        let users = list.body["users"] as? [[String: Any]]
+        XCTAssertNotNil(users, "The public list has no users field.")
+        XCTAssertLessThanOrEqual(users?.count ?? 0, 2, "The list gave more than it was asked for.")
+        for user in users ?? [] {
+            XCTAssertNotNil(user["totalMs"] as? NSNumber, "A row has no watch time.")
+            let allowed: Set<String> = ["username", "totalMs", "rank", "historyShared"]
+            XCTAssertTrue(Set(user.keys).isSubset(of: allowed),
+                          "A row carries \(Set(user.keys).subtracting(allowed).count) fields the list should not have.")
+        }
+        let bare = read("/api/v1/loserboard?limit=2", client: false)
+        XCTAssertNotEqual(bare.code, 200, "The list answered a request that did not name its client.")
+
+        let privacy = read("/api/v1/me/watch-privacy")
+        XCTAssertTrue([401, 403].contains(privacy.code), "Sharing answered \(privacy.code) with no session.")
+        XCTAssertNil(privacy.body["historyPublic"], "Sharing was told to a reader with no session.")
+        let library = read("/api/v1/library")
+        XCTAssertTrue([401, 403].contains(library.code), "The library answered \(library.code) with no session.")
+
+        let find = read("/find?director=Christopher%20Nolan&type=movie&sort=rating&page=1")
+        XCTAssertEqual(find.code, 200, "Advanced search did not answer.")
+        XCTAssertEqual(find.body["ok"] as? Bool, true, "Advanced search did not say ok.")
+        let items = find.body["items"] as? [[String: Any]] ?? []
+        XCTAssertFalse(items.isEmpty, "Advanced search found nothing by a well known director.")
+        XCTAssertLessThanOrEqual(items.count, 30, "A page of search is at most thirty.")
+        XCTAssertTrue(items.allSatisfy { String(describing: $0["director"] ?? "").localizedCaseInsensitiveContains("Nolan") },
+                      "A result is not by the director asked for.")
+        let total = (find.body["total"] as? NSNumber)?.intValue ?? 0
+        let indexed = (find.body["indexed"] as? NSNumber)?.intValue ?? 0
+        XCTAssertGreaterThanOrEqual(total, items.count, "The total is smaller than the page.")
+        note("Live public reads", "list rows: \(users?.count ?? -1), list without client: \(bare.code), "
+             + "sharing without session: \(privacy.code), library without session: \(library.code), "
+             + "search matches: \(total) of \(indexed) indexed, partial: \(find.body["partial"] as? Bool ?? false)")
+    }
 }

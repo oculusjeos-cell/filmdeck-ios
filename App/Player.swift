@@ -139,6 +139,14 @@ struct PlayerView: View {
                         .accessibilityIdentifier("player-presses")
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                         .allowsHitTesting(false)
+                    // And where the watch-time count stands.
+                    Color.clear
+                        .frame(width: 1, height: 1)
+                        .accessibilityElement()
+                        .accessibilityLabel(deck.watchTime.words)
+                        .accessibilityIdentifier("watch-state")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        .allowsHitTesting(false)
                     // And what FilmDeck said about this title's servers.
                     Color.clear
                         .frame(width: 1, height: 1)
@@ -161,7 +169,8 @@ struct PlayerView: View {
         .task {
             guard model == nil else { return }
             let fresh = PlayerModel(item: item, library: deck.library, store: deck.store,
-                                    simulated: deck.mode == .fixture, local: deck.downloads.file(for: item))
+                                    simulated: deck.mode == .fixture, local: deck.downloads.file(for: item),
+                                    meter: deck.watchTime.meter(deck.watchMedia(item)))
             #if DEBUG
             if deck.mode == .fixture {
                 let arguments = ProcessInfo.processInfo.arguments
@@ -305,6 +314,7 @@ struct PlayerView: View {
                 HStack(spacing: 0) {
                     // Shown only when there is more than one server to pick.
                     if model.choices.count > 1 { serverMenu(model) }
+                    if model.voices.count > 1 { voiceMenu(model) }
                     if !model.tracks.isEmpty { captionMenu(model) }
                     Button { model.toggleMute(); reveal(toggle: false) } label: {
                         Image(systemName: model.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
@@ -429,13 +439,13 @@ struct PlayerView: View {
     private func captionMenu(_ model: PlayerModel) -> some View {
         Menu {
             Button {
-                model.choose(nil as CaptionTrack?)
+                model.pick(nil)
             } label: {
                 if model.caption == nil { Label("Off", systemImage: "checkmark") } else { Text("Off") }
             }
             ForEach(model.tracks) { track in
                 Button {
-                    model.choose(track)
+                    model.pick(track)
                 } label: {
                     if model.caption == track { Label(track.label, systemImage: "checkmark") } else { Text(track.label) }
                 }
@@ -448,6 +458,26 @@ struct PlayerView: View {
         }
         .accessibilityLabel("Subtitles")
         .accessibilityIdentifier("player-captions")
+    }
+
+    private func voiceMenu(_ model: PlayerModel) -> some View {
+        Menu {
+            ForEach(model.voices) { choice in
+                Button {
+                    model.pickVoice(choice)
+                } label: {
+                    if model.voice == choice.id { Label(choice.label, systemImage: "checkmark") } else { Text(choice.label) }
+                }
+            }
+        } label: {
+            Image(systemName: "waveform")
+                .font(.system(size: 16, weight: .medium))
+                .frame(width: 46, height: 48)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Audio language")
+        .accessibilityValue(model.voices.first { $0.id == model.voice }?.label ?? "")
+        .accessibilityIdentifier("player-audio")
     }
 
     private func serverMenu(_ model: PlayerModel) -> some View {
