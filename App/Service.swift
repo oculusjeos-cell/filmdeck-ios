@@ -239,6 +239,10 @@ final class WebCookieJar: CookieJar {
     // A file made at the first launch of an install. While it is missing,
     // anything in the Keychain was left by an earlier install.
     private let installed: URL?
+    // Whether a new install is told from the one before it at all.
+    private let tracked: Bool
+    // This launch has already settled whose session the Keychain holds.
+    private var known = false
     private var held: SavedSession?
     // The session the Keychain is known to hold right now.
     private var stored: String?
@@ -269,12 +273,13 @@ final class WebCookieJar: CookieJar {
     var owner: Account? { held?.user }
 
     init(store chosen: WKWebsiteDataStore? = nil, vault: (any SessionVault)? = nil, marks: UserDefaults? = nil,
-         installed: URL? = nil) {
+         installed: URL? = nil, tracksInstall: Bool? = nil) {
         let store = chosen ?? .default()
         self.store = store
         self.vault = vault
         self.marks = vault == nil ? nil : marks
         self.installed = vault == nil ? nil : installed
+        tracked = vault != nil && (tracksInstall ?? (installed != nil))
         // With no vault, only a cookie store kept between launches has anything to read.
         settled = vault == nil && !store.isPersistent
         let config = WKWebViewConfiguration()
@@ -450,24 +455,27 @@ final class WebCookieJar: CookieJar {
     // whatever an earlier install left there, so deleting the app signs it
     // out. Returns false while that cannot be decided or done yet.
     private func fresh(_ vault: any SessionVault) -> Bool {
-        guard let installed else { return true }
+        guard tracked, !known else { return true }
         let files = FileManager.default
-        if files.fileExists(atPath: installed.path) { return true }
-        // While the phone is locked nothing is certain, and nothing is erased.
-        guard unlockedNow() else { return false }
-        try? files.createDirectory(at: installed.deletingLastPathComponent(), withIntermediateDirectories: true)
-        guard files.createFile(atPath: installed.path, contents: nil,
-                               attributes: [.protectionKey: FileProtectionType.none]) else {
-            // The install cannot be recorded. Erasing without a record would
-            // sign the account out at every launch, so nothing is erased.
+        if let installed, files.fileExists(atPath: installed.path) {
+            known = true
             return true
         }
-        if vault.erase() { return true }
-        // Tried again at the next read. If the record cannot be taken back,
-        // what is left in the Keychain is marked as never to be used.
-        try? files.removeItem(at: installed)
-        guard files.fileExists(atPath: installed.path) else { return false }
-        marks?.set(Mark.gone.rawValue, forKey: Self.markKey)
+        // While the phone is locked nothing is certain, and nothing is erased.
+        guard unlockedNow() else { return false }
+        // The settings are removed with the app. A mark there saying a session
+        // was saved can only come from this install, so the session is its own
+        // even when the install itself could not be recorded.
+        let own = marks?.string(forKey: Self.markKey) == Mark.held.rawValue
+        // Erased before the install is recorded: a launch cut short in between,
+        // or an erase that fails, leaves no record and is decided again.
+        if !own, !vault.erase() { return false }
+        known = true
+        if let installed {
+            try? files.createDirectory(at: installed.deletingLastPathComponent(), withIntermediateDirectories: true)
+            _ = files.createFile(atPath: installed.path, contents: nil,
+                                 attributes: [.protectionKey: FileProtectionType.none])
+        }
         return true
     }
 

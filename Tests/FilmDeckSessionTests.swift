@@ -155,11 +155,14 @@ private final class Phone {
     let marks: UserDefaults
     // The file an install leaves at its first launch. Nil for a phone that keeps none.
     var install: URL?
+    let tracks: Bool
     var unlocked = true
 
-    init(tracksInstall: Bool = false) throws {
+    // recordsInstall false is a phone with nowhere to write that file.
+    init(tracksInstall: Bool = false, recordsInstall: Bool = true) throws {
         marks = try XCTUnwrap(UserDefaults(suiteName: suite))
-        if tracksInstall {
+        tracks = tracksInstall
+        if tracksInstall, recordsInstall {
             install = FileManager.default.temporaryDirectory
                 .appendingPathComponent("FilmDeckSessionTests-" + UUID().uuidString)
                 .appendingPathComponent("session-install")
@@ -173,7 +176,8 @@ private final class Phone {
     }
 
     func open(after days: Double = 0) -> (Library, WebCookieJar) {
-        let jar = WebCookieJar(store: .nonPersistent(), vault: vault, marks: marks, installed: install)
+        let jar = WebCookieJar(store: .nonPersistent(), vault: vault, marks: marks,
+                               installed: install, tracksInstall: tracks)
         jar.now = { Date().addingTimeInterval(days * 86_400) }
         jar.unlockedNow = { [weak self] in self?.unlocked ?? true }
         return (Library(defaults: nil, api: API(transport: desk, jar: jar)), jar)
@@ -475,6 +479,62 @@ final class FilmDeckSessionTests: XCTestCase {
         XCTAssertNil(after)
         XCTAssertFalse(jar.pending)
         XCTAssertNil(phone.vault.stored)
+    }
+
+    // The leftover session is erased before the install is recorded. An erase
+    // that does not go through leaves no record, so the next launch tries
+    // again, and the session is never used in between.
+    @MainActor
+    func testANewInstallThatCouldNotEraseTriesAgain() async throws {
+        let phone = try Phone(tracksInstall: true)
+        defer { phone.forget() }
+        let marker = try XCTUnwrap(phone.install)
+        try await phone.signedIn()
+        phone.deleteApp()
+        phone.vault.refusesErase = true
+        let before = phone.desk.calls.count
+        let (stuck, stuckJar) = phone.open()
+        let none = await stuckJar.header()
+        XCTAssertNil(none, "A new install took over the session of the one before it.")
+        await stuck.refresh()
+        XCTAssertNil(stuck.account)
+        XCTAssertNotNil(phone.vault.stored, "The test did not leave a session in the Keychain.")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path),
+                       "The install was recorded before the leftover session was gone.")
+        XCTAssertTrue(phone.desk.calls.dropFirst(before).allSatisfy { $0.cookie == nil }, "An earlier install's session was sent.")
+
+        phone.vault.refusesErase = false
+        let (later, laterJar) = phone.open()
+        let after = await laterJar.header()
+        XCTAssertNil(after)
+        await later.refresh()
+        XCTAssertNil(later.account)
+        XCTAssertNil(phone.vault.stored, "The leftover session was never removed.")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path), "The install was never recorded.")
+        XCTAssertTrue(phone.desk.calls.dropFirst(before).allSatisfy { $0.cookie == nil }, "An earlier install's session was sent.")
+    }
+
+    // With nowhere to record the install, the settings say whose session it
+    // is: they are removed with the app and the Keychain is not.
+    @MainActor
+    func testAnInstallThatCannotBeRecordedKeepsOnlyItsOwnSession() async throws {
+        let phone = try Phone(tracksInstall: true, recordsInstall: false)
+        defer { phone.forget() }
+        try await phone.signedIn()
+        let (same, _) = phone.open()
+        await same.refresh()
+        XCTAssertEqual(same.account?.username, "mara", "Closing the app signed it out.")
+
+        phone.deleteApp()
+        XCTAssertEqual(phone.saved?.value, "session-mara", "The test did not leave a session in the Keychain.")
+        let before = phone.desk.calls.count
+        let (library, jar) = phone.open()
+        let header = await jar.header()
+        XCTAssertNil(header, "A new install took over the session of the one before it.")
+        await library.refresh()
+        XCTAssertNil(library.account)
+        XCTAssertNil(phone.vault.stored)
+        XCTAssertTrue(phone.desk.calls.dropFirst(before).allSatisfy { $0.cookie == nil }, "An earlier install's session was sent.")
     }
 
     @MainActor
