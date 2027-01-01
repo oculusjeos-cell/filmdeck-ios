@@ -1,5 +1,4 @@
 import SwiftUI
-import UIKit
 
 // A title's page is one tall sheet, like Profile. It grows out of the card
 // that was tapped and closes back into that card. Another title, a person's
@@ -26,16 +25,20 @@ struct DetailSheet: View {
                 }
         }
         .tint(Palette.text)
-        .overlay(alignment: .bottom) { NoticeBar().padding(.bottom, 12) }
+        .overlay(alignment: .bottom) { if !deck.sealed { NoticeBar().padding(.bottom, 12) } }
         // The player covers the sheet whole, so the sheet is out of reach under it.
         .accessibilityHidden(deck.inner != nil)
-        .background(VeilMark(deck: deck))
-        .modifier(PlayerCover(destination: $state.inner, veil: deck.veil))
-        // Whether the player is over the sheet is read from the deck each
-        // time, so none of these can undo the cover while it is still there.
-        .onChange(of: deck.inner != nil) { _, _ in deck.veil.refresh() }
-        .onAppear { deck.veil.refresh() }
-        .onDisappear { deck.veil.refresh() }
+        .modifier(PlayerCover(destination: $state.inner, overSheet: true))
+        // The sheet is sealed once its player has had time to rise over all
+        // of it, so nothing is seen to change. Each player is timed afresh.
+        .task(id: deck.inner?.id) {
+            guard deck.inner != nil else {
+                deck.risen = false
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(700))
+            if !Task.isCancelled { deck.risen = true }
+        }
         .environment(\.openTitle, { item, origin in path.append(Step(item: item, origin: origin)) })
         .environment(\.shut, { dismiss() })
         .environment(\.theme, deck.theme)
@@ -54,150 +57,73 @@ struct SheetClose: ViewModifier {
     @Environment(\.shut) private var shut
 
     func body(content: Content) -> some View {
+        let sealed = deck.sealed
         // Under the sheet's player, the page and its close button are out of reach.
         content.accessibilityHidden(deck.inner != nil).toolbar {
             if let shut {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button { shut() } label: {
-                        Image(systemName: "xmark")
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
+                    // The bar is not part of the page, so its button is taken
+                    // out itself: under the player only the picture of the
+                    // cross is in the bar.
+                    if sealed {
+                        cross.accessibilityHidden(true)
+                    } else {
+                        Button { shut() } label: { cross }
+                            .accessibilityLabel("Close")
+                            .accessibilityHidden(deck.inner != nil)
+                            .accessibilityIdentifier("detail-close")
                     }
-                    .accessibilityLabel("Close")
-                    .accessibilityHidden(deck.inner != nil)
-                    .accessibilityIdentifier("detail-close")
                 }
             }
         }
     }
-}
 
-// While its player covers a title's sheet whole, the sheet is hidden in the
-// screen's own view tree. A hidden view is in nobody's reach: not VoiceOver's,
-// not a switch's, not a keyboard's, and nothing on it can be found or
-// pressed. It stays where it is, so the page, its place in the scroll and
-// what it loaded are all as they were when the player goes.
-//
-// The sheet is hidden only between the moment the player has finished
-// arriving and the moment it starts to leave, as the system reports them. A
-// player being dragged away has the sheet back under it from the first
-// movement, and one that is let go again hides it once more.
-//
-// Nothing here is remembered that can be asked: whether a player is over the
-// sheet is read from the deck every time, and the view to hide is found
-// again every time. Anything that cannot be confirmed shows the sheet.
-@MainActor
-final class SheetVeil {
-    weak var deck: Deck?
-    // A view inside the sheet, and one inside its player.
-    weak var sheet: UIView?
-    weak var player: UIView?
-    private weak var hidden: UIView?
-    // What the hidden view said about its own elements before it was hidden.
-    private var before = false
-    // The player has finished arriving and has not started to leave.
-    private var shown = false
-
-    private var covered: Bool { deck?.detail != nil && deck?.inner != nil }
-
-    func arrived(_ view: UIView) {
-        player = view
-        shown = true
-        refresh()
-    }
-
-    func leaving() {
-        shown = false
-        refresh()
-    }
-
-    // Puts the screen in line with what is true now. Safe to call at any time.
-    func refresh() {
-        if !covered { shown = false }
-        let target = shown ? root() : nil
-        if let old = hidden, old !== target {
-            old.isHidden = false
-            old.accessibilityElementsHidden = before
-            hidden = nil
-        }
-        // A view something else has hidden is left to it.
-        guard let target, hidden == nil, !target.isHidden else { return }
-        before = target.accessibilityElementsHidden
-        target.isHidden = true
-        target.accessibilityElementsHidden = true
-        hidden = target
-    }
-
-    // The outermost view that is the sheet's alone: the highest view above
-    // the marker that a view controller owns and that does not hold the
-    // player. A view that holds both, and everything above it, is left alone.
-    // With the sheet or the player off the screen there is nothing to hide.
-    private func root() -> UIView? {
-        guard let sheet, let player, let window = sheet.window, player.window === window else { return nil }
-        var top: UIView?
-        var view: UIView? = sheet
-        while let current = view {
-            if player.isDescendant(of: current) { break }
-            if current.next is UIViewController { top = current }
-            view = current.superview
-        }
-        return top
+    private var cross: some View {
+        Image(systemName: "xmark")
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
     }
 }
 
-// Marks where a title's sheet is in the screen's view tree.
-struct VeilMark: UIViewRepresentable {
+// Under the sheet's player, a part of a page is an empty space of its own
+// size. What is not on the page cannot be found, read or pressed by anything,
+// and because every space keeps its size the page does not move: it is where
+// it was, at the same place in its scroll, when the parts come back. They
+// come back the moment the player starts to go, so the page is whole for all
+// of the player's way out. Pictures are not emptied. They are nothing to
+// press, and they would have to load again.
+struct Hollow: ViewModifier {
+    @Environment(Deck.self) private var deck
+    @State private var size = CGSize.zero
+
+    func body(content: Content) -> some View {
+        if deck.sealed {
+            Color.clear.frame(width: size.width, height: size.height)
+        } else {
+            content.onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0 }
+        }
+    }
+}
+
+// Sits in the sheet's player and passes on two things the system says about
+// it: that it has started to leave, which it says at the first movement of a
+// drag as well as at a press of Close, and that it is back whole after a drag
+// that was let go. The sheet is never sealed by this, only opened early.
+struct PlayerWatch: UIViewControllerRepresentable {
     let deck: Deck
-
-    func makeUIView(context: Context) -> Mark {
-        let view = Mark()
-        view.isUserInteractionEnabled = false
-        view.isAccessibilityElement = false
-        attach(view)
-        return view
-    }
-
-    func updateUIView(_ view: Mark, context: Context) {
-        attach(view)
-        deck.veil.refresh()
-    }
-
-    private func attach(_ view: Mark) {
-        deck.veil.deck = deck
-        deck.veil.sheet = view
-        view.veil = deck.veil
-    }
-
-    final class Mark: UIView {
-        weak var veil: SheetVeil?
-
-        // The sheet was taken off the screen or put back on it. Off the
-        // screen nothing stays hidden, and back on it the check is made again.
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            veil?.refresh()
-        }
-    }
-}
-
-// Sits in the sheet's player and passes on what the system says about it:
-// that it has finished arriving, and that it has started to leave, which the
-// system says at the first movement of a drag as well as at a press of Close.
-struct PlayerArrival: UIViewControllerRepresentable {
-    let veil: SheetVeil
 
     func makeUIViewController(context: Context) -> Watcher {
         let watcher = Watcher()
-        watcher.veil = veil
+        watcher.deck = deck
         return watcher
     }
 
     func updateUIViewController(_ watcher: Watcher, context: Context) {
-        watcher.veil = veil
+        watcher.deck = deck
     }
 
     final class Watcher: UIViewController {
-        weak var veil: SheetVeil?
+        weak var deck: Deck?
 
         override func viewDidLoad() {
             super.viewDidLoad()
@@ -205,19 +131,14 @@ struct PlayerArrival: UIViewControllerRepresentable {
             view.isAccessibilityElement = false
         }
 
-        override func viewDidAppear(_ animated: Bool) {
-            super.viewDidAppear(animated)
-            veil?.arrived(view)
-        }
-
         override func viewWillDisappear(_ animated: Bool) {
             super.viewWillDisappear(animated)
-            veil?.leaving()
+            if deck?.leaving == false { deck?.leaving = true }
         }
 
-        override func viewDidDisappear(_ animated: Bool) {
-            super.viewDidDisappear(animated)
-            veil?.leaving()
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            if deck?.leaving == true { deck?.leaving = false }
         }
     }
 }
@@ -257,14 +178,19 @@ struct DetailView: View {
     private var kept: Download? { deck.downloads.entry(selected.importKey) }
 
     var body: some View {
+        let sealed = deck.sealed
+        // Under the sheet's player every part of the page but its pictures
+        // is hollow: see Hollow.
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 22) {
                 masthead
                 actions
-                if failed { RetryNotice(text: "Could not load full details.") { retry += 1 } }
+                if failed {
+                    RetryNotice(text: "Could not load full details.") { retry += 1 }.modifier(Hollow())
+                }
                 if film.isSeries { episodes }
                 if details == nil && !failed {
-                    ProgressView().tint(Palette.dim).frame(maxWidth: .infinity, minHeight: 44)
+                    ProgressView().tint(Palette.dim).frame(maxWidth: .infinity, minHeight: 44).modifier(Hollow())
                 }
                 if let synopsis = details?.description ?? film.description, !synopsis.isEmpty {
                     Text(synopsis)
@@ -272,17 +198,20 @@ struct DetailView: View {
                         .foregroundStyle(Palette.dim)
                         .lineSpacing(4)
                         .padding(.horizontal, Palette.gutter)
+                        .modifier(Hollow())
                 }
-                if let cast = details?.actor, !cast.isEmpty { credit("Starring", cast, role: .actor) }
+                if let cast = details?.actor, !cast.isEmpty {
+                    credit("Starring", cast, role: .actor).modifier(Hollow())
+                }
                 if let by = details?.director, !by.isEmpty {
-                    credit("Directed by", by, role: .director)
+                    credit("Directed by", by, role: .director).modifier(Hollow())
                 } else if let by = details?.creator, !by.isEmpty {
-                    credit("Created by", by, role: nil)
+                    credit("Created by", by, role: nil).modifier(Hollow())
                 }
-                if let link = Trailer.link(details?.trailer) { trailer(link) }
-                footer
+                if let link = Trailer.link(details?.trailer) { trailer(link).modifier(Hollow()) }
+                footer.modifier(Hollow())
                 let similar = related
-                if !similar.isEmpty { ShelfView(title: "More Like This", films: similar) }
+                if !similar.isEmpty { ShelfView(title: "More Like This", films: similar).modifier(Hollow()) }
             }
             .padding(.bottom, 32)
         }
@@ -294,7 +223,11 @@ struct DetailView: View {
         .toolbar {
             if let url = selected.url {
                 ToolbarItem(placement: .topBarTrailing) {
-                    ShareLink(item: url).accessibilityIdentifier("detail-share")
+                    if sealed {
+                        Image(systemName: "square.and.arrow.up").accessibilityHidden(true)
+                    } else {
+                        ShareLink(item: url).accessibilityIdentifier("detail-share")
+                    }
                 }
             }
         }
@@ -331,20 +264,21 @@ struct DetailView: View {
                 .aspectRatio(16 / 9, contentMode: .fit)
                 .overlay(LinearGradient(colors: [.clear, Palette.canvas], startPoint: .center, endPoint: .bottom))
                 .padding(.bottom, -40)
-            LogoArt(film: film, height: 84, size: 30)
+            LogoArt(film: film, height: 84, size: 30, id: "detail-title")
                 .padding(.horizontal, Palette.gutter)
-                .accessibilityIdentifier("detail-title")
             if !film.meta.isEmpty {
                 Text(film.meta)
                     .font(.deck(14, .medium, relativeTo: .subheadline))
                     .foregroundStyle(Palette.dim)
                     .padding(.horizontal, Palette.gutter)
+                    .modifier(Hollow())
             }
             if !extra.isEmpty {
                 Text(extra)
                     .font(.deck(13, .medium, relativeTo: .footnote))
                     .foregroundStyle(Palette.mute)
                     .padding(.horizontal, Palette.gutter)
+                    .modifier(Hollow())
             }
         }
     }
@@ -356,8 +290,9 @@ struct DetailView: View {
                 SaveButton(item: selected)
                 downloadMenu
             }
-            if let latest = deck.library.watching(film).first { continueRow(latest) }
-            if let kept, kept.stage != .done { deviceRow(kept) }
+            .modifier(Hollow())
+            if let latest = deck.library.watching(film).first { continueRow(latest).modifier(Hollow()) }
+            if let kept, kept.stage != .done { deviceRow(kept).modifier(Hollow()) }
             if let drive, !drive.ready {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 6) {
@@ -375,6 +310,7 @@ struct DetailView: View {
                 .padding(.leading, 14).padding(.trailing, 6).padding(.vertical, 6)
                 .frame(minHeight: 56)
                 .background(Palette.panel, in: .rect(cornerRadius: Palette.corner))
+                .modifier(Hollow())
             }
         }
         .padding(.horizontal, Palette.gutter)
@@ -784,6 +720,7 @@ struct DetailView: View {
             }
         }
         .padding(.horizontal, Palette.gutter)
+        .modifier(Hollow())
         ForEach(active?.entries ?? []) { row in
             episodeRow(row)
         }
@@ -797,6 +734,7 @@ struct DetailView: View {
             .padding(14)
             .background(Palette.panel, in: .rect(cornerRadius: Palette.corner))
             .padding(.horizontal, Palette.gutter)
+            .modifier(Hollow())
         }
     }
 
@@ -808,58 +746,69 @@ struct DetailView: View {
         let percent = deck.library.progress(choice) ?? 0
         let seen = deck.library.watched(choice)
         return HStack(alignment: .top, spacing: 0) {
-            Button {
-                episode = row.n
-                deck.play(choice, from: Origin(id: "episode-\(row.n)", space: space))
-            } label: {
-                HStack(alignment: .top, spacing: 12) {
-                    Art(url: Site.image(row.thumbnail), fallback: film.backdrop)
-                        .frame(width: 124, height: 70)
-                        .overlay {
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundStyle(Palette.onArt)
-                                .frame(width: 32, height: 32)
-                                .background(Palette.scrim, in: Circle())
-                        }
-                        .overlay(alignment: .bottom) {
-                            if percent > 0 { DeckProgress(value: percent, onArt: true) }
-                        }
-                        .overlay(alignment: .topTrailing) {
-                            if seen {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(Palette.onArt, Palette.scrim)
-                                    .padding(5)
-                                    .accessibilityHidden(true)
-                            }
-                        }
-                        .clipShape(.rect(cornerRadius: Palette.small))
-                        .matchedTransitionSource(id: "episode-\(row.n)", in: space)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(name)
-                            .font(.deck(15, .semibold, relativeTo: .subheadline))
-                            .foregroundStyle(Palette.text)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                        Text(facts)
-                            .font(.deck(12, .medium, relativeTo: .caption))
-                            .foregroundStyle(episode == row.n ? Palette.text : Palette.mute)
-                        if let overview = row.overview, !overview.isEmpty {
-                            Text(overview)
-                                .font(.deck(13, relativeTo: .footnote))
-                                .foregroundStyle(Palette.dim)
+            ZStack(alignment: .topLeading) {
+                Button {
+                    episode = row.n
+                    deck.play(choice, from: Origin(id: "episode-\(row.n)", space: space))
+                } label: {
+                    HStack(alignment: .top, spacing: 12) {
+                        // Room for the picture, which lies over this corner.
+                        Color.clear.frame(width: 124, height: 70)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(name)
+                                .font(.deck(15, .semibold, relativeTo: .subheadline))
+                                .foregroundStyle(Palette.text)
                                 .lineLimit(2)
                                 .multilineTextAlignment(.leading)
+                            Text(facts)
+                                .font(.deck(12, .medium, relativeTo: .caption))
+                                .foregroundStyle(episode == row.n ? Palette.text : Palette.mute)
+                            if let overview = row.overview, !overview.isEmpty {
+                                Text(overview)
+                                    .font(.deck(13, relativeTo: .footnote))
+                                    .foregroundStyle(Palette.dim)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Play \(choice.label), \(name)" + (seen ? ", watched" : ""))
+                .accessibilityIdentifier("episode-\(season)-\(row.n)")
+                .modifier(Hollow())
+                // The picture is not inside the button. It stays in its place
+                // while the row is hollow under the player, so it does not
+                // load again and the player closes back into it. A touch on
+                // it goes through to the button.
+                Art(url: Site.image(row.thumbnail), fallback: film.backdrop)
+                    .frame(width: 124, height: 70)
+                    .overlay {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(Palette.onArt)
+                            .frame(width: 32, height: 32)
+                            .background(Palette.scrim, in: Circle())
+                            .accessibilityHidden(true)
+                    }
+                    .overlay(alignment: .bottom) {
+                        if percent > 0 { DeckProgress(value: percent, onArt: true) }
+                    }
+                    .overlay(alignment: .topTrailing) {
+                        if seen {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(Palette.onArt, Palette.scrim)
+                                .padding(5)
+                                .accessibilityHidden(true)
                         }
                     }
-                    Spacer(minLength: 0)
-                }
-                .contentShape(Rectangle())
+                    .clipShape(.rect(cornerRadius: Palette.small))
+                    .matchedTransitionSource(id: "episode-\(row.n)", in: space)
+                    .allowsHitTesting(false)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Play \(choice.label), \(name)" + (seen ? ", watched" : ""))
-            .accessibilityIdentifier("episode-\(season)-\(row.n)")
             Menu {
                 Button("Play", systemImage: "play.fill") {
                     episode = row.n
@@ -887,6 +836,7 @@ struct DetailView: View {
             }
             .accessibilityLabel("More for \(choice.label)")
             .accessibilityIdentifier("episode-more-\(season)-\(row.n)")
+            .modifier(Hollow())
         }
         .padding(.leading, Palette.gutter)
         .padding(.trailing, 8)

@@ -215,28 +215,65 @@ private struct CategoryBar: View {
 // A title's logo art, with its name as the fallback. Logo art is drawn for
 // dark pictures, so a light page shows the name instead.
 struct LogoArt: View {
+    @Environment(Deck.self) private var deck
     let film: Film
     var height: CGFloat = 96
     var size: CGFloat = 34
     var onArt = false
+    // What the title is found by on its own page.
+    var id: String?
+    // The logo once it has loaded, with where it came from, so it can be
+    // drawn again at once and never for another title.
+    @State private var kept: (url: URL, image: Image)?
+    @State private var room = CGSize.zero
 
     var body: some View {
         let logo = onArt || !Palette.theme.bright ? film.logo : nil
-        AsyncImage(url: logo) { phase in
-            switch phase {
-            case .success(let image):
-                image.resizable().scaledToFit()
-                    .frame(maxWidth: 280, maxHeight: height, alignment: .bottomLeading)
-            case .failure:
-                name
-            default:
-                if logo == nil { name } else { Color.clear.frame(height: height * 0.6) }
+        let drawn = kept.flatMap { $0.url == logo ? $0.image : nil }
+        if deck.sealed {
+            // Under a sheet's player the title is not there to be found.
+            // Its picture stays, or the room its name took.
+            if let drawn {
+                picture(drawn)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityHidden(true)
+            } else {
+                Color.clear.frame(width: room.width, height: room.height)
             }
+        } else {
+            named(
+                AsyncImage(url: logo) { phase in
+                    switch phase {
+                    case .success(let image):
+                        picture(image).onAppear { if let logo { kept = (url: logo, image: image) } }
+                    case .failure:
+                        name
+                    default:
+                        if logo == nil {
+                            name
+                        } else if let drawn {
+                            picture(drawn)
+                        } else {
+                            Color.clear.frame(height: height * 0.6)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(film.title)
+                .accessibilityAddTraits(.isHeader)
+            )
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { room = $0 }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(film.title)
-        .accessibilityAddTraits(.isHeader)
+    }
+
+    @ViewBuilder private func named(_ title: some View) -> some View {
+        if let id { title.accessibilityIdentifier(id) } else { title }
+    }
+
+    private func picture(_ image: Image) -> some View {
+        image.resizable().scaledToFit()
+            .frame(maxWidth: 280, maxHeight: height, alignment: .bottomLeading)
     }
 
     private var name: some View {

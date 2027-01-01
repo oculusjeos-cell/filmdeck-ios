@@ -41,8 +41,6 @@ final class Deck {
     enum Mode { case normal, fixture, live }
 
     let mode: Mode
-    // Hides a title's sheet while its player covers it whole.
-    let veil = SheetVeil()
     let catalog: Catalog
     let titles: [String: Film]
     // The tab each built-in title belongs to.
@@ -62,6 +60,14 @@ final class Deck {
     var inner: Destination?
     // The control that opened the player, so it shrinks back to it.
     private(set) var origin: Origin?
+    // The sheet's player has finished rising over the sheet.
+    var risen = false
+    // The sheet's player is being taken away, by Close or by a drag.
+    var leaving = false
+    // The sheet is whole under its player, where nothing of it can be seen.
+    // Its pages leave out their words and controls for as long as this holds,
+    // and have them back the moment the player starts to go.
+    var sealed: Bool { inner != nil && risen && !leaving }
     private let preferences: UserDefaults?
     var theme: Theme { Palette.theme }
 
@@ -203,7 +209,14 @@ final class Deck {
 
     func play(_ item: Selection, from origin: Origin? = nil) {
         self.origin = origin
-        if detail != nil { inner = .play(item) } else { destination = .play(item) }
+        if detail != nil {
+            // A new player has not risen over the sheet yet.
+            risen = false
+            leaving = false
+            inner = .play(item)
+        } else {
+            destination = .play(item)
+        }
     }
 
     // Opens a title's sheet. Nothing here starts the player.
@@ -331,9 +344,8 @@ struct ContentView: View {
 struct PlayerCover: ViewModifier {
     @Environment(Deck.self) private var deck
     @Binding var destination: Destination?
-    // Set for the player of a title's sheet, which tells the sheet when it
-    // has arrived and when it starts to leave.
-    var veil: SheetVeil?
+    // True for the player of a title's sheet, which says when it starts to leave.
+    var overSheet = false
 
     func body(content: Content) -> some View {
         content.fullScreenCover(item: $destination, onDismiss: { Task { await deck.library.refreshLibrary() } }) { destination in
@@ -347,7 +359,7 @@ struct PlayerCover: ViewModifier {
             .environment(\.theme, .midnight)
             .environment(\.colorScheme, .dark)
             .tint(Palette.onArt)
-            .background { if let veil { PlayerArrival(veil: veil) } }
+            .background { if overSheet { PlayerWatch(deck: deck) } }
             .modifier(Zoom(origin: deck.origin))
         }
     }
@@ -660,8 +672,11 @@ struct PlayButton: View {
             Label(label, systemImage: "play.fill")
         }
         .buttonStyle(LampButtonStyle())
-        .matchedTransitionSource(id: "play", in: space)
         .accessibilityIdentifier(id)
+        // Under the sheet's player the button is gone and its place is kept,
+        // so the player still closes back into it.
+        .modifier(Hollow())
+        .matchedTransitionSource(id: "play", in: space)
     }
 }
 
