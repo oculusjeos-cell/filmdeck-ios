@@ -104,6 +104,7 @@ final class Deck {
         let meter = WatchTime(api: api, file: persistent ? Disk.support("watch-v1.json") : nil)
         watchTime = meter
         shelf.onAccount = { [weak meter] account in meter?.follow(account) }
+        shelf.onDeleted = { [weak meter] id in meter?.forget(id) }
         shelf.beforeSignOut = { [weak meter] in await meter?.settle() }
         #if DEBUG
         if chosen == .fixture {

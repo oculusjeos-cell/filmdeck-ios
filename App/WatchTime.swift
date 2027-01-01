@@ -261,7 +261,12 @@ final class WatchTime {
         self.file = file
         guard let file, let bytes = try? Data(contentsOf: file),
               let saved = try? JSONDecoder().decode(Saved.self, from: bytes), saved.version == 1 else { return }
-        stored = saved.accounts
+        // What is too old to send is not kept, for any account.
+        let moment = Int(Date().timeIntervalSince1970 * 1000)
+        stored = saved.accounts.compactMapValues { kept -> [WatchSession]? in
+            let live = kept.filter { moment <= $0.submitUntil }
+            return live.isEmpty ? nil : live
+        }
     }
 
     // One line for test runs.
@@ -300,6 +305,13 @@ final class WatchTime {
         persist()
         standing = .idle
         if next != nil { kick() }
+    }
+
+    // A deleted account's waiting receipts are dropped, never sent.
+    func forget(_ id: String) {
+        stored[id] = nil
+        if account?.id == id { sessions = [] }
+        persist()
     }
 
     // A session from an earlier launch cannot be measured again. Its last

@@ -467,6 +467,8 @@ final class Library {
     // Told whenever the account on this phone changes, and before a sign-out
     // while the account can still be reached.
     @ObservationIgnored var onAccount: ((Account?) -> Void)?
+    // The account is gone for good: nothing kept for it on this iPhone stays.
+    @ObservationIgnored var onDeleted: ((String) -> Void)?
     @ObservationIgnored var beforeSignOut: (() async -> Void)?
     private let guestKey = "guestLibrary"
     private let deviceKey = "importDevice"
@@ -694,7 +696,7 @@ final class Library {
         checking = true
         defer { checking = false }
         let owner = account?.id
-        let key = "episodeChecks." + (owner ?? "guest")
+        let key = checksKey(owner)
         let started = now()
         var seen: [String: Double] = [:]
         for (imdb, at) in defaults?.dictionary(forKey: key) ?? [:] {
@@ -1039,6 +1041,7 @@ final class Library {
         guard current == epoch else { return }
         defaults?.removeObject(forKey: choiceKey(account.id))
         await leave()
+        onDeleted?(account.id)
         notice = Notice(text: "Account deleted. Your guest history stays on this iPhone.")
         await fetchImports()
     }
@@ -1085,6 +1088,8 @@ final class Library {
     private func leave() async {
         epoch += 1
         await api.jar.clear()
+        // Which shows were asked about is the account's, and leaves with it.
+        if let account { defaults?.removeObject(forKey: checksKey(account.id)) }
         account = nil
         onAccount?(nil)
         revision = nil
@@ -1113,6 +1118,11 @@ final class Library {
         var watched = guest
         watched.preferences = [:]
         return Self.digest((try? encoder.encode(watched)) ?? Data())
+    }
+    // Named by a digest, so the phone's settings never hold an account id.
+    private func checksKey(_ id: String?) -> String {
+        guard let id else { return "episodeChecks.guest" }
+        return "episodeChecks." + String(Self.digest(Data(id.utf8)).prefix(24))
     }
     private func choiceKey(_ id: String) -> String { "guestChoice." + String(Self.digest(Data(id.utf8)).prefix(24)) }
     private static func digest(_ data: Data) -> String {

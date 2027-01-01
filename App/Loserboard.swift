@@ -72,8 +72,9 @@ struct BoardRecord: Decodable, Identifiable, Equatable {
         mediaKey = given ?? (series ? "\(imdb)|tv|S\(season ?? 0)E\(episode ?? 0)" : "\(imdb)|movie")
     }
 
+    // A position or a length in seconds. Nothing runs longer than a day.
     private static func measure(_ value: Double?) -> Double? {
-        guard let value, value.isFinite, value >= 0 else { return nil }
+        guard let value, value.isFinite, value >= 0, value <= 86_400 else { return nil }
         return value
     }
 
@@ -140,7 +141,7 @@ enum BoardWords {
 
     // 51:48, or 2:28:00 past an hour.
     static func stamp(_ seconds: Double) -> String {
-        let whole = Int(max(seconds, 0))
+        let whole = seconds.isFinite ? Int(min(max(seconds, 0), 359_999)) : 0
         let minutes = whole / 60
         let tail = String(format: "%02d", whole % 60)
         if minutes >= 60 { return "\(minutes / 60):" + String(format: "%02d", minutes % 60) + ":" + tail }

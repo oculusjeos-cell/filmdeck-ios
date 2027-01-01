@@ -2808,7 +2808,7 @@ final class FilmDeckSyncTests: XCTestCase {
     // MARK: Watch time
 
     func testTallyCountsOnlyWhatPlayed() {
-        var tally = Tally(floor: 0, cut: 15_000)
+        var tally = FilmDeck.Tally(floor: 0, cut: 15_000)
         tally.sample(at: 1_000, playing: true)
         tally.sample(at: 2_000, playing: true)
         tally.sample(at: 3_000, playing: true)
@@ -2825,7 +2825,7 @@ final class FilmDeckSyncTests: XCTestCase {
     }
 
     func testTallyNeverHandsOutMoreThanOneReceiptHolds() {
-        var tally = Tally(floor: 0, cut: 15_000)
+        var tally = FilmDeck.Tally(floor: 0, cut: 15_000)
         var moment = 0
         while moment <= 100_000 {
             tally.sample(at: moment, playing: true)
@@ -2837,7 +2837,7 @@ final class FilmDeckSyncTests: XCTestCase {
         while rounds < 20 {
             let spans = tally.take()
             if spans.isEmpty { break }
-            XCTAssertLessThanOrEqual(spans.reduce(0) { $0 + $1[1] - $1[0] }, Tally.most)
+            XCTAssertLessThanOrEqual(spans.reduce(0) { $0 + $1[1] - $1[0] }, FilmDeck.Tally.most)
             for span in spans {
                 XCTAssertGreaterThanOrEqual(span[0], last, "Stretches overlap.")
                 XCTAssertGreaterThan(span[1], span[0])
