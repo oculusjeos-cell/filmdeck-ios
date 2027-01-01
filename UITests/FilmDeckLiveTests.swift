@@ -448,11 +448,64 @@ final class FilmDeckLiveTests: DeckCase {
         shot("Live New Releases for shows")
     }
 
+    // MARK: Shared Drive
+
+    private final class Held: @unchecked Sendable {
+        var status = 0
+        var keys: [String] = []
+    }
+
+    // The shared Drive list as the service sends it right now, read by the
+    // test itself. It is a plain read: nothing is requested, saved or changed.
+    private func sharedDrive() -> Held {
+        let held = Held()
+        guard let url = URL(string: "https://movies.navideck.xyz/api/v1/shared-library") else { return held }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        request.setValue("web-v1", forHTTPHeaderField: "X-FilmDeck-Client")
+        let done = DispatchSemaphore(value: 0)
+        URLSession.shared.dataTask(with: request) { data, response, _ in
+            defer { done.signal() }
+            held.status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if let data, let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                // The app lists the files it can play and download, which are MP4.
+                held.keys = ((object["items"] as? [[String: Any]]) ?? []).compactMap { item in
+                    (item["mimeType"] as? String) == "video/mp4" ? item["imdb"] as? String : nil
+                }
+            }
+        }.resume()
+        _ = done.wait(timeout: .now() + 40)
+        return held
+    }
+
+    // The Drive page shows what the service's shared Drive holds, to a guest
+    // who has asked for nothing. Nothing is downloaded here.
+    func testDrivePageListsWhatTheSharedDriveHolds() {
+        let service = sharedDrive()
+        note("Shared Drive from the service", "Status \(service.status), \(service.keys.count) titles.")
+        XCTAssertEqual(service.status, 200, "The service did not answer for its shared Drive.")
+        XCTAssertEqual(Set(service.keys).count, service.keys.count, "The service lists a title twice.")
+
+        launch(live: true)
+        tab("My Stuff")
+        press("stuff-drive")
+        if let first = service.keys.first {
+            shows(el("drive-" + first), "The first title of the shared Drive", within: 40)
+            shows(el("drive-play-" + first), "Play for it")
+        } else {
+            shows(saying("Nothing in Drive"), "An empty shared Drive", within: 40)
+        }
+        says("stuff-scope", "FilmDeck Drive")
+        let rows = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "drive-tt"))
+        let away = saying("Drive is unavailable.").exists
+        note("Drive page", "\(rows.count) rows built, Drive unavailable words showing \(away).")
+        Thread.sleep(forTimeInterval: 1.5)
+        shot("Live shared Drive")
+    }
+
     // A live run can open the report form but never sends one.
     func testLiveRunNeverSendsAReport() {
         launch(live: true)
         openProfile()
-        expandSheet("Profile")
         press("profile-report")
         says("report-subject", "FilmDeck for iPhone")
         press("report-submit")

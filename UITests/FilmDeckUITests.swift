@@ -222,9 +222,148 @@ final class FilmDeckUITests: DeckCase {
         shot("Docs without a chart")
     }
 
+    // MARK: What Home features
+
+    // The feature leaves room for the first row of posters under it.
+    func testHomeFeatureIsShortAndTheFirstRowShows() {
+        launch()
+        let screen = app.windows.firstMatch.frame
+        let play = el("feature-play")
+        let info = el("feature-info")
+        let poster = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "poster-")).firstMatch
+        shows(poster, "The first row under the feature")
+        Thread.sleep(forTimeInterval: 2)
+        note("Home feature", "Play \(play.frame), first poster \(poster.frame), screen \(screen.size).")
+        XCTAssertLessThan(play.frame.maxY, screen.height * 0.62, "The feature takes too much of the screen.")
+        XCTAssertLessThan(poster.frame.minY, screen.height * 0.72, "The first row of posters starts too low.")
+        XCTAssertTrue(play.isHittable && info.isHittable, "The feature's controls are out of reach.")
+        XCTAssertGreaterThanOrEqual(play.frame.height, 44, "Play is too small to press.")
+        XCTAssertGreaterThanOrEqual(info.frame.height, 44, "More info is too small to press.")
+        shows(el("feature-tt1375666"), "The featured title")
+        says("feature-pager", "Featured title 1 of 6")
+        shot("Home feature")
+    }
+
+    // With no history the feature is the head of the chart. A library with
+    // history gets titles like what it holds and none it already has, and
+    // another profile gets its own the moment it is showing.
+    func testHomeFeaturesTitlesForWhoIsWatching() {
+        launch()
+        says("home-rows", "thriller=", within: 20)
+        let chart = featured()
+        note("Featured with no history", chart.joined(separator: ","))
+        XCTAssertEqual(chart.count, 6)
+        XCTAssertEqual(Array(chart.prefix(5)), ["tt1375666", "tt1160419", "tt0816692", "tt1877830", "tt1745960"],
+                       "With no history the feature is not the head of the chart.")
+        app.terminate()
+
+        launch(["--seed-library"])
+        says("home-rows", "thriller=", within: 20)
+        XCTAssertTrue(wait(10) { self.featured().count == 6 }, "Home features \(featured().count) titles.")
+        let mine = featured()
+        note("Featured for the history on the phone", mine.joined(separator: ","))
+        XCTAssertEqual(Set(mine).count, mine.count, "A title is featured twice.")
+        let held = ["tt1375666", "tt0903747", "tt0816692", "tt1160419", "tt0245429"]
+        XCTAssertTrue(Set(mine).isDisjoint(with: held), "A title the library already holds is featured: \(mine)")
+        XCTAssertNotEqual(mine, chart, "History changed nothing about the feature.")
+        if let first = mine.first { shows(el("feature-" + first), "The first featured title") }
+        Thread.sleep(forTimeInterval: 2)
+        shot("Home for a library with history")
+
+        signIn()
+        shows(el("guest-keep"), "Guest history offer")
+        press("guest-keep")
+        leaves(el("guest-keep"), "Guest history offer")
+        press("profile-done")
+        leaves(el("account-name"), "Account sheet")
+        says("profile", "Profile, mara")
+        let changed = wait(15) {
+            let now = self.featured()
+            return now.count == 6 && now != mine
+        }
+        let theirs = featured()
+        note("Featured for the account", theirs.joined(separator: ","))
+        XCTAssertTrue(changed, "The feature did not change with the profile.")
+        XCTAssertTrue(Set(theirs).isDisjoint(with: ["tt1877830", "tt15398776", "tt0816692", "tt0944947"]),
+                      "A title the account already holds is featured: \(theirs)")
+        if let first = theirs.first { shows(el("feature-" + first), "The account's first featured title") }
+        Thread.sleep(forTimeInterval: 2)
+        shot("Home after switching profile")
+    }
+
+    // MARK: Continue Watching
+
+    // A card opens the title's page and never the player. The page says where
+    // the title stands and takes it out of Continue Watching, every episode
+    // of a show with it. History and Saved stay, and watching again brings it back.
+    func testContinueWatchingOpensTheTitleAndCanBeCleared() {
+        launch(["--seed-library"])
+        let show = el("continue-tt0903747")
+        reach(show)
+        shows(show, "Breaking Bad in Continue Watching")
+        says("continue-tt0903747", "S2 E3")
+        press(show, "Breaking Bad card")
+        says("detail-title", "Breaking Bad")
+        XCTAssertFalse(el("player-title").exists, "The card started the player by itself.")
+        says("play", "Resume S2 E3")
+        says("continue-status", "Continue Watching")
+        says("continue-status", "S2 E3")
+        says("continue-remove", "Remove from Continue Watching")
+        XCTAssertGreaterThanOrEqual(el("continue-remove").frame.height, 44, "Remove is too small to press.")
+        Thread.sleep(forTimeInterval: 1.5)
+        shot("Details from Continue Watching")
+
+        press("continue-remove")
+        leaves(el("continue-remove"), "Remove control")
+        shows(saying("Removed Breaking Bad"), "Removal words")
+        says("play", "Play S2 E3")
+        shot("Details after leaving Continue Watching")
+        press("undo")
+        shows(el("continue-remove"), "Remove control after Undo")
+        says("play", "Resume S2 E3")
+        press("continue-remove")
+        leaves(el("continue-remove"), "Remove control the second time")
+        back()
+
+        leaves(el("continue-tt0903747"), "The Breaking Bad card")
+        shows(el("continue-tt1375666"), "Inception still in Continue Watching")
+        tab("My Stuff")
+        press("stuff-watching")
+        shows(el("library-tt1375666"), "Inception in Continue")
+        XCTAssertFalse(el("library-tt0903747").exists, "The show is still in Continue.")
+        press("stuff-history")
+        shows(el("library-tt0816692"), "History")
+        shot("History after leaving Continue Watching")
+
+        // Watching it again puts it back.
+        tab("Search")
+        type("Breaking Bad", into: "search-field")
+        press("poster-tt0903747")
+        says("detail-title", "Breaking Bad")
+        XCTAssertFalse(el("continue-remove").exists, "The title came back by itself.")
+        press("play")
+        says("player-state", "simulated playing")
+        let start = playerSeconds
+        XCTAssertTrue(wait(20) { self.playerSeconds >= start + 8 }, "The clock reached \(playerSeconds) seconds from \(start).")
+        press("player-close")
+        shows(el("continue-remove"), "Continue Watching after watching again")
+        says("play", "Resume")
+
+        // A movie leaves the same way.
+        tab("Home")
+        press("continue-tt1375666")
+        says("detail-title", "Inception")
+        says("play", "Resume")
+        press("continue-remove")
+        leaves(el("continue-remove"), "Remove control for the movie")
+        XCTAssertTrue(wait(6) { self.words("play") == "Play" }, "The movie still reads \"\(words("play"))\".")
+        back()
+        leaves(el("continue-tt1375666"), "The Inception card")
+    }
+
     // MARK: Details
 
-    func testMovieDetailsSaveAndDriveRequest() {
+    func testMovieDetailsSaveAndDownloadChoices() {
         launch()
         press("feature-tt1375666")
         says("detail-title", "Inception")
@@ -235,26 +374,64 @@ final class FilmDeckUITests: DeckCase {
         Thread.sleep(forTimeInterval: 1.5)
         shot("Movie details")
 
-        says("download", "Save to Drive")
+        // One Download button opens the two places a title can be kept.
+        XCTAssertEqual(words("download"), "Download")
         press("download")
-        let confirm = app.alerts.buttons["Save to Drive"]
-        shows(confirm, "Drive confirmation")
-        shot("Drive confirmation")
+        let device = choice("This Device")
+        let cloud = choice("Google Drive")
+        shows(device, "This Device choice")
+        shows(cloud, "Google Drive choice")
+        let offered = app.buttons.allElementsBoundByIndex.map(\.label).filter {
+            $0.contains("This Device") || $0.contains("Google Drive") || $0.contains("offline") || $0.contains("internet")
+        }
+        note("Download menu", offered.joined(separator: " | "))
+        Thread.sleep(forTimeInterval: 0.8)
+        shot("Download menu")
+
+        // This title is not in Google Drive yet, so This Device says what it
+        // needs first. Nothing is asked of the Drive until the viewer agrees.
+        device.tap()
+        let agree = app.alerts.buttons["Save to Google Drive"]
+        shows(agree, "Google Drive first question")
+        shows(app.alerts.staticTexts["Save to Google Drive first?"], "The question")
+        shows(app.alerts.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Inception is not in Google Drive yet")).firstMatch,
+              "The exact title in the question")
+        shot("Download needs Google Drive first")
         app.alerts.buttons["Cancel"].tap()
-        leaves(confirm, "Drive confirmation")
-        says("download", "Save to Drive")
+        leaves(agree, "Google Drive first question")
+        Thread.sleep(forTimeInterval: 1)
+        XCTAssertEqual(words("download"), "Download")
+        XCTAssertFalse(el("drive-status").exists, "Google Drive was asked for a copy without the viewer agreeing.")
+        XCTAssertFalse(el("device-status").exists, "A download started with nothing to download.")
 
         press("download")
-        press(confirm, "Drive confirmation")
+        press(device, "This Device choice")
+        press(agree, "Save to Google Drive")
         shows(saying("Saving Inception to Drive."), "Drive request notice")
         says("drive-status", "Queued")
         says("download", "Requested")
         shows(el("drive-cancel-tt1375666"), "Cancel request")
         shot("Movie requested")
-        press("drive-cancel-tt1375666")
+
+        // The menu now offers to stop the request, and the row under it still does too.
+        press("download")
+        let stop = choice("Cancel Google Drive")
+        shows(stop, "Cancel Google Drive choice")
+        shows(device, "This Device choice while a request waits")
+        Thread.sleep(forTimeInterval: 0.8)
+        shot("Download menu while requested")
+        stop.tap()
         shows(saying("Request cancelled."), "Cancel notice")
-        says("download", "Save to Drive")
         leaves(el("drive-status"), "Drive status")
+        XCTAssertTrue(wait(8) { self.words("download") == "Download" }, "The button still reads \"\(words("download"))\".")
+
+        // Google Drive asks for the cloud copy directly.
+        press("download")
+        press(cloud, "Google Drive choice")
+        says("drive-status", "Queued")
+        says("download", "Requested")
+        press("drive-cancel-tt1375666")
+        leaves(el("drive-status"), "Drive status after cancelling")
 
         tab("My Stuff")
         shows(el("library-tt1375666"), "Inception in Saved")
@@ -283,12 +460,11 @@ final class FilmDeckUITests: DeckCase {
         says("play", "S2 E3")
         reach(el("episode-more-2-3"))
         press("episode-more-2-3")
-        press(button("Save to Drive", not: ["download"]), "Episode Save to Drive")
-        let confirm = app.alerts.buttons["Save to Drive"]
-        shows(confirm, "Episode Drive confirmation")
-        shows(app.alerts.staticTexts["Breaking Bad \u{00B7} S2 E3"], "Exact episode in the confirmation")
-        shot("Episode Drive confirmation")
-        confirm.tap()
+        // Each episode has the same two places to keep it.
+        shows(choice("This Device"), "This Device for the episode")
+        Thread.sleep(forTimeInterval: 0.8)
+        shot("Episode download choices")
+        press(choice("Google Drive"), "Google Drive for the episode")
         shows(saying("Saving Breaking Bad \u{00B7} S2 E3 to Drive."), "Episode request notice")
 
         reach(el("episode-2-3"))
@@ -308,9 +484,16 @@ final class FilmDeckUITests: DeckCase {
         let card = el("continue-tt1375666")
         reach(card)
         shows(card, "Continue Watching card")
+        Thread.sleep(forTimeInterval: 1.5)
         shot("Home with Continue Watching")
         card.tap()
 
+        // The card opens the title's page. Resume there picks up the exact spot.
+        says("detail-title", "Inception")
+        XCTAssertFalse(el("player-title").exists, "The card started the player by itself.")
+        says("play", "Resume")
+        says("continue-status", "Continue Watching")
+        press("play")
         says("player-title", "Inception")
         says("player-state", "simulated playing")
         // The seeded guest left Inception at 51:48.
@@ -364,7 +547,9 @@ final class FilmDeckUITests: DeckCase {
         rotate(.portrait)
         shot("Player portrait after rotating")
         press("player-close")
-        shows(el("feature-tt1375666"), "Home after closing")
+        says("detail-title", "Inception")
+        back()
+        shows(el("feature-play"), "Home after closing")
 
         tab("My Stuff")
         press("stuff-watching")
@@ -402,7 +587,7 @@ final class FilmDeckUITests: DeckCase {
         says("player-toggle", "Pause")
         shot("Player after twelve presses")
         press("player-close")
-        shows(el("feature-tt1375666"), "Home after closing")
+        shows(el("feature-play"), "Home after closing")
     }
 
     // MARK: Outside source recovery
@@ -448,7 +633,7 @@ final class FilmDeckUITests: DeckCase {
         XCTAssertEqual(words("player-attempts"), "auto remote no-progress > aurora remote no-progress > aurora=aurora",
                        "Pause and play started another load.")
         press("player-close")
-        shows(el("feature-tt1375666"), "Home after the player")
+        shows(el("feature-play"), "Home after the player")
     }
 
     // Every load fails: the failure shows once and stays, and Other server
@@ -474,7 +659,7 @@ final class FilmDeckUITests: DeckCase {
         XCTAssertTrue(wait(8) { self.playerSeconds > first }, "The clock is not moving on the other server.")
         shot("Outside source after Other server")
         press("player-close")
-        shows(el("feature-tt1375666"), "Home after the player")
+        shows(el("feature-play"), "Home after the player")
     }
 
     // A picture that stops moving is replaced from the same spot.
@@ -491,7 +676,7 @@ final class FilmDeckUITests: DeckCase {
         XCTAssertTrue(wait(8) { self.playerSeconds > after }, "The clock is not moving after the stall.")
         shot("Outside source after a stall")
         press("player-close")
-        shows(el("feature-tt1375666"), "Home after the player")
+        shows(el("feature-play"), "Home after the player")
     }
 
     // Once the viewer has paused, or FilmDeck has ruled a file out, nothing
@@ -505,7 +690,7 @@ final class FilmDeckUITests: DeckCase {
         XCTAssertEqual(words("player-attempts"), "auto=nebula remote stalled", "A paused picture was loaded again.")
         shot("Paused source failed and stayed")
         press("player-close")
-        shows(el("feature-tt1375666"), "Home after the player")
+        shows(el("feature-play"), "Home after the player")
         app.terminate()
 
         openOutside("dub")
@@ -516,7 +701,7 @@ final class FilmDeckUITests: DeckCase {
                        "A file ruled out for its language was loaded again.")
         shot("Wrong language is final")
         press("player-close")
-        shows(el("feature-tt1375666"), "Home after the player")
+        shows(el("feature-play"), "Home after the player")
     }
 
     // MARK: A title FilmDeck plays from one server
@@ -562,7 +747,7 @@ final class FilmDeckUITests: DeckCase {
         XCTAssertEqual(words("player-attempts"), "auto remote no-progress > auto=nebula",
                        "Pause and play started another load.")
         press("player-close")
-        shows(el("feature-tt1375666"), "Home after the player")
+        shows(el("feature-play"), "Home after the player")
         app.terminate()
 
         openOneServer("strays,plays")
@@ -576,7 +761,7 @@ final class FilmDeckUITests: DeckCase {
         XCTAssertTrue(wait(8) { self.playerSeconds > after }, "The clock is not moving after the page was replaced.")
         shot("Ruled out file replaced")
         press("player-close")
-        shows(el("feature-tt1375666"), "Home after the player")
+        shows(el("feature-play"), "Home after the player")
     }
 
     // The one allowed file fails twice: the failure shows after two loads
@@ -605,7 +790,7 @@ final class FilmDeckUITests: DeckCase {
         XCTAssertTrue(wait(8) { self.playerSeconds > first }, "The clock is not moving after Try again.")
         shot("One server title after Try again")
         press("player-close")
-        shows(el("feature-tt1375666"), "Home after the player")
+        shows(el("feature-play"), "Home after the player")
     }
 
     // MARK: My Stuff
@@ -682,6 +867,10 @@ final class FilmDeckUITests: DeckCase {
         launch(["--drive"])
         tab("My Stuff")
         press("stuff-drive")
+        says("stuff-scope", "FilmDeck Drive")
+        // What can be played comes first, then this phone's requests.
+        says("drive-tt1375666", "Ready to play")
+        shows(el("drive-play-tt1375666"), "Play for a ready title")
         shows(el("drive-tt1160419"), "Dune request")
         says("drive-tt1160419", "Queued")
         says("drive-tt0816692", "Saving 42%")
@@ -694,19 +883,20 @@ final class FilmDeckUITests: DeckCase {
         Thread.sleep(forTimeInterval: 1)
         shot("Drive")
 
+        press("drive-play-tt1375666")
+        says("player-title", "Inception")
+        says("player-state", "simulated playing")
+        press("player-close")
+        shows(el("drive-tt1375666"), "Drive after the player")
+
         // An older listing names no exact request, so it offers no Cancel.
         let old = el("drive-tt0903747:2:3")
         reach(old)
         shows(old, "Older episode request")
         says("drive-tt0903747:2:3", "Queued")
         XCTAssertFalse(el("drive-cancel-tt0903747:2:3").exists)
-        says("drive-tt1375666", "Ready to play")
         shot("Drive lower rows")
-
-        press("drive-play-tt1375666")
-        says("player-title", "Inception")
-        says("player-state", "simulated playing")
-        press("player-close")
+        app.swipeDown()
         app.swipeDown()
 
         press("drive-cancel-tt1160419")
@@ -726,7 +916,282 @@ final class FilmDeckUITests: DeckCase {
         says("download", "Requested")
         shot("Details while saving")
         press("drive-cancel-tt0816692")
-        says("download", "Save to Drive")
+        leaves(el("drive-status"), "Drive status after cancelling")
+        XCTAssertTrue(wait(8) { self.words("download") == "Download" }, "The button still reads \"\(words("download"))\".")
+    }
+
+    // MARK: Shared Drive and downloads
+
+    private func openDrive() {
+        tab("My Stuff")
+        press("stuff-drive")
+    }
+
+    // The Drive page lists what FilmDeck's Drive holds, whoever is using the app.
+    func testDriveSharedListIsTheSameSignedOutAndSignedIn() {
+        launch(["--drive-shared"])
+        openDrive()
+        says("stuff-scope", "FilmDeck Drive")
+        for (id, name) in [("tt1375666", "Inception"), ("tt0903747:2:3", "Breaking Bad \u{00B7} S2 E3"),
+                           ("tt0816692", "Interstellar")] {
+            says("drive-" + id, name)
+            shows(el("drive-play-" + id), "Play for " + name)
+            shows(el("device-get-" + id), "Download for " + name)
+        }
+        XCTAssertFalse(saying("Nothing in Drive").exists, "The shared Drive reads as empty.")
+        Thread.sleep(forTimeInterval: 1)
+        shot("Drive shared list")
+
+        signIn()
+        leaves(el("auth-heading"), "Account sheet after signing in")
+        says("profile", "Profile, mara")
+        says("stuff-scope", "FilmDeck Drive")
+        for id in ["tt1375666", "tt0903747:2:3", "tt0816692"] {
+            shows(el("drive-" + id), id + " for an account")
+        }
+        shot("Drive shared list signed in")
+
+        // A title from the list opens its page, where the menu knows it is there.
+        press("drive-tt0816692")
+        says("detail-title", "Interstellar")
+        press("download")
+        shows(choice("This Device"), "This Device choice")
+        shows(choice("In Google Drive"), "In Google Drive")
+        XCTAssertFalse(choice("Google Drive").exists, "Google Drive is offered for a title it already holds.")
+        Thread.sleep(forTimeInterval: 0.8)
+        shot("Download menu for a title in Google Drive")
+    }
+
+    // A download plays from the phone, and is still there with no network
+    // after the app starts again.
+    func testDriveDownloadPlaysOfflineAfterRelaunch() {
+        launch(["--drive-shared"])
+        openDrive()
+        press("device-get-tt1375666")
+        says("drive-tt1375666", "Downloaded", within: 40)
+        shows(el("device-kept-tt1375666"), "Downloaded mark")
+        XCTAssertFalse(el("device-get-tt1375666").exists, "Download is still offered for a downloaded title.")
+        shows(el("device-get-tt0816692"), "Download for a title that is not on the phone")
+        Thread.sleep(forTimeInterval: 1)
+        shot("Drive with a download")
+        app.terminate()
+
+        launch(["--offline", "--keep-downloads"])
+        openDrive()
+        says("drive-tt1375666", "Downloaded", within: 20)
+        says("stuff-scope", "On this iPhone")
+        shows(saying("Drive is unavailable."), "Drive unavailable words")
+        XCTAssertFalse(el("drive-tt0816692").exists, "A title that is not on the phone shows with no network.")
+        Thread.sleep(forTimeInterval: 1)
+        shot("Drive offline with a download")
+
+        press("drive-play-tt1375666")
+        says("player-title", "Inception")
+        says("player-state", "device playing", within: 40)
+        let start = playerSeconds
+        XCTAssertTrue(wait(8) { self.playerSeconds > start }, "The downloaded film is not moving: \(playerState)")
+        // The test file is ten seconds long, so it is paused before it ends.
+        press("player-toggle")
+        says("player-state", "device paused")
+        XCTAssertEqual(app.webViews.count, 0, "A web page is showing over a downloaded film.")
+        note("Offline playback", "\(playerState) at \(playerSeconds) seconds, from \(start).")
+        shot("Offline playback from this iPhone")
+        press("player-close")
+        shows(el("drive-tt1375666"), "Drive after the player")
+
+        // Removing it takes the copy off the phone and nothing else.
+        press("device-kept-tt1375666")
+        press(button("Remove from This Device"), "Remove from This Device")
+        leaves(el("drive-tt1375666"), "The removed download")
+        shot("Drive offline after removing the download")
+        app.terminate()
+
+        // The Drive still has it.
+        launch(["--drive-shared", "--keep-downloads"])
+        openDrive()
+        shows(el("drive-tt1375666"), "Inception still in the shared Drive")
+        shows(el("device-get-tt1375666"), "Download offered again")
+        XCTAssertFalse(words("drive-tt1375666").contains("Downloaded"), "The removed download is still listed as kept.")
+    }
+
+    func testDriveDownloadCancelLowSpaceAndRetry() {
+        launch(["--drive-shared", "--drive-slow"])
+        openDrive()
+        press("device-get-tt0816692")
+        shows(el("device-cancel-tt0816692"), "Cancel while downloading")
+        says("drive-tt0816692", "Downloading")
+        shot("Drive downloading")
+        press("device-cancel-tt0816692")
+        shows(el("device-get-tt0816692"), "Download offered again after cancelling")
+        XCTAssertFalse(words("drive-tt0816692").contains("Download"), "A cancelled download still shows: \(words("drive-tt0816692"))")
+        XCTAssertFalse(el("device-kept-tt0816692").exists)
+        app.terminate()
+
+        launch(["--drive-shared", "--drive-full"])
+        openDrive()
+        press("device-get-tt1375666")
+        says("drive-tt1375666", "Not enough space on this iPhone", within: 20)
+        shows(el("device-retry-tt1375666"), "Retry")
+        shows(el("drive-play-tt1375666"), "Play from the Drive while the download waits")
+        shot("Drive download without room")
+        press("device-retry-tt1375666")
+        says("drive-tt1375666", "Not enough space on this iPhone", within: 20)
+        press("device-cancel-tt1375666")
+        shows(el("device-get-tt1375666"), "Download offered again")
+    }
+
+    // A service from before the shared list still shows, plays and downloads
+    // what this phone's own requests made ready.
+    func testDriveOlderServiceKeepsThisPhonesReadyTitles() {
+        launch(["--drive", "--drive-old"])
+        openDrive()
+        says("stuff-scope", "FilmDeck Drive")
+        says("drive-tt1375666", "Ready to play")
+        shows(el("drive-tt1160419"), "A request")
+        XCTAssertFalse(saying("Drive is unavailable.").exists, "An older service reads as an outage.")
+        press("device-get-tt1375666")
+        says("drive-tt1375666", "Downloaded", within: 40)
+        shot("Drive on an older service")
+    }
+
+    // The Download menu on a title the Drive holds: this iPhone keeps it,
+    // Play uses that copy, and the menu takes it off again.
+    func testDriveTitleDownloadsFromItsPageAndPlaysFromThePhone() {
+        launch(["--drive-shared"])
+        press("feature-tt1375666")
+        says("detail-title", "Inception")
+        XCTAssertEqual(words("download"), "Download")
+        press("download")
+        press(choice("This Device"), "This Device choice")
+        XCTAssertTrue(wait(40) { self.words("download") == "Downloaded" }, "The button reads \"\(words("download"))\".")
+        XCTAssertFalse(app.alerts.firstMatch.exists, "A question showed for a title the Drive already holds.")
+        XCTAssertFalse(el("drive-status").exists, "A Drive request was made for a title the Drive already holds.")
+        leaves(el("device-status"), "Download progress")
+        Thread.sleep(forTimeInterval: 1)
+        shot("Movie downloaded")
+
+        press("play")
+        says("player-title", "Inception")
+        says("player-state", "device playing", within: 40)
+        press("player-toggle")
+        says("player-state", "device paused")
+        shot("Downloaded film playing from its page")
+        press("player-close")
+        says("detail-title", "Inception")
+
+        press("download")
+        let remove = choice("Remove from This Device")
+        shows(remove, "Remove from This Device")
+        shows(choice("In Google Drive"), "In Google Drive")
+        Thread.sleep(forTimeInterval: 0.8)
+        shot("Download menu for a downloaded title")
+        remove.tap()
+        shows(saying("Removed Inception from this iPhone."), "Removal notice")
+        XCTAssertTrue(wait(8) { self.words("download") == "Download" }, "The button reads \"\(words("download"))\".")
+    }
+
+    // An episode's own menu keeps that episode, and no other.
+    func testDriveEpisodeDownloadKeepsTheExactEpisode() {
+        launch(["--drive-shared"])
+        press("category-tv")
+        press("feature-tt0903747")
+        says("detail-title", "Breaking Bad")
+        press("season-menu")
+        press(button("Season 2"), "Season 2")
+        shows(el("episode-2-1"), "Season 2 episodes")
+        reach(el("episode-more-2-3"))
+        press("episode-more-2-3")
+        press(choice("This Device"), "This Device for S2 E3")
+        XCTAssertFalse(app.alerts.firstMatch.waitForExistence(timeout: 2), "A question showed for an episode the Drive holds.")
+
+        press("episode-more-2-3")
+        press(button("Select S2 E3"), "Select S2 E3")
+        says("play", "S2 E3")
+        XCTAssertTrue(wait(40) { self.words("download") == "Downloaded" }, "The button reads \"\(words("download"))\".")
+        reach(el("episode-more-2-3"))
+        press("episode-more-2-3")
+        shows(choice("Remove from This Device"), "Remove for the downloaded episode")
+        Thread.sleep(forTimeInterval: 0.8)
+        shot("Episode menu for a downloaded episode")
+        // The next episode is not on the phone and not in the Drive.
+        press(button("Select S2 E3"), "Close the menu")
+        reach(el("episode-more-2-4"))
+        press("episode-more-2-4")
+        shows(choice("This Device"), "This Device for S2 E4")
+        shows(choice("Google Drive"), "Google Drive for S2 E4")
+        XCTAssertFalse(choice("Remove from This Device").exists, "Another episode reads as downloaded.")
+        press(button("Select S2 E4"), "Select S2 E4")
+        says("play", "S2 E4")
+        XCTAssertTrue(wait(8) { self.words("download") == "Download" }, "The button reads \"\(words("download"))\".")
+
+        tab("My Stuff")
+        press("stuff-drive")
+        says("drive-tt0903747:2:3", "Downloaded")
+        shot("Drive with a downloaded episode")
+    }
+
+    // Storage in Profile: what is kept, how much room is left, and a cache
+    // that clears without touching a download.
+    func testDriveStorageShowsWhatIsKeptAndClearsOnlyCache() {
+        launch(["--drive-shared"])
+        openProfile()
+        reach(el("profile-storage"))
+        press("profile-storage")
+        shows(app.navigationBars["Storage"], "Storage page")
+        shows(el("storage-used"), "Total used")
+        says("storage-downloads", "Downloads")
+        says("storage-cache", "Cache")
+        says("storage-free", "64")
+        says("storage-free", "GB")
+        says("storage-drive", "3 titles")
+        shows(el("storage-empty"), "No Downloads")
+        XCTAssertFalse(el("storage-remove-all").exists, "Remove All shows with nothing to remove.")
+        note("Storage with no downloads", [words("storage-used"), words("storage-downloads"), words("storage-cache"),
+                                           words("storage-free")].joined(separator: " | "))
+        Thread.sleep(forTimeInterval: 0.8)
+        shot("Storage with no downloads")
+        press("profile-done")
+        leaves(el("storage-free"), "Storage")
+
+        openDrive()
+        press("device-get-tt1375666")
+        says("drive-tt1375666", "Downloaded", within: 40)
+        press("device-get-tt0903747:2:3")
+        says("drive-tt0903747:2:3", "Downloaded", within: 40)
+
+        openProfile()
+        reach(el("profile-storage"))
+        press("profile-storage")
+        says("storage-item-tt1375666", "Inception")
+        says("storage-item-tt1375666", "Downloaded")
+        says("storage-item-tt0903747:2:3", "Breaking Bad \u{00B7} S2 E3")
+        XCTAssertFalse(el("storage-empty").exists, "No Downloads shows beside two downloads.")
+        note("Storage with downloads", [words("storage-used"), words("storage-downloads"), words("storage-cache"),
+                                        words("storage-free")].joined(separator: " | "))
+        Thread.sleep(forTimeInterval: 0.8)
+        shot("Storage with downloads")
+
+        press("storage-clear")
+        shows(saying("Cache cleared."), "Cache cleared notice")
+        shows(el("storage-item-tt1375666"), "Inception after clearing the cache")
+        shows(el("storage-item-tt0903747:2:3"), "The episode after clearing the cache")
+        shot("Storage after clearing the cache")
+
+        press("storage-remove-tt1375666")
+        leaves(el("storage-item-tt1375666"), "The removed download")
+        shows(el("storage-item-tt0903747:2:3"), "The other download")
+        press("storage-remove-all")
+        let all = button("Remove All Downloads", not: ["storage-remove-all"])
+        shows(all, "Remove All confirmation")
+        shot("Remove all downloads")
+        all.tap()
+        shows(el("storage-empty"), "No Downloads after removing all")
+        shot("Storage after removing all")
+        press("profile-done")
+
+        // The Drive was not touched.
+        shows(el("drive-tt1375666"), "Inception still in the shared Drive")
+        shows(el("device-get-tt1375666"), "Download offered again")
     }
 
     // MARK: Account
@@ -939,8 +1404,8 @@ final class FilmDeckUITests: DeckCase {
         XCTAssertEqual(looks.count, 3, "Appearance should offer exactly Midnight, Dark and Light.")
         let colors = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "accent-"))
         XCTAssertEqual(colors.count, 0, "A color picker is still showing.")
+        profileOpensFull("Home")
         shot("Profile Midnight")
-        expandSheet("Profile")
 
         press("theme-dark")
         XCTAssertTrue(wait(4) { self.el("theme-dark").isSelected }, "Dark was not selected.")
@@ -1038,6 +1503,7 @@ final class FilmDeckUITests: DeckCase {
         press("stuff-drive")
         shows(saying("Drive is unavailable."), "Drive unavailable")
         XCTAssertFalse(saying("Nothing in Drive").exists, "An outage reads as an empty Drive.")
+        says("stuff-scope", "On this iPhone")
         shot("Drive unavailable")
         press(button("Retry"), "Retry Drive")
         shows(saying("Drive is unavailable."), "Drive unavailable after retrying")
@@ -1046,7 +1512,7 @@ final class FilmDeckUITests: DeckCase {
     func testEndedSessionReturnsToGuest() {
         launch(["--signed-in", "--expire-session"])
         says("profile", "Profile, mara")
-        press("feature-tt1375666")
+        press("feature-info")
         press("save")
         shows(saying("Your session ended."), "Session ended notice")
         shot("Session ended")

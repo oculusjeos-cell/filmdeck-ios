@@ -39,9 +39,11 @@ class DeckCase: XCTestCase {
         fresh.launchArguments = [live ? "--ui-live" : "--ui-test"] + flags
         fresh.launch()
         app = fresh
-        // The fixture chart opens on Inception. A live or offline run opens on
-        // whatever the page has, so it waits for the feature itself.
-        let known = !live && !flags.contains("--offline")
+        // With no history the fixture chart opens on Inception. A library with
+        // history gets its own picks, and a live or offline run opens on
+        // whatever the page has, so those wait for the feature itself.
+        let own = ["--offline", "--seed-library", "--signed-in"]
+        let known = !live && flags.allSatisfy { !own.contains($0) }
         XCTAssertTrue(el(known ? "feature-tt1375666" : "feature-play").waitForExistence(timeout: 30),
                       "Home did not appear.")
     }
@@ -64,6 +66,17 @@ class DeckCase: XCTestCase {
         let from = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
         let to = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.92))
         from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .default, thenHoldForDuration: 0.4)
+    }
+
+    // The titles Home features, in order.
+    func featured() -> [String] {
+        words("home-feature").components(separatedBy: ",").filter { !$0.isEmpty }
+    }
+
+    // A choice in an open menu, by the words it starts with. A choice can
+    // carry a second line, which some systems read as part of its name.
+    func choice(_ words: String) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", words)).firstMatch
     }
 
     func el(_ id: String) -> XCUIElement {
@@ -299,11 +312,23 @@ class DeckCase: XCTestCase {
         shows(el("profile-account"), "Profile", file: file, line: line)
     }
 
+    // Profile opens at its full height: its title bar sits at the top of the
+    // screen, where a half-open sheet has it near the middle.
+    func profileOpensFull(_ place: String, file: StaticString = #filePath, line: UInt = #line) {
+        let bar = app.navigationBars["Profile"].firstMatch
+        shows(bar, "Profile title bar on " + place, file: file, line: line)
+        let screen = app.windows.firstMatch.frame.height
+        let full = wait(4) { bar.frame.minY < screen * 0.2 }
+        note("Profile height on " + place, "Title bar at \(bar.frame.minY) of \(screen) points.")
+        if !full { shot("Profile not at full height on " + place) }
+        XCTAssertTrue(full, "Profile did not open at its full height on \(place).", file: file, line: line)
+    }
+
     // Profile, then its first row: the sign-in form for a guest, the account otherwise.
     func openAccount(file: StaticString = #filePath, line: UInt = #line) {
         openProfile(file: file, line: line)
         press("profile-account", file: file, line: line)
-        // The sheet grows to its tall size as the page comes in.
+        // The page slides in before its fields can be used.
         Thread.sleep(forTimeInterval: 0.6)
     }
 

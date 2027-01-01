@@ -1,7 +1,7 @@
 import XCTest
 
-// The three looks, the profile button and its sheet, the glass tab bar, and
-// Report a problem.
+// The three looks, the profile button and its full-height sheet, the glass
+// tab bar, and Report a problem.
 // Everything here runs on test data. No report leaves the simulator.
 final class FilmDeckLookTests: DeckCase {
 
@@ -12,13 +12,6 @@ final class FilmDeckLookTests: DeckCase {
         launch(flags + ["--seed-library"])
         Thread.sleep(forTimeInterval: 2)
         shot(look + " Home")
-
-        press("feature-tt1375666")
-        says("detail-title", "Inception")
-        shows(saying("Leonardo DiCaprio"), "Cast")
-        Thread.sleep(forTimeInterval: 1.5)
-        shot(look + " Details")
-        back()
 
         tab("Browse")
         shows(el("group-movies"), "Browse groups")
@@ -32,6 +25,27 @@ final class FilmDeckLookTests: DeckCase {
         shows(el("library-tt1375666"), "Continue list")
         shot(look + " Continue")
 
+        // A title in progress opens its page, with where it stands.
+        press("library-tt1375666")
+        says("detail-title", "Inception")
+        shows(saying("Leonardo DiCaprio"), "Cast")
+        shows(el("continue-remove"), "Remove from Continue Watching")
+        Thread.sleep(forTimeInterval: 1.5)
+        shot(look + " Details")
+
+        // Video stays on black with light controls in every look.
+        press("play")
+        says("player-state", "simulated playing")
+        shot(look + " Player")
+        press("player-report")
+        says("report-subject", "Inception")
+        shot(look + " Report over the player")
+        press("report-close")
+        leaves(el("report-subject"), "Report sheet")
+        press("player-close")
+        says("detail-title", "Inception")
+        back()
+
         tab("Search")
         type("dune\n", into: "search-field")
         shows(el("poster-tt1160419"), "Search result")
@@ -40,9 +54,15 @@ final class FilmDeckLookTests: DeckCase {
         onlyProfileButton("Search")
         openProfile()
         XCTAssertTrue(wait(4) { self.el("theme-" + id).isSelected }, look + " is not marked as the current look.")
+        profileOpensFull("Search in " + look)
         Thread.sleep(forTimeInterval: 0.8)
         shot(look + " Profile")
-        expandSheet("Profile")
+        reach(el("profile-storage"))
+        press("profile-storage")
+        shows(el("storage-free"), "Storage")
+        Thread.sleep(forTimeInterval: 0.6)
+        shot(look + " Storage")
+        back()
         press("profile-report")
         says("report-subject", "FilmDeck for iPhone")
         shot(look + " Report")
@@ -53,19 +73,6 @@ final class FilmDeckLookTests: DeckCase {
         shot(look + " Account")
         press("profile-done")
         leaves(el("auth-heading"), "Profile sheet")
-
-        // Video stays on black with light controls in every look.
-        tab("Home")
-        press("feature-play")
-        says("player-state", "simulated playing")
-        shot(look + " Player")
-        press("player-report")
-        says("report-subject", "Inception")
-        shot(look + " Report over the player")
-        press("report-close")
-        leaves(el("report-subject"), "Report sheet")
-        press("player-close")
-        shows(el("feature-tt1375666"), "Home after the player")
     }
 
     func testMidnightLookOnEveryScreen() {
@@ -144,38 +151,35 @@ final class FilmDeckLookTests: DeckCase {
         XCTAssertTrue(hero.isHittable, "The top of Home did not come back after \(rises) scrolls up.")
     }
 
-    func testSheetsOpenCompactGrowAndDragAway() {
+    // Profile opens at its full height every time, from a fresh start, after
+    // Done, after a drag and after a page inside it.
+    func testProfileOpensFullEveryTimeAndDragsAway() {
         launch()
         let screen = app.windows.firstMatch.frame.height
         openProfile()
-        let bar = app.navigationBars["Profile"].firstMatch
-        shows(bar, "Profile title bar")
-        let compact = bar.frame.minY
-        XCTAssertGreaterThan(compact, screen * 0.3, "Profile did not open at its compact size.")
-        shot("Profile compact")
-        expandSheet("Profile")
-        XCTAssertTrue(wait(4) { bar.frame.minY < compact - 100 }, "Profile did not grow to its tall size.")
-        shot("Profile tall")
+        profileOpensFull("Home, first time")
+        Thread.sleep(forTimeInterval: 0.8)
+        shot("Profile full height")
         dragSheetAway("Profile")
         leaves(el("profile-account"), "Profile after dragging it down")
         shot("Home after dragging Profile away")
 
         // Quick opens and closes leave nothing stuck on screen.
         openProfile()
+        profileOpensFull("Home, after a drag")
         press("profile-done")
         leaves(el("profile-account"), "Profile")
         openProfile()
         press("profile-account")
         says("auth-heading", "Your films, on every device")
-        let tall = app.navigationBars["Account"].firstMatch
-        shows(tall, "Account title bar")
-        XCTAssertTrue(wait(4) { tall.frame.minY < screen * 0.25 }, "Account did not open tall for typing.")
-        shot("Account tall")
+        let account = app.navigationBars["Account"].firstMatch
+        shows(account, "Account title bar")
+        XCTAssertTrue(wait(4) { account.frame.minY < screen * 0.2 }, "Account is not at full height.")
+        shot("Account full height")
         press("profile-done")
         leaves(el("auth-heading"), "Account")
-        // Each opening starts compact again, whatever the last one grew to.
         openProfile()
-        XCTAssertTrue(wait(4) { bar.exists && bar.frame.minY > screen * 0.3 }, "Profile did not open compact the next time.")
+        profileOpensFull("Home, after Account")
         press("profile-done")
         leaves(el("profile-account"), "Profile")
         shows(el("feature-tt1375666"), "Home")
@@ -210,7 +214,7 @@ final class FilmDeckLookTests: DeckCase {
         press("report-close")
         leaves(el("report-subject"), "Report sheet")
         press("player-close")
-        shows(el("feature-tt1375666"), "Home after the player")
+        shows(el("feature-play"), "Home after the player")
     }
 
     // MARK: Profile
@@ -269,6 +273,7 @@ final class FilmDeckLookTests: DeckCase {
             button.tap()
             shows(el("profile-account"), "Profile on " + name)
             says("profile-account", row)
+            profileOpensFull(name)
             XCTAssertEqual(app.navigationBars.matching(identifier: "Profile").count, 1, "Profile is not the one sheet on \(name).")
             XCTAssertEqual(app.webViews.count, 0, "Profile shows a web page on \(name).")
             Thread.sleep(forTimeInterval: 0.8)
@@ -340,7 +345,7 @@ final class FilmDeckLookTests: DeckCase {
         says("player-state", "simulated paused")
         XCTAssertEqual(app.webViews.count, 0, "A web page is showing in the player.")
         press("player-close")
-        shows(el("feature-tt1375666"), "Home after the player")
+        shows(el("feature-play"), "Home after the player")
     }
 
     func testFailedPlayerOffersReportAndRetry() {
@@ -366,7 +371,7 @@ final class FilmDeckLookTests: DeckCase {
         says("player-state", "simulated playing")
         shot("Player after Try again")
         press("player-close")
-        shows(el("feature-tt1375666"), "Home after the player")
+        shows(el("feature-play"), "Home after the player")
     }
 
     func testTitleReportNamesTheExactEpisode() {
@@ -399,7 +404,6 @@ final class FilmDeckLookTests: DeckCase {
     func testProfileReportIsAboutTheApp() {
         launch()
         openProfile()
-        expandSheet("Profile")
         press("profile-report")
         says("report-subject", "FilmDeck for iPhone")
         shows(saying("Account or sync"), "App reasons")
@@ -421,7 +425,6 @@ final class FilmDeckLookTests: DeckCase {
     func testOfflineReportSaysSoAndKeepsWords() {
         launch(["--offline"])
         openProfile()
-        expandSheet("Profile")
         press("profile-report")
         type("Nothing loads", into: "report-notes")
         hideKeyboard()

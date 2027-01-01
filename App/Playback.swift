@@ -655,6 +655,12 @@ final class PlayerModel {
     private let library: Library
     private let store: WKWebsiteDataStore
     private let simulated: Bool
+    // The title's file on this iPhone, when it has been downloaded.
+    private let local: URL?
+    // The picture is coming from that file. No network is used for it.
+    private(set) var onDevice = false
+    // The file would not play. The next start goes to the service instead.
+    @ObservationIgnored private var spoiled = false
     @ObservationIgnored private var token = ""
     @ObservationIgnored private var confirmed = false
     @ObservationIgnored private var wantsPlay = true
@@ -706,16 +712,18 @@ final class PlayerModel {
     // not asked for then.
     @ObservationIgnored var stage: (@MainActor (URL, WebServer, Double) -> any OutsideSurface)?
 
-    init(item: Selection, library: Library, store: WKWebsiteDataStore, simulated: Bool) {
+    init(item: Selection, library: Library, store: WKWebsiteDataStore, simulated: Bool, local: URL? = nil) {
         self.item = item
         self.library = library
         self.store = store
         self.simulated = simulated
+        self.local = local
     }
 
     // One line for tests and VoiceOver: which player, and what it is doing.
+    // A download playing from this iPhone reads as "device".
     var status: String {
-        let name = kind?.rawValue ?? "resolving"
+        let name = onDevice ? "device" : (kind?.rawValue ?? "resolving")
         switch phase {
         case .loading: return name + " loading"
         case .playing: return name + " playing"
@@ -775,6 +783,7 @@ final class PlayerModel {
             facts.append("loads=\(attempts.count)")
         }
         if let directFailure { facts.append("direct=" + Report.code(directFailure)) }
+        if onDevice { facts.append("copy=device") }
         facts.append("position=\(Int(elapsed))s")
         let provider: String?
         switch kind {
@@ -792,8 +801,9 @@ final class PlayerModel {
 
     // MARK: Start
 
-    // FilmDeck's own media comes first and plays in the native player. The
-    // outside source is only asked when there is none or it cannot play.
+    // A download on this iPhone comes first and needs no network. Then
+    // FilmDeck's own media, which plays in the native player. The outside
+    // source is only asked when there is none or it cannot play.
     func start() async {
         guard !closed else { return }
         // A second start keeps the spot the picture had reached.
@@ -806,6 +816,11 @@ final class PlayerModel {
         let resume = kept > 0 ? kept : (library.position(item) ?? 0)
         elapsed = resume
         anchor = resume
+        if let local, !spoiled, FileManager.default.fileExists(atPath: local.path) {
+            onDevice = true
+            startNative(local, resume: resume, session: nil)
+            return
+        }
         if stage == nil {
             if simulated {
                 if stumbles > 0 {
@@ -875,6 +890,12 @@ final class PlayerModel {
     // from the same spot.
     private func fallBack(because reason: String) {
         guard !closed else { return }
+        if onDevice {
+            // The copy on this iPhone could not play. The service is asked as usual.
+            spoiled = true
+            Task { await start() }
+            return
+        }
         let from = spot
         directFailure = reason
         begin(choice, from: from, picked: false)
@@ -1485,6 +1506,7 @@ final class PlayerModel {
         surface = nil
         source = nil
         kind = nil
+        onDevice = false
         confirmed = false
         everPlayed = false
         nudged = false

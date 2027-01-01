@@ -6,7 +6,8 @@ struct DetailView: View {
     @State private var reporting: ReportSubject?
     @State private var details: Details?
     @State private var failed = false
-    @State private var driveRequest: Selection?
+    // The title someone asked to keep on this iPhone before the Drive had it.
+    @State private var needsDrive: Selection?
     @State private var retry = 0
     @State private var season: Int
     @State private var episode: Int
@@ -30,6 +31,8 @@ struct DetailView: View {
             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " \u{00B7} ")
     }
     private var drive: DriveItem? { deck.library.driveItem(for: selected) }
+    // The copy of the selected title on this iPhone, finished or not.
+    private var kept: Download? { deck.downloads.entry(selected.importKey) }
 
     var body: some View {
         ScrollView {
@@ -65,13 +68,13 @@ struct DetailView: View {
                 ToolbarItem(placement: .topBarTrailing) { ShareLink(item: url) }
             }
         }
-        .alert("Save to FilmDeck Drive?", isPresented: Binding(
-            get: { driveRequest != nil }, set: { if !$0 { driveRequest = nil } }
-        ), presenting: driveRequest) { selection in
-            Button("Save to Drive") { Task { await save(selection) } }
+        .alert("Save to Google Drive first?", isPresented: Binding(
+            get: { needsDrive != nil }, set: { if !$0 { needsDrive = nil } }
+        ), presenting: needsDrive) { selection in
+            Button("Save to Google Drive") { Task { await save(selection) } }
             Button("Cancel", role: .cancel) {}
         } message: { selection in
-            Text(selection.heading)
+            Text("\(selection.heading) is not in Google Drive yet. It has to be saved there before it can download to this iPhone.")
         }
         .sheet(item: $reporting) { subject in
             ReportSheet(subject: subject, origin: Origin(id: "report", space: space))
@@ -86,6 +89,7 @@ struct DetailView: View {
             while !Task.isCancelled, drive?.active == true {
                 do { try await Task.sleep(for: .seconds(8)) } catch { return }
                 await deck.library.fetchImports()
+                if drive?.ready == true { await deck.downloads.fetchShared() }
             }
         }
     }
@@ -119,8 +123,10 @@ struct DetailView: View {
             PlayButton(item: selected)
             HStack(spacing: 12) {
                 SaveButton(item: selected)
-                driveButton
+                downloadMenu
             }
+            if let latest = deck.library.watching(film).first { continueRow(latest) }
+            if let kept, kept.stage != .done { deviceRow(kept) }
             if let drive, !drive.ready {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 6) {
@@ -141,40 +147,215 @@ struct DetailView: View {
             }
         }
         .padding(.horizontal, Palette.gutter)
+        .animation(.easeOut(duration: 0.2), value: deck.library.watching(film).isEmpty)
     }
 
-    private var driveButton: some View {
-        let current = drive
+    // Where the title stands in Continue Watching, and the way out of it.
+    // Remove takes the whole title, every episode of a show in progress.
+    private func continueRow(_ record: Record) -> some View {
+        let spot = ContinueCard.caption(record, label: deck.selection(record).label)
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Continue Watching")
+                    .font(.deck(14, .semibold, relativeTo: .subheadline))
+                    .foregroundStyle(Palette.text)
+                if !spot.isEmpty {
+                    Text(spot)
+                        .font(.deck(13, .medium, relativeTo: .footnote))
+                        .foregroundStyle(Palette.mute)
+                        .lineLimit(1)
+                }
+                DeckProgress(value: record.progress ?? 0).clipShape(Capsule())
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("continue-status")
+            Button("Remove") { Task { await stopWatching() } }
+                .buttonStyle(PillButtonStyle())
+                .accessibilityLabel("Remove from Continue Watching")
+                .accessibilityIdentifier("continue-remove")
+        }
+        .padding(.leading, 14).padding(.trailing, 6).padding(.vertical, 10)
+        .frame(minHeight: 56)
+        .background(Palette.panel, in: .rect(cornerRadius: Palette.corner))
+        .transition(.opacity)
+    }
+
+    private func stopWatching() async {
+        if await deck.library.stopWatching(film) {
+            AccessibilityNotification.Announcement("Removed from Continue Watching").post()
+        }
+    }
+
+    // Where a download to this iPhone stands, with the way to stop it or try again.
+    private func deviceRow(_ local: Download) -> some View {
+        let entry = deck.driveEntry(for: selected)
+            ?? DriveEntry(key: local.key, imdb: film.imdb, season: film.isSeries ? season : nil,
+                          episode: film.isSeries ? episode : nil, title: film.title, year: film.year, inDrive: false)
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(local.label)
+                    .font(.deck(14, .semibold, relativeTo: .subheadline))
+                    .foregroundStyle(local.stage == .stopped ? Palette.alert : Palette.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("device-status")
+                if let fraction = local.fraction {
+                    DeckProgress(value: fraction).clipShape(Capsule())
+                }
+            }
+            Spacer(minLength: 8)
+            DeviceActions(entry: entry)
+        }
+        .padding(.leading, 14).padding(.trailing, 6).padding(.vertical, 6)
+        .frame(minHeight: 56)
+        .background(Palette.panel, in: .rect(cornerRadius: Palette.corner))
+    }
+
+    // One Download button. It opens the two places a title can be kept.
+    private var downloadMenu: some View {
+        let local = kept
         let busy = selected.importKey.map { deck.library.busyImports.contains($0) } ?? false
         let title: String
         let symbol: String
-        if let current {
-            if current.ready {
-                title = "In Drive"
-                symbol = "checkmark"
-            } else if current.failed {
-                title = "Try Drive again"
-                symbol = "arrow.clockwise"
-            } else {
-                title = "Requested"
-                symbol = "clock"
+        if let local {
+            switch local.stage {
+            case .done:
+                title = "Downloaded"
+                symbol = "checkmark.circle.fill"
+            case .stopped:
+                title = "Download"
+                symbol = "exclamationmark.circle"
+            case .waiting, .loading:
+                title = local.fraction.map { "Downloading \(Int(($0 * 100).rounded(.down)))%" } ?? "Downloading"
+                symbol = "arrow.down.circle"
             }
+        } else if drive?.active == true {
+            title = "Requested"
+            symbol = "clock"
         } else {
-            title = "Save to Drive"
-            symbol = "arrow.down.to.line"
+            title = "Download"
+            symbol = "arrow.down.circle"
         }
-        let blocked = busy || current?.ready == true || current?.active == true || selected.importKey == nil
-        return Button { driveRequest = selected } label: {
-            if busy {
-                ProgressView().tint(Palette.text)
-            } else {
-                Label(title, systemImage: symbol).lineLimit(1).minimumScaleFactor(0.8)
+        let blocked = selected.importKey == nil
+        return Menu {
+            Section("Download to") { destinations(selected) }
+        } label: {
+            Group {
+                if busy {
+                    ProgressView().tint(Palette.text)
+                } else {
+                    Label(title, systemImage: symbol).lineLimit(1).minimumScaleFactor(0.8)
+                }
             }
+            .font(.deckControl)
+            .foregroundStyle(Palette.text.opacity(blocked ? 0.5 : 1))
+            .frame(maxWidth: .infinity, minHeight: 52)
+            .background(Palette.text.opacity(0.1), in: .rect(cornerRadius: Palette.corner))
+            .overlay(RoundedRectangle(cornerRadius: Palette.corner).strokeBorder(Palette.strongLine))
+            .contentShape(.rect(cornerRadius: Palette.corner))
         }
-        .buttonStyle(QuietButtonStyle())
         .disabled(blocked)
         .accessibilityLabel(title)
         .accessibilityIdentifier("download")
+    }
+
+    // The choices for one movie or one episode: this iPhone, which plays with
+    // no network, and Google Drive, which needs one. Each shows what it
+    // already holds and offers the way to stop or undo it.
+    @ViewBuilder private func destinations(_ choice: Selection) -> some View {
+        let downloads = deck.downloads
+        let library = deck.library
+        let local = downloads.entry(choice.importKey)
+        let request = library.driveItem(for: choice)
+        if let local {
+            switch local.stage {
+            case .done:
+                Button(role: .destructive) {
+                    Task { await downloads.remove(local.key) }
+                } label: {
+                    Text("Remove from This Device")
+                    Text(local.label)
+                    Image(systemName: "trash")
+                }
+            case .stopped:
+                Button {
+                    downloads.retry(local.key)
+                } label: {
+                    Text("Try This Device Again")
+                    Text(local.label)
+                    Image(systemName: "arrow.clockwise")
+                }
+                Button(role: .destructive) {
+                    Task { await downloads.remove(local.key) }
+                } label: {
+                    Text("Cancel Download")
+                    Image(systemName: "xmark.circle")
+                }
+            case .waiting, .loading:
+                Button(role: .destructive) {
+                    Task { await downloads.remove(local.key) }
+                } label: {
+                    Text("Cancel Download")
+                    Text(local.label)
+                    Image(systemName: "xmark.circle")
+                }
+            }
+        } else {
+            Button {
+                Task { await keep(choice) }
+            } label: {
+                Text("This Device")
+                Text("Plays offline")
+                Image(systemName: "iphone")
+            }
+        }
+        if deck.driveEntry(for: choice) != nil {
+            Button {} label: {
+                Text("In Google Drive")
+                Text("Needs internet to play")
+                Image(systemName: "checkmark")
+            }
+            .disabled(true)
+        } else if let request, request.active {
+            Button(role: .destructive) {
+                Task { await library.cancelImport(request) }
+            } label: {
+                Text("Cancel Google Drive")
+                Text(request.stateLabel)
+                Image(systemName: "xmark.circle")
+            }
+            .disabled(!request.canCancel)
+        } else {
+            Button {
+                Task { await save(choice) }
+            } label: {
+                Text(request?.failed == true ? "Try Google Drive Again" : "Google Drive")
+                Text("Needs internet to play")
+                Image(systemName: "externaldrive")
+            }
+        }
+    }
+
+    // Keeps a title on this iPhone. Only a copy the Drive already holds can
+    // be downloaded, so a title that is not there is explained, and nothing
+    // is asked of the Drive until the viewer says so.
+    private func keep(_ choice: Selection) async {
+        let downloads = deck.downloads
+        let library = deck.library
+        guard downloads.enabled else {
+            library.notice = Notice(text: "Downloads are not available here.", error: true)
+            return
+        }
+        if deck.driveEntry(for: choice) == nil, downloads.listing != .ready {
+            await downloads.fetchShared()
+            await library.fetchImports()
+        }
+        if let entry = deck.driveEntry(for: choice) {
+            downloads.start(entry)
+        } else if downloads.listing == .failed {
+            library.notice = Notice(text: "Drive is unavailable. Check your connection and try again.", error: true)
+        } else {
+            needsDrive = choice
+        }
     }
 
     // Names the exact movie or the episode picked above.
@@ -319,7 +500,7 @@ struct DetailView: View {
                     episode = row.n
                     deck.play(choice)
                 }
-                Button("Save to Drive", systemImage: "arrow.down.to.line") { driveRequest = choice }
+                Section("Download to") { destinations(choice) }
                 Button("Select \(choice.label)", systemImage: "checkmark.circle") { episode = row.n }
             } label: {
                 Image(systemName: "ellipsis")

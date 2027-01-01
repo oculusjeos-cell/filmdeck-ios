@@ -33,6 +33,7 @@ struct HomeView: View {
         .background(Palette.canvas)
         .toolbar(.hidden, for: .navigationBar)
         .task(id: section) { await keepCurrent() }
+        .task(id: Taste.signature(deck.library.data)) { await deck.learnTastes() }
         .onChange(of: phase) { _, new in
             // Back in the app: anything older than a minute is asked for again.
             if new == .active, deck.destination == nil, let kind = section.kind {
@@ -56,7 +57,7 @@ struct HomeView: View {
         let standing = feeds.standing(for: kind)
         let waiting = standing == .waiting
         let rows = waiting ? [] : feeds.rows(kind, catalog: deck.catalog)
-        let lead = waiting ? [] : feeds.spotlight(kind, catalog: deck.catalog)
+        let lead = waiting ? [] : deck.featured(kind)
         let watching = deck.library.data.continueWatching
         return VStack(spacing: 0) {
             FeedNotice(standing: standing) { Task { await feeds.refresh(section: kind, olderThan: 0) } }
@@ -83,13 +84,19 @@ struct HomeView: View {
             }
         }
         .overlay(alignment: .topLeading) {
-            if deck.mode != .normal { probes(kind) }
+            if deck.mode != .normal { probes(kind, lead: lead) }
         }
     }
 
-    // For test runs: the rows as they stand, and how each list answered.
-    private func probes(_ kind: SectionKind) -> some View {
+    // For test runs: the rows as they stand, how each list answered, and the
+    // featured titles in order.
+    private func probes(_ kind: SectionKind, lead: [Film]) -> some View {
         HStack(spacing: 1) {
+            Color.clear
+                .frame(width: 1, height: 1)
+                .accessibilityElement()
+                .accessibilityLabel(lead.map(\.id).joined(separator: ","))
+                .accessibilityIdentifier("home-feature")
             Color.clear
                 .frame(width: 1, height: 1)
                 .accessibilityElement()
@@ -105,11 +112,14 @@ struct HomeView: View {
     }
 
     private func continueRail(_ records: [Record]) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        // One card a title: a show's newest episode stands for the show.
+        var seen = Set<String>()
+        let cards = records.filter { seen.insert($0.imdb).inserted }
+        return VStack(alignment: .leading, spacing: 12) {
             SectionTitle(text: "Continue Watching").padding(.horizontal, Palette.gutter)
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: Palette.gap) {
-                    ForEach(records) { record in
+                    ForEach(cards) { record in
                         ContinueCard(record: record).frame(width: 272)
                     }
                 }
@@ -229,11 +239,17 @@ struct LogoArt: View {
     }
 }
 
+// The feature at the top of a tab. It is short enough that the first row
+// under it shows whole, and grows with the text size so its controls keep their room.
 private struct Spotlight: View {
     @Environment(Deck.self) private var deck
     @Environment(\.verticalSizeClass) private var vertical
+    @ScaledMetric(relativeTo: .title2) private var tall: CGFloat = 300
+    @ScaledMetric(relativeTo: .title2) private var short: CGFloat = 212
     let films: [Film]
     @State private var index = 0
+
+    private var low: Bool { vertical == .compact }
 
     var body: some View {
         TabView(selection: $index) {
@@ -242,7 +258,7 @@ private struct Spotlight: View {
             }
         }
         .tabViewStyle(.page(indexDisplayMode: .never))
-        .frame(height: vertical == .compact ? 300 : 480)
+        .frame(height: low ? min(short, 300) : min(tall, 420))
         .overlay(alignment: .topTrailing) {
             Text("\(index + 1) / \(films.count)")
                 .font(.deck(12, .semibold, relativeTo: .caption).monospacedDigit())
@@ -257,11 +273,11 @@ private struct Spotlight: View {
 
     private func page(_ film: Film) -> some View {
         let item = deck.library.resume(film)
-        return VStack(alignment: .leading, spacing: 14) {
+        return VStack(alignment: .leading, spacing: 12) {
             Spacer(minLength: 0)
             NavigationLink(value: item) {
-                VStack(alignment: .leading, spacing: 10) {
-                    LogoArt(film: film, onArt: true)
+                VStack(alignment: .leading, spacing: 8) {
+                    LogoArt(film: film, height: low ? 48 : 64, size: 28, onArt: true)
                     if !film.meta.isEmpty {
                         Text(film.meta)
                             .font(.deck(14, .medium, relativeTo: .subheadline))
@@ -290,9 +306,9 @@ private struct Spotlight: View {
             Art(url: film.backdrop, fallback: film.artwork(width: 720))
                 .overlay {
                     LinearGradient(stops: [
-                        .init(color: Palette.artFade.opacity(0.35), location: 0),
-                        .init(color: Palette.artFade.opacity(0.05), location: 0.3),
-                        .init(color: Palette.artFade.opacity(0.82), location: 0.7),
+                        .init(color: Palette.artFade.opacity(0.3), location: 0),
+                        .init(color: Palette.artFade.opacity(0.05), location: 0.22),
+                        .init(color: Palette.artFade.opacity(0.8), location: 0.62),
                         .init(color: Palette.artFade, location: 1)
                     ], startPoint: .top, endPoint: .bottom)
                 }

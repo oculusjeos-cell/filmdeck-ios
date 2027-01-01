@@ -5,8 +5,6 @@ import SwiftUI
 struct ProfileSheet: View {
     @Environment(Deck.self) private var deck
     @Environment(\.dismiss) private var dismiss
-    // Opens compact. Typing and the account pages ask for the tall size.
-    @State private var detent = PresentationDetent.medium
 
     var body: some View {
         NavigationStack {
@@ -15,16 +13,16 @@ struct ProfileSheet: View {
         .tint(Palette.text)
         .overlay(alignment: .bottom) { NoticeBar().padding(.bottom, 12) }
         .environment(\.theme, deck.theme)
-        .environment(\.grow, { detent = .large })
         .environment(\.shut, { dismiss() })
         .preferredColorScheme(deck.theme.scheme)
-        .presentationDetents([.medium, .large], selection: $detent)
+        // Profile opens at its full height every time, on every tab.
+        .presentationDetents([.large])
         .presentationDragIndicator(.visible)
     }
 }
 
 // Done closes the whole sheet from the page that shows it.
-private struct DoneButton: ViewModifier {
+struct DoneButton: ViewModifier {
     @Environment(\.shut) private var shut
 
     func body(content: Content) -> some View {
@@ -722,6 +720,14 @@ struct ProfileView: View {
                         }
                     }
                 }
+                group("Storage") {
+                    NavigationLink { StorageView() } label: {
+                        SettingRow(symbol: "internaldrive", title: "Storage",
+                                   value: Bytes.text(deck.downloads.usage.downloads + deck.downloads.usage.cache))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("profile-storage")
+                }
                 group("Help") {
                     NavigationLink { ReportView(subject: .app) } label: {
                         SettingRow(symbol: "exclamationmark.bubble", title: "Report a problem")
@@ -742,6 +748,7 @@ struct ProfileView: View {
         .navigationTitle("Profile")
         .navigationBarTitleDisplayMode(.inline)
         .modifier(DoneButton())
+        .task { await deck.downloads.measure() }
     }
 
     // Who is signed in, or the way to sign in.

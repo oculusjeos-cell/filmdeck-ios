@@ -23,6 +23,8 @@ private final class StubTransport: Transport, @unchecked Sendable {
         let path: String
         let headers: [String: String]
         let body: Data?
+        // What follows the question mark, when there is one.
+        var query: String?
         // Header names compare without case, as they do on the wire.
         func header(_ name: String) -> String? { headers[name.lowercased()] }
         var json: [String: Any] {
@@ -48,7 +50,8 @@ private final class StubTransport: Transport, @unchecked Sendable {
         guard let url = request.url else { throw URLError(.badURL) }
         var fields: [String: String] = [:]
         for (name, value) in request.allHTTPHeaderFields ?? [:] { fields[name.lowercased()] = value }
-        let call = Call(method: request.httpMethod ?? "GET", path: url.path, headers: fields, body: request.httpBody)
+        let call = Call(method: request.httpMethod ?? "GET", path: url.path, headers: fields, body: request.httpBody,
+                        query: url.query)
         let answer: Answer? = lock.withLock {
             calls.append(call)
             return handler(call)
@@ -196,6 +199,52 @@ private final class FakeService: @unchecked Sendable {
         default:
             return denial(404, "not_found", "Not found.")
         }
+    }
+}
+
+// Stands in for FilmDeck's shared Drive: its list, where a file is now, and
+// the file itself in the short ranges the service answers.
+private final class DriveDesk: @unchecked Sendable {
+    typealias Answer = StubTransport.Answer
+    // Nil is a service from before the shared list.
+    var list: String? = #"{"ok":true,"items":[]}"#
+    var files: [String: String] = [:]
+    var version = 7
+    // Nothing can be reached while this is on.
+    var down = false
+    // Ranges that start at or past this byte cannot be reached.
+    var cut: Int?
+    // The most bytes one answer holds.
+    var limit = 8
+
+    private static let missing = Answer(status: 404, json: #"{"ok":false,"error":{"code":"not_found","message":"Not found."}}"#)
+
+    func answer(_ call: StubTransport.Call) -> Answer? {
+        if down { return nil }
+        let play = "/api/v1/my-imports/play/"
+        let media = "/api/v1/shared-media/"
+        if call.path == "/api/v1/shared-library" {
+            return list.map { Answer(json: $0) } ?? Self.missing
+        }
+        if call.path.hasPrefix(play) {
+            let key = String(call.path.dropFirst(play.count))
+            guard files[key] != nil else { return Self.missing }
+            return Answer(json: #"{"ok":true,"playbackPath":"\#(media)\#(key)?v=\#(version)","mimeType":"video/mp4"}"#)
+        }
+        guard call.path.hasPrefix(media) else { return Self.missing }
+        let key = String(call.path.dropFirst(media.count))
+        guard let body = files[key], call.query == "v=\(version)" else { return Self.missing }
+        let bytes = Array(body.utf8)
+        let refused = Answer(status: 416, json: "", headers: ["Content-Range": "bytes */\(bytes.count)"])
+        guard let asked = call.header("Range"), asked.hasPrefix("bytes=") else { return refused }
+        let ends: [Int] = asked.dropFirst(6).split(separator: "-").compactMap { Int($0) }
+        guard ends.count == 2, ends[0] <= ends[1], ends[0] < bytes.count else { return refused }
+        if let cut, ends[0] >= cut { return nil }
+        let last = min(ends[1], ends[0] + limit - 1, bytes.count - 1)
+        let piece = String(decoding: bytes[ends[0]...last], as: UTF8.self)
+        return Answer(status: 206, json: piece, headers: [
+            "Content-Type": "video/mp4", "Content-Range": "bytes \(ends[0])-\(last)/\(bytes.count)"
+        ])
     }
 }
 
@@ -1983,4 +2032,661 @@ final class FilmDeckTests: XCTestCase {
         XCTAssertEqual(catalog.distinct([Film(imdb: left, title: "Listed", kind: "movie")]).count, 1)
         XCTAssertEqual(catalog.unique([Film(imdb: left, title: "Listed", kind: "movie")]).count, 0)
     }
+
+    // MARK: Continue Watching
+
+    @MainActor
+    func testLeavingContinueWatchingTakesEveryEpisodeAndNothingElse() async throws {
+        let (store, suite) = try storage()
+        defer { store.removePersistentDomain(forName: suite) }
+        let offline = StubTransport { _ in nil }
+        let library = Library(defaults: store, api: API(transport: offline, jar: MemoryJar()))
+        let early = Selection(series, season: 2, episode: 3)
+        let late = Selection(series, season: 2, episode: 4)
+        await library.record(early, elapsed: 600, duration: 2820)
+        await library.record(late, elapsed: 300, duration: 2820)
+        await library.record(Selection(inception), elapsed: 1200, duration: 6000)
+        await library.toggle(early)
+        XCTAssertEqual(library.watching(series).count, 2)
+        let before = library.data.continueWatching.map(\.id)
+
+        let gone = await library.stopWatching(series)
+        XCTAssertTrue(gone)
+        XCTAssertTrue(library.watching(series).isEmpty)
+        XCTAssertEqual(library.data.continueWatching.map(\.imdb), [inception.id])
+        XCTAssertEqual(library.data.history.count, 3, "History is left alone.")
+        XCTAssertTrue(library.saved(series), "The saved list is left alone.")
+        XCTAssertNil(library.position(early))
+        XCTAssertEqual(library.position(Selection(inception)), 1200)
+        XCTAssertEqual(library.undo?.label, "Removed Breaking Bad")
+        XCTAssertEqual(library.undo?.records.count, 2)
+
+        // It is still gone after the app starts again.
+        let restored = Library(defaults: store, api: API(transport: offline, jar: MemoryJar()))
+        XCTAssertTrue(restored.watching(series).isEmpty)
+        XCTAssertEqual(restored.data.history.count, 3)
+        XCTAssertTrue(restored.saved(series))
+
+        // Undo puts both episodes back where they were.
+        await library.undoRemoval()
+        XCTAssertEqual(library.data.continueWatching.map(\.id), before)
+        XCTAssertNil(library.undo)
+
+        // Watching it again brings it back.
+        await library.stopWatching(series)
+        await library.record(early, elapsed: 700, duration: 2820)
+        XCTAssertEqual(library.watching(series).map(\.id), [early.id])
+        XCTAssertEqual(library.position(early), 700)
+
+        // A title that is not there is already done, and nothing is offered to undo.
+        await library.stopWatching(inception)
+        let nothing = await library.stopWatching(dune)
+        XCTAssertTrue(nothing)
+        XCTAssertEqual(library.undo?.label, "Removed Inception")
+        XCTAssertTrue(offline.log.isEmpty, "A guest library never leaves the phone.")
+    }
+
+    @MainActor
+    func testLeavingContinueWatchingSendsExactKeysAndFollowsOtherDevices() async throws {
+        func progress(_ item: Selection, _ amount: Double) -> Record {
+            var entry = Record(item)
+            entry.progress = amount
+            return entry
+        }
+        func keys(_ call: StubTransport.Call) -> [String] {
+            (call.json["changes"] as? [[String: Any]] ?? []).compactMap { $0["key"] as? String }
+        }
+        let first = progress(Selection(series, season: 2, episode: 3), 0.4)
+        let second = progress(Selection(series, season: 2, episode: 4), 0.1)
+        let movie = progress(Selection(inception), 0.35)
+        let other = progress(Selection(dune), 0.5)
+        let last = progress(Selection(batman), 0.2)
+        let service = FakeService()
+        service.library.continueWatching = [first, movie, other, last]
+        service.library.history = [first, movie]
+        service.library.watchLater = [Record(Selection(series))]
+        let (library, _, stub) = account(service)
+        try await library.signIn(username: "mara", password: "pass1234")
+        XCTAssertEqual(library.watching(series).count, 1)
+
+        // Another device moved on to the next episode before this phone heard of it.
+        service.library.continueWatching.insert(second, at: 0)
+        service.revision = 4
+        let gone = await library.stopWatching(series)
+        XCTAssertTrue(gone)
+        var patches = stub.sent("PATCH", "/api/v1/library")
+        XCTAssertEqual(patches.map { $0.header("If-Match") }, ["\"3\"", "\"4\""])
+        XCTAssertEqual(keys(patches[0]), ["tt0903747|tv|S2E3"])
+        XCTAssertEqual(Set(keys(patches[1])), ["tt0903747|tv|S2E3", "tt0903747|tv|S2E4"])
+        for patch in patches {
+            for change in patch.json["changes"] as? [[String: Any]] ?? [] {
+                XCTAssertEqual(change["collection"] as? String, "continueWatching")
+                XCTAssertTrue(change["entry"] is NSNull, "A removal is an explicit null.")
+            }
+        }
+        XCTAssertFalse(service.library.continueWatching.contains { $0.imdb == series.id })
+        XCTAssertEqual(service.library.continueWatching.count, 3)
+        XCTAssertEqual(service.library.history.count, 2)
+        XCTAssertEqual(service.library.watchLater.map(\.imdb), [series.id])
+        XCTAssertTrue(library.watching(series).isEmpty)
+        XCTAssertEqual(library.undo?.label, "Removed Breaking Bad")
+        XCTAssertEqual(library.undo?.records.count, 2)
+
+        // Undo gives the service both episodes back.
+        await library.undoRemoval()
+        XCTAssertEqual(service.library.continueWatching.filter { $0.imdb == series.id }.count, 2)
+        XCTAssertEqual(library.watching(series).count, 2)
+
+        // A movie is one key.
+        await library.stopWatching(inception)
+        patches = stub.sent("PATCH", "/api/v1/library")
+        XCTAssertEqual(patches.last.map(keys), ["tt1375666|movie"])
+        XCTAssertEqual(patches.last?.header("If-Match"), "\"6\"")
+        XCTAssertEqual(library.undo?.label, "Removed Inception")
+
+        // Another device already took it out: nothing is left to send.
+        service.library.continueWatching.removeAll { $0.imdb == dune.id }
+        service.revision = 8
+        let already = await library.stopWatching(dune)
+        XCTAssertTrue(already)
+        XCTAssertTrue(library.watching(dune).isEmpty)
+        XCTAssertEqual(stub.sent("PATCH", "/api/v1/library").count, patches.count + 1)
+        XCTAssertEqual(library.undo?.label, "Removed Inception")
+
+        // A change the service refuses is put back and said.
+        service.patchStatus = 503
+        let failed = await library.stopWatching(batman)
+        XCTAssertFalse(failed)
+        XCTAssertEqual(library.watching(batman).count, 1)
+        XCTAssertEqual(library.notice?.error, true)
+        XCTAssertEqual(library.undo?.label, "Removed Inception")
+        XCTAssertNotNil(library.account)
+    }
+
+    // MARK: What Home features
+
+    private let today = Date(timeIntervalSince1970: 1_798_640_000)
+
+    private func played(_ film: Film, progress: Double? = 1, daysAgo: Double? = 0, season: Int = 1,
+                        episode: Int = 1) -> Record {
+        var entry = Record(Selection(film, season: season, episode: episode))
+        entry.ts = daysAgo.map { today.timeIntervalSince1970 * 1000 - $0 * 86_400_000 }
+        entry.progress = progress
+        return entry
+    }
+
+    private func known(_ films: [Film]) -> [String: Film] {
+        var all: [String: Film] = [:]
+        for film in films { all[film.imdb] = film }
+        return all
+    }
+
+    func testFeaturedTitlesAreTheChartUntilThereIsHistory() {
+        var chart = (1...9).map { film($0, genres: ["Action"]) }
+        chart[1] = film(2, genres: ["Action"], day: "2027-06-01")
+        let picks = Taste.picks(chart: chart, group: "movies", seeds: [], seen: [tt(3)], now: today)
+        XCTAssertEqual(picks.map(\.imdb), [1, 4, 5, 6, 7, 8].map(tt), "Seen and unreleased titles are passed over.")
+        XCTAssertTrue(Taste.picks(chart: [], group: "movies", seeds: [], now: today).isEmpty)
+        XCTAssertEqual(Taste.daily(tt(1), day: 20_800), Taste.daily(tt(1), day: 20_800))
+        XCTAssertNotEqual(Taste.daily(tt(1), day: 20_800), Taste.daily(tt(1), day: 20_801))
+    }
+
+    func testWhatWasWatchedCountsByHowMuchHowLongAgoAndHowOften() {
+        XCTAssertEqual(Taste.strength(played(film(1)), watched: true), 1)
+        XCTAssertEqual(Taste.strength(played(film(1), progress: 0.5), watched: false), 0.8, accuracy: 0.0001)
+        XCTAssertEqual(Taste.strength(played(film(1), progress: 0.1), watched: false), 0.4, accuracy: 0.0001)
+        XCTAssertEqual(Taste.strength(played(film(1), progress: 0.02), watched: false), 0.24, accuracy: 0.0001,
+                       "A title dropped in its first minutes says little.")
+        XCTAssertEqual(Taste.strength(played(film(1), progress: nil), watched: true), 1)
+        XCTAssertEqual(Taste.strength(played(film(1), progress: nil), watched: false), 0.8, accuracy: 0.0001)
+
+        let drama = ["Drama"]
+        let show = film(20, "tv", genres: drama)
+        let films = (1...6).map { film($0, genres: drama) } + [show]
+        var data = LibraryData()
+        data.history = [
+            played(films[0]), played(films[1], daysAgo: 60), played(films[2], daysAgo: 400),
+            played(films[3], daysAgo: nil)
+        ] + (1...32).map { played(show, episode: $0) }
+        data.continueWatching = [played(films[4], progress: 0.5)]
+        data.watchLater = [played(films[5], progress: nil), played(film(7), progress: nil)]
+        let seeds = Taste.seeds(data, known: known(films), groups: [tt(20): "anime"], now: today)
+        var weight: [String: Double] = [:]
+        for seed in seeds { weight[seed.imdb] = seed.weight }
+        XCTAssertEqual(weight[tt(1)] ?? 0, 1, accuracy: 0.0001)
+        XCTAssertEqual(weight[tt(2)] ?? 0, 0.5, accuracy: 0.0001, "Sixty days is half way to the floor.")
+        XCTAssertEqual(weight[tt(3)] ?? 0, 0.25, accuracy: 0.0001, "It never fades past a quarter.")
+        XCTAssertEqual(weight[tt(4)] ?? 0, 0.75, accuracy: 0.0001, "No date counts as a month ago.")
+        XCTAssertEqual(weight[tt(5)] ?? 0, 0.8, accuracy: 0.0001)
+        XCTAssertEqual(weight[tt(6)] ?? 0, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(weight[tt(20)] ?? 0, 2, accuracy: 0.0001, "Many episodes count twice at most.")
+        XCTAssertEqual(seeds.first?.imdb, tt(20))
+        XCTAssertEqual(seeds.first?.traits.group, "anime")
+        XCTAssertEqual(seeds.first?.traits.series, true)
+
+        // A title nothing is known about says nothing until its genres are looked up.
+        XCTAssertNil(weight[tt(7)])
+        XCTAssertEqual(Taste.unknown(data, known: known(films), learned: [:]).map(\.imdb), [tt(7)])
+        let taught = Taste.seeds(data, known: known(films), learned: [tt(7): ["Horror"]], now: today)
+        XCTAssertEqual(taught.first { $0.imdb == tt(7) }?.traits.genres, ["horror"])
+        XCTAssertTrue(Taste.unknown(data, known: known(films), learned: [tt(7): ["Horror"]]).isEmpty)
+        XCTAssertEqual(Taste.seen(data).count, 8)
+
+        var more = data
+        more.watchLater.removeLast()
+        XCTAssertNotEqual(Taste.signature(data), Taste.signature(more))
+    }
+
+    func testFeaturedTitlesFollowTheLibraryThatIsShowing() {
+        let scary = [film(101, genres: ["Horror", "Mystery"]), film(102, genres: ["Horror"])]
+        let funny = [film(201, genres: ["Comedy"])]
+        let chart = (1...10).map { film($0, genres: ["Western"]) }
+            + [film(11, genres: ["Horror", "Thriller"]), film(12, genres: ["Horror", "Mystery"]),
+               film(13, genres: ["Comedy"]), film(14, genres: ["Horror"], day: "2027-06-01")]
+            + scary + funny
+        var one = LibraryData()
+        one.history = scary.map { played($0, daysAgo: 2) }
+        var two = LibraryData()
+        two.watchLater = funny.map { played($0, progress: nil, daysAgo: 1) }
+        let everything = known(scary + funny)
+
+        let mine = Taste.picks(chart: chart, group: "movies", seeds: Taste.seeds(one, known: everything, now: today),
+                               seen: Taste.seen(one), now: today)
+        XCTAssertEqual(mine.count, Taste.seats)
+        XCTAssertEqual(Set(mine.prefix(2).map(\.imdb)), [tt(11), tt(12)], "What fits the history comes first.")
+        XCTAssertEqual(mine.dropFirst(2).map(\.imdb), [1, 2, 3, 4].map(tt), "The chart fills the other seats in its order.")
+        XCTAssertEqual(Set(mine.map(\.imdb)).count, mine.count)
+        XCTAssertFalse(mine.contains { $0.imdb == tt(101) || $0.imdb == tt(102) }, "Nothing already watched is featured.")
+        XCTAssertFalse(mine.contains { $0.imdb == tt(14) }, "Nothing that is not out yet is featured.")
+        let again = Taste.picks(chart: chart, group: "movies", seeds: Taste.seeds(one, known: everything, now: today),
+                                seen: Taste.seen(one), now: today)
+        XCTAssertEqual(mine, again, "The picks hold still through the day.")
+
+        // Another profile's library gives another hero from the same chart.
+        let theirs = Taste.picks(chart: chart, group: "movies", seeds: Taste.seeds(two, known: everything, now: today),
+                                 seen: Taste.seen(two), now: today)
+        XCTAssertEqual(theirs.first?.imdb, tt(13))
+        XCTAssertFalse(theirs.contains { $0.imdb == tt(201) })
+        XCTAssertEqual(theirs.dropFirst().map(\.imdb), [1, 2, 3, 4, 5].map(tt))
+    }
+
+    func testFeaturedTitlesAreSpreadAcrossTastes() {
+        let liked = [film(101, genres: ["Horror"]), film(201, genres: ["Comedy"])]
+        var data = LibraryData()
+        data.history = liked.map { played($0) }
+        let seeds = Taste.seeds(data, known: known(liked), now: today)
+        XCTAssertEqual(seeds.count, 2)
+        // Five horror titles head the chart and the one comedy is last.
+        let chart = (1...5).map { film($0, genres: ["Horror"]) } + [film(6, genres: ["Comedy"])]
+        let picks = Taste.picks(chart: chart, group: "movies", seeds: seeds, seen: Taste.seen(data), seats: 2, now: today)
+        XCTAssertEqual(picks.map(\.imdb), [tt(1), tt(6)], "The second pick is unlike the first.")
+
+        let weights = Taste.genreWeights(chart.map { Taste.traits($0, group: "movies") })
+        XCTAssertGreaterThan(weights["comedy"] ?? 0, weights["horror"] ?? 0, "A rare genre says more.")
+        let horror = Taste.traits(chart[0], group: "movies")
+        let comedy = Taste.traits(chart[5], group: "movies")
+        XCTAssertEqual(Taste.similarity(horror, comedy, weights: weights), 0, "Tab and era alone tie nothing together.")
+        XCTAssertEqual(Taste.similarity(horror, horror, weights: weights), 1.55, accuracy: 0.0001)
+        let old = Traits(genres: ["horror"], group: "tv", series: true, year: 1990)
+        XCTAssertEqual(Taste.similarity(horror, old, weights: weights), 1, accuracy: 0.0001)
+    }
+
+    // MARK: Shared Drive and downloads
+
+    private func scratchFolder() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FilmDeckTests-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        return folder
+    }
+
+    @MainActor
+    private func shelf(_ desk: DriveDesk, in folder: URL) -> (Downloads, StubTransport) {
+        let stub = StubTransport { desk.answer($0) }
+        let downloads = Downloads(folder: folder, api: API(transport: stub, jar: MemoryJar()))
+        downloads.step = 8
+        downloads.pause = .milliseconds(5)
+        downloads.space = { 64_000_000_000 }
+        return (downloads, stub)
+    }
+
+    private func ranges(_ stub: StubTransport, _ key: String) -> [StubTransport.Call] {
+        stub.log.filter { $0.path == "/api/v1/shared-media/" + key }
+    }
+
+    private let movieEntry = DriveEntry(key: "tt1375666", imdb: "tt1375666", title: "Inception", year: 2010)
+    private let episodeEntry = DriveEntry(key: "tt0903747:2:3", imdb: "tt0903747", season: 2, episode: 3,
+                                          title: "Breaking Bad", year: 2008)
+    private let reel = String(repeating: "FilmDeck offline copy. ", count: 9)
+
+    @MainActor
+    func testSharedDriveListIsTheSameForEveryone() async throws {
+        let desk = DriveDesk()
+        desk.list = #"""
+        {"ok":true,"items":[
+         {"imdb":"tt1375666","kind":"movie","title":"Inception","year":2010,"mimeType":"video/mp4","size":1991346871,"playbackPath":"/api/v1/shared-media/tt1375666?v=7"},
+         {"imdb":"tt0903747:2:3","kind":"tv","season":2,"episode":3,"title":"Breaking Bad","year":2008,"mimeType":"video/mp4; codecs=avc1","size":12345,"playbackPath":"/api/v1/shared-media/tt0903747:2:3?v=7"},
+         {"imdb":"tt1375666","kind":"movie","title":"Inception again","mimeType":"video/mp4","size":5},
+         {"imdb":"tt0816692","kind":"movie","title":"Interstellar","mimeType":"video/x-matroska","size":5},
+         {"imdb":"tt1160419:0:1","kind":"tv","title":"A special","mimeType":"video/mp4"},
+         {"imdb":"not-a-key","title":"Broken","mimeType":"video/mp4"},
+         7
+        ]}
+        """#
+        let (downloads, stub) = shelf(desk, in: try scratchFolder())
+        XCTAssertEqual(downloads.listing, .unknown)
+        await downloads.fetchShared()
+        XCTAssertEqual(downloads.listing, .ready)
+        XCTAssertEqual(downloads.shared.map(\.key), ["tt1375666", "tt0903747:2:3"])
+        XCTAssertEqual(downloads.rejected, 5, "Entries that cannot be read are counted, never dropped quietly.")
+        XCTAssertEqual(downloads.shared.first?.size, 1_991_346_871)
+        XCTAssertEqual(downloads.listed("tt0903747:2:3")?.season, 2)
+        XCTAssertNil(downloads.listed("tt0816692"))
+        let asked = try XCTUnwrap(stub.log.first)
+        XCTAssertEqual(asked.method, "GET")
+        XCTAssertEqual(asked.path, "/api/v1/shared-library")
+        XCTAssertEqual(asked.header("X-FilmDeck-Client"), "web-v1")
+        XCTAssertNil(asked.header("X-FilmDeck-Account"), "The shared Drive does not depend on who is signed in.")
+        XCTAssertNil(asked.header("Cookie"))
+
+        let rows = downloads.library(imports: [])
+        XCTAssertEqual(rows.map(\.key), ["tt1375666", "tt0903747:2:3"])
+        XCTAssertEqual(rows.map(\.inDrive), [true, true])
+        let episode = rows[1].selection(known: series)
+        XCTAssertEqual(episode.id, "tt0903747|tv|S2E3")
+        XCTAssertEqual(episode.importKey, "tt0903747:2:3")
+        XCTAssertEqual(rows[0].selection(known: nil).id, "tt1375666|movie")
+
+        // A service that cannot be reached keeps the last list, and says so.
+        desk.down = true
+        await downloads.fetchShared()
+        XCTAssertEqual(downloads.listing, .failed)
+        XCTAssertEqual(downloads.shared.count, 2)
+
+        // A service from before the shared list: this phone's ready requests stand in.
+        desk.down = false
+        desk.list = nil
+        await downloads.fetchShared()
+        XCTAssertEqual(downloads.listing, .legacy)
+        XCTAssertTrue(downloads.shared.isEmpty)
+        let requests = try JSONDecoder().decode([DriveItem].self, from: Data(#"""
+        [{"imdb":"tt1160419","kind":"movie","mediaKey":"tt1160419","title":"Dune","year":2021,"status":"ready"},
+         {"imdb":"tt1877830","kind":"movie","mediaKey":"tt1877830","title":"The Batman","status":"queued"}]
+        """#.utf8))
+        let stood = downloads.library(imports: requests)
+        XCTAssertEqual(stood.map(\.key), ["tt1160419"])
+        XCTAssertEqual(stood.first?.title, "Dune")
+        XCTAssertTrue(stub.log.allSatisfy { $0.method == "GET" })
+    }
+
+    @MainActor
+    func testDownloadCopiesTheFileInShortRangesAndNeedsNoNetworkAfter() async throws {
+        let desk = DriveDesk()
+        desk.files = ["tt1375666": reel, "tt0903747:2:3": "An episode."]
+        let folder = try scratchFolder()
+        let (downloads, stub) = shelf(desk, in: folder)
+        var said: [Notice] = []
+        downloads.announce = { said.append($0) }
+        XCTAssertNil(downloads.file(for: Selection(inception)))
+        downloads.start(movieEntry)
+        downloads.start(episodeEntry)
+        downloads.start(movieEntry)
+        XCTAssertEqual(downloads.entries.map(\.key), ["tt1375666", "tt0903747:2:3"])
+        XCTAssertEqual(downloads.entry("tt0903747:2:3")?.label, "Waiting to download")
+        await downloads.settle()
+
+        let size = Int64(reel.utf8.count)
+        let kept = try XCTUnwrap(downloads.entry("tt1375666"))
+        XCTAssertEqual(kept.stage, .done)
+        XCTAssertEqual(kept.size, size)
+        XCTAssertEqual(kept.loaded, size)
+        XCTAssertNil(kept.fraction)
+        XCTAssertEqual(kept.label, "Downloaded \u{00B7} " + Bytes.text(size))
+        let file = try XCTUnwrap(downloads.file(for: Selection(inception)))
+        XCTAssertEqual(file.lastPathComponent, "tt1375666.mp4")
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), reel)
+        let asked = ranges(stub, "tt1375666")
+        XCTAssertEqual(asked.count, 26, "Every request is one short range.")
+        XCTAssertEqual(asked.first?.header("Range"), "bytes=0-7")
+        XCTAssertEqual(asked.last?.header("Range"), "bytes=200-206")
+        XCTAssertTrue(asked.allSatisfy { $0.method == "GET" && $0.query == "v=7" && $0.header("Cookie") == nil })
+        XCTAssertEqual(stub.sent("GET", "/api/v1/my-imports/play/tt1375666").count, 1)
+
+        // The exact episode, and only that one.
+        let episode = try XCTUnwrap(downloads.file(for: Selection(series, season: 2, episode: 3)))
+        XCTAssertEqual(episode.lastPathComponent, "tt0903747_2_3.mp4")
+        XCTAssertEqual(try String(contentsOf: episode, encoding: .utf8), "An episode.")
+        XCTAssertNil(downloads.file(for: Selection(series, season: 2, episode: 4)))
+        XCTAssertEqual(said, [Notice(text: "Downloaded Inception."), Notice(text: "Downloaded Breaking Bad \u{00B7} S2 E3.")])
+        XCTAssertTrue(stub.log.allSatisfy { $0.method == "GET" }, "Downloading changes nothing on the service.")
+
+        // The address is used and forgotten. Only a mark of it is kept.
+        let list = try String(contentsOf: folder.appendingPathComponent("downloads.json"), encoding: .utf8)
+        XCTAssertFalse(list.contains("shared-media"))
+        XCTAssertFalse(list.contains("http"))
+        XCTAssertFalse(list.contains("v=7"))
+        let address = try XCTUnwrap(URL(string: Site.base + "/api/v1/shared-media/tt1375666?v=7"))
+        XCTAssertEqual(kept.mark, Downloads.mark(address))
+        XCTAssertEqual(kept.mark?.count, 64)
+
+        // The app starts again with no network at all.
+        let dead = StubTransport { _ in nil }
+        let later = Downloads(folder: folder, api: API(transport: dead, jar: MemoryJar()))
+        XCTAssertEqual(later.entries.map(\.stage), [.done, .done])
+        XCTAssertEqual(later.file(for: Selection(inception)), file)
+        later.wake()
+        await later.settle()
+        XCTAssertTrue(dead.log.isEmpty, "A finished download asks the service for nothing.")
+        await later.fetchShared()
+        XCTAssertEqual(later.listing, .failed)
+        let rows = later.library(imports: [])
+        XCTAssertEqual(rows.map(\.key), ["tt1375666", "tt0903747:2:3"])
+        XCTAssertEqual(rows.map(\.inDrive), [false, false])
+        XCTAssertEqual(rows[1].selection(known: nil).heading, "Breaking Bad \u{00B7} S2 E3")
+
+        // A download whose file is gone is forgotten.
+        try FileManager.default.removeItem(at: file)
+        let after = Downloads(folder: folder, api: API(transport: dead, jar: MemoryJar()))
+        XCTAssertEqual(after.entries.map(\.key), ["tt0903747:2:3"])
+    }
+
+    @MainActor
+    func testDroppedDownloadKeepsWhatItHasAndGoesOn() async throws {
+        let desk = DriveDesk()
+        desk.files = ["tt1375666": reel]
+        desk.cut = 24
+        let folder = try scratchFolder()
+        let (downloads, stub) = shelf(desk, in: folder)
+        var said: [Notice] = []
+        downloads.announce = { said.append($0) }
+        downloads.start(movieEntry)
+        await downloads.settle()
+        var kept = try XCTUnwrap(downloads.entry("tt1375666"))
+        XCTAssertEqual(kept.stage, .stopped)
+        XCTAssertEqual(kept.problem, "offline")
+        XCTAssertEqual(kept.loaded, 24)
+        XCTAssertEqual(kept.label, "Download paused. Check your connection.")
+        XCTAssertEqual(kept.fraction ?? 0, 24 / Double(reel.utf8.count), accuracy: 0.0001)
+        XCTAssertNil(downloads.file(for: Selection(inception)), "A part of a file is never played.")
+        XCTAssertEqual(ranges(stub, "tt1375666").filter { $0.header("Range") == "bytes=24-31" }.count, 3,
+                       "A dropped range is asked for again a few times, then the download waits.")
+        XCTAssertEqual(said, [Notice(text: "The download of Inception paused. Check your connection.", error: true)])
+
+        // Coming back to the app goes on by itself, and a second drop stays quiet.
+        desk.cut = 48
+        var before = ranges(stub, "tt1375666").count
+        downloads.wake()
+        await downloads.settle()
+        kept = try XCTUnwrap(downloads.entry("tt1375666"))
+        XCTAssertEqual(kept.stage, .stopped)
+        XCTAssertEqual(kept.loaded, 48)
+        XCTAssertEqual(ranges(stub, "tt1375666")[before].header("Range"), "bytes=24-31", "Nothing is fetched twice.")
+        XCTAssertEqual(said.count, 1)
+
+        // A new launch reads the same state from the phone.
+        let again = Downloads(folder: folder, api: API(transport: stub, jar: MemoryJar()))
+        XCTAssertEqual(again.entry("tt1375666")?.loaded, 48)
+        XCTAssertEqual(again.entry("tt1375666")?.stage, .stopped)
+
+        desk.cut = nil
+        before = ranges(stub, "tt1375666").count
+        downloads.retry("tt1375666")
+        await downloads.settle()
+        XCTAssertEqual(downloads.entry("tt1375666")?.stage, .done)
+        XCTAssertEqual(ranges(stub, "tt1375666")[before].header("Range"), "bytes=48-55")
+        let file = try XCTUnwrap(downloads.file(for: Selection(inception)))
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), reel)
+        XCTAssertEqual(said.last, Notice(text: "Downloaded Inception."))
+    }
+
+    @MainActor
+    func testReplacedOrMissingDriveCopyIsNeverMixedWithTheOldOne() async throws {
+        let desk = DriveDesk()
+        desk.files = ["tt1375666": reel, "tt0903747:2:3": reel]
+        desk.cut = 24
+        let (downloads, stub) = shelf(desk, in: try scratchFolder())
+        var said: [Notice] = []
+        downloads.announce = { said.append($0) }
+        downloads.start(movieEntry)
+        downloads.start(episodeEntry)
+        await downloads.settle()
+        XCTAssertEqual(downloads.entries.map(\.loaded), [24, 24])
+
+        // The Drive now holds a new copy at a new address: start from its first byte.
+        let fresh = String(repeating: "A newer copy of the film. ", count: 5)
+        desk.files["tt1375666"] = fresh
+        desk.files["tt0903747:2:3"] = nil
+        desk.version = 8
+        desk.cut = nil
+        var before = ranges(stub, "tt1375666").count
+        downloads.retry("tt1375666")
+        await downloads.settle()
+        XCTAssertEqual(ranges(stub, "tt1375666")[before].header("Range"), "bytes=0-7")
+        XCTAssertEqual(ranges(stub, "tt1375666")[before].query, "v=8")
+        var file = try XCTUnwrap(downloads.file(for: Selection(inception)))
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), fresh)
+        XCTAssertEqual(downloads.entry("tt1375666")?.size, Int64(fresh.utf8.count))
+
+        // The episode is no longer there at all.
+        downloads.retry("tt0903747:2:3")
+        await downloads.settle()
+        let lost = try XCTUnwrap(downloads.entry("tt0903747:2:3"))
+        XCTAssertEqual(lost.stage, .stopped)
+        XCTAssertEqual(lost.label, "No longer in Drive")
+        XCTAssertEqual(said.last, Notice(text: "Breaking Bad \u{00B7} S2 E3 is no longer in Drive.", error: true))
+        XCTAssertNil(downloads.file(for: Selection(series, season: 2, episode: 3)))
+
+        // The same address with a file of another length is also a new copy.
+        await downloads.remove("tt1375666")
+        desk.cut = 24
+        downloads.start(movieEntry)
+        await downloads.settle()
+        XCTAssertEqual(downloads.entry("tt1375666")?.loaded, 24)
+        desk.files["tt1375666"] = reel
+        desk.cut = nil
+        before = ranges(stub, "tt1375666").count
+        downloads.retry("tt1375666")
+        await downloads.settle()
+        let after = ranges(stub, "tt1375666")[before...].compactMap { $0.header("Range") }
+        XCTAssertEqual(Array(after.prefix(2)), ["bytes=24-31", "bytes=0-7"])
+        file = try XCTUnwrap(downloads.file(for: Selection(inception)))
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), reel)
+        XCTAssertTrue(stub.log.allSatisfy { $0.method == "GET" })
+    }
+
+    @MainActor
+    func testDownloadNeedsRoomAndRemovingTouchesOnlyThisPhone() async throws {
+        let desk = DriveDesk()
+        desk.files = ["tt1375666": reel]
+        let folder = try scratchFolder()
+        let (downloads, stub) = shelf(desk, in: folder)
+        var said: [Notice] = []
+        downloads.announce = { said.append($0) }
+        downloads.space = { 1_000 }
+        downloads.start(movieEntry)
+        await downloads.settle()
+        var kept = try XCTUnwrap(downloads.entry("tt1375666"))
+        XCTAssertEqual(kept.stage, .stopped)
+        XCTAssertEqual(kept.problem, "space")
+        XCTAssertEqual(kept.loaded, 0)
+        XCTAssertEqual(kept.label, "Not enough space on this iPhone")
+        XCTAssertEqual(said, [Notice(text: "Not enough space on this iPhone to download Inception.", error: true)])
+        XCTAssertEqual(ranges(stub, "tt1375666").count, 1, "The size is learned from the first range and no more is fetched.")
+        await downloads.measure()
+        XCTAssertEqual(downloads.usage.downloads, 0)
+        // Being out of room is not a lost connection: it waits to be asked.
+        downloads.wake()
+        await downloads.settle()
+        XCTAssertEqual(ranges(stub, "tt1375666").count, 1)
+
+        let room = Int64(reel.utf8.count) + Downloads.reserve
+        downloads.space = { room }
+        downloads.retry("tt1375666")
+        await downloads.settle()
+        kept = try XCTUnwrap(downloads.entry("tt1375666"))
+        XCTAssertEqual(kept.stage, .done)
+        let file = try XCTUnwrap(downloads.file(for: Selection(inception)))
+        XCTAssertEqual(downloads.usage.downloads, Int64(reel.utf8.count))
+
+        await downloads.remove("tt1375666")
+        XCTAssertTrue(downloads.entries.isEmpty)
+        XCTAssertNil(downloads.file(for: Selection(inception)))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertEqual(downloads.usage.downloads, 0)
+        XCTAssertEqual(said.last, Notice(text: "Removed Inception from this iPhone."))
+        XCTAssertTrue(stub.log.allSatisfy { $0.method == "GET" }, "Removing a download never touches the Drive.")
+        XCTAssertTrue(Downloads(folder: folder, api: API(transport: stub, jar: MemoryJar())).entries.isEmpty)
+
+        // A run that keeps nothing says so instead of pretending.
+        let nowhere = Downloads(folder: nil, api: API(transport: stub, jar: MemoryJar()))
+        var refusal: Notice?
+        nowhere.announce = { refusal = $0 }
+        nowhere.start(movieEntry)
+        XCTAssertEqual(refusal?.error, true)
+        XCTAssertTrue(nowhere.entries.isEmpty)
+    }
+
+    @MainActor
+    func testStorageCountsWhatIsKeptAndClearsOnlyTheCache() async throws {
+        let desk = DriveDesk()
+        desk.files = ["tt1375666": reel, "tt0903747:2:3": "An episode."]
+        let folder = try scratchFolder()
+        let cache = try scratchFolder()
+        let temporary = try scratchFolder()
+        try Data(repeating: 1, count: 1_000).write(to: cache.appendingPathComponent("pictures"))
+        try Data(repeating: 2, count: 500).write(to: temporary.appendingPathComponent("leftover"))
+        let (downloads, _) = shelf(desk, in: folder)
+        downloads.kept = [cache]
+        downloads.scratch = [temporary]
+        var said: [Notice] = []
+        downloads.announce = { said.append($0) }
+        downloads.start(movieEntry)
+        downloads.start(episodeEntry)
+        await downloads.settle()
+        await downloads.measure()
+        let held = Int64(reel.utf8.count + "An episode.".utf8.count)
+        XCTAssertEqual(downloads.usage, StorageUse(downloads: held, cache: 1_500, free: 64_000_000_000))
+
+        var cleared = 0
+        await downloads.clearCache(web: { cleared += 1 })
+        XCTAssertEqual(cleared, 1)
+        XCTAssertFalse(downloads.clearing)
+        XCTAssertEqual(downloads.usage, StorageUse(downloads: held, cache: 1_000, free: 64_000_000_000))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: temporary.appendingPathComponent("leftover").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: temporary.path))
+        XCTAssertNotNil(downloads.file(for: Selection(inception)), "Clearing the cache keeps every download.")
+        XCTAssertEqual(downloads.entries.map(\.stage), [.done, .done])
+        XCTAssertEqual(said.last, Notice(text: "Cache cleared."))
+
+        await downloads.removeAll()
+        XCTAssertTrue(downloads.entries.isEmpty)
+        XCTAssertEqual(downloads.usage.downloads, 0)
+        XCTAssertEqual(downloads.usage.cache, 1_000)
+        XCTAssertEqual(said.last, Notice(text: "Removed all downloads from this iPhone."))
+        XCTAssertTrue(Bytes.text(1_991_346_871).contains("GB"))
+        XCTAssertEqual(DriveKey.file("tt0903747:2:3"), "tt0903747_2_3")
+        XCTAssertNil(DriveKey.parts("tt0903747:0:1"))
+        XCTAssertNil(DriveKey.parts("../tt0903747"))
+    }
+
+    #if DEBUG
+    // The test film is made on the spot, then played from a file with nothing to reach.
+    @MainActor
+    func testDownloadedCopyPlaysFromThisPhoneWithNoNetwork() async throws {
+        let clip = FixtureMedia.clip()
+        XCTAssertGreaterThan(clip.count, 2_000)
+        let file = try scratchFolder().appendingPathComponent("tt1375666.mp4")
+        try clip.write(to: file)
+        let asset = AVURLAsset(url: file)
+        let length = try await asset.load(.duration).seconds
+        XCTAssertGreaterThan(length, 5)
+        let playable = try await asset.load(.isPlayable)
+        XCTAssertTrue(playable)
+
+        let dead = StubTransport { _ in nil }
+        let library = Library(defaults: nil, api: API(transport: dead, jar: MemoryJar()))
+        let model = PlayerModel(item: Selection(inception), library: library,
+                                store: WKWebsiteDataStore.nonPersistent(), simulated: true, local: file)
+        await model.start()
+        XCTAssertTrue(model.onDevice)
+        XCTAssertTrue(model.status.hasPrefix("device "), model.status)
+        let ready = await until(20) { model.duration > 5 }
+        XCTAssertTrue(ready, model.status)
+        XCTAssertTrue(model.status.hasPrefix("device "), model.status)
+        let subject = model.reportSubject
+        XCTAssertEqual(subject.context?.contains("copy=device"), true)
+        XCTAssertEqual(subject.context?.contains(file.lastPathComponent), false)
+        model.close()
+        XCTAssertTrue(dead.log.isEmpty, "A download plays without asking the service for anything.")
+
+        // With no download the same title goes to the service as before.
+        let usual = PlayerModel(item: Selection(inception), library: library,
+                                store: WKWebsiteDataStore.nonPersistent(), simulated: true)
+        await usual.start()
+        XCTAssertFalse(usual.onDevice)
+        XCTAssertEqual(usual.status, "simulated playing")
+        usual.close()
+    }
+    #endif
 }

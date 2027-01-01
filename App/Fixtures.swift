@@ -1,7 +1,41 @@
 #if DEBUG
+import AVFoundation
 import Foundation
 
 // Test data for --ui-test runs. Nothing here is compiled into a release build.
+
+// A small real MP4 for the shared Drive in test runs: ten seconds of a quiet
+// tone, made when it is first asked for, so no media is stored in the project.
+enum FixtureMedia {
+    static func clip() -> Data {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fixture-" + UUID().uuidString + ".m4a")
+        defer { try? FileManager.default.removeItem(at: url) }
+        do {
+            try write(to: url)
+            return try Data(contentsOf: url)
+        } catch {
+            return Data()
+        }
+    }
+
+    // The file is finished when the writer goes away, at the end of this call.
+    private static func write(to url: URL) throws {
+        let rate = 44_100.0
+        let settings: [String: Any] = [
+            AVFormatIDKey: Int(kAudioFormatMPEG4AAC), AVSampleRateKey: rate, AVNumberOfChannelsKey: 1
+        ]
+        let file = try AVAudioFile(forWriting: url, settings: settings)
+        let frames = AVAudioFrameCount(rate * 10)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frames),
+              let channel = buffer.floatChannelData?[0] else { throw CocoaError(.fileWriteUnknown) }
+        buffer.frameLength = frames
+        for index in 0..<Int(frames) {
+            channel[index] = Float(sin(2 * Double.pi * 440 * Double(index) / rate)) * 0.05
+        }
+        try file.write(from: buffer)
+    }
+}
 enum Fixtures {
     static func film(_ id: String, in catalog: Catalog) -> Film? {
         for row in catalog.rows {
@@ -98,6 +132,19 @@ final class FixtureTransport: Transport, @unchecked Sendable {
     private let offline: Bool
     private let accountsDown: Bool
     private let driveDown: Bool
+    // The shared Drive holds titles, whoever is asking.
+    private let driveShared: Bool
+    // A service from before the shared list.
+    private let driveOld: Bool
+    // Drive media answers slowly, so a download can be seen and stopped.
+    private let driveSlow: Bool
+    private lazy var clip = FixtureMedia.clip()
+    // Test media answers ranges far smaller than the service's, so even a
+    // small file takes several requests.
+    private static let mediaStep = 8_192
+    private static let sharedTitles: [(key: String, title: String, year: Int)] = [
+        ("tt1375666", "Inception", 2010), ("tt0903747:2:3", "Breaking Bad", 2008), ("tt0816692", "Interstellar", 2014)
+    ]
     private let expireSession: Bool
     private let reportDown: Bool
     // The service says its charts are old.
@@ -122,6 +169,9 @@ final class FixtureTransport: Transport, @unchecked Sendable {
         offline = arguments.contains("--offline")
         accountsDown = arguments.contains("--accounts-down")
         driveDown = arguments.contains("--drive-down")
+        driveShared = arguments.contains("--drive-shared")
+        driveOld = arguments.contains("--drive-old")
+        driveSlow = arguments.contains("--drive-slow")
         expireSession = arguments.contains("--expire-session")
         reportDown = arguments.contains("--report-down")
         feedsStale = arguments.contains("--feeds-stale")
@@ -155,7 +205,57 @@ final class FixtureTransport: Transport, @unchecked Sendable {
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         if offline { throw URLError(.notConnectedToInternet) }
         try? await Task.sleep(for: .milliseconds(150))
+        if driveSlow, request.url?.path.hasPrefix("/api/v1/shared-media/") == true {
+            try await Task.sleep(for: .milliseconds(2_000))
+        }
         return try lock.withLock { try answer(request) }
+    }
+
+    // What the shared Drive lists. Every title is the same small file.
+    private func sharedItems() -> [[String: Any]] {
+        guard driveShared, !clip.isEmpty else { return [] }
+        return Self.sharedTitles.map { entry in
+            var out: [String: Any] = [
+                "imdb": entry.key, "kind": "movie", "title": entry.title, "year": entry.year,
+                "mimeType": "video/mp4", "size": clip.count, "playbackPath": "/api/v1/shared-media/\(entry.key)?v=7"
+            ]
+            let parts = entry.key.split(separator: ":").compactMap { Int($0) }
+            if parts.count == 2 {
+                out["kind"] = "tv"
+                out["season"] = parts[0]
+                out["episode"] = parts[1]
+            }
+            return out
+        }
+    }
+
+    // Drive media the way the service answers it: a length for HEAD, bounded
+    // ranges for GET, and nothing for a request with no range.
+    private func media(_ request: URLRequest, _ url: URL) throws -> (Data, HTTPURLResponse) {
+        func respond(_ status: Int, _ data: Data, _ headers: [String: String]) throws -> (Data, HTTPURLResponse) {
+            guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
+                                                 headerFields: headers) else { throw URLError(.badServerResponse) }
+            return (data, response)
+        }
+        let file = clip
+        let size = file.count
+        guard url.query == "v=7", size > 0 else { return try respond(404, Data(), [:]) }
+        var headers = ["Content-Type": "video/mp4", "Accept-Ranges": "bytes"]
+        if request.httpMethod == "HEAD" {
+            headers["Content-Length"] = String(size)
+            return try respond(200, Data(), headers)
+        }
+        let wanted = request.value(forHTTPHeaderField: "Range") ?? ""
+        let numbers: [Int] = wanted.range(of: #"^bytes=\d+-\d+\z"#, options: .regularExpression) == nil
+            ? [] : wanted.dropFirst(6).split(separator: "-").compactMap { Int($0) }
+        guard numbers.count == 2, numbers[0] <= numbers[1], numbers[0] < size else {
+            return try respond(416, Data(), ["Content-Range": "bytes */\(size)", "Accept-Ranges": "bytes"])
+        }
+        let last = min(numbers[1], numbers[0] + Self.mediaStep - 1, size - 1)
+        let piece = file.subdata(in: numbers[0]..<(last + 1))
+        headers["Content-Range"] = "bytes \(numbers[0])-\(last)/\(size)"
+        headers["Content-Length"] = String(piece.count)
+        return try respond(206, piece, headers)
     }
 
     private func plain<T: Encodable>(_ value: T) -> Any {
@@ -397,6 +497,12 @@ final class FixtureTransport: Transport, @unchecked Sendable {
             }
             revision += 1
             return try reply(200, ["ok": true, "revision": revision, "library": plain(library)])
+        case ("GET", "/api/v1/shared-library"):
+            if driveDown {
+                return try fail(503, "library_unavailable", "The shared Drive library is temporarily unavailable.")
+            }
+            if driveOld { return try fail(404, "not_found", "This endpoint does not exist.") }
+            return try reply(200, ["ok": true, "items": sharedItems()])
         case ("GET", "/api/v1/my-imports"):
             if driveDown { return try fail(503, "service_unavailable", "Drive is unavailable right now.") }
             return try reply(200, ["ok": true, "imports": imports.map(listing)])
@@ -453,6 +559,16 @@ final class FixtureTransport: Transport, @unchecked Sendable {
             break
         }
 
+        if path.hasPrefix("/api/v1/my-imports/play/") {
+            let key = String(path.dropFirst("/api/v1/my-imports/play/".count))
+            let listed = driveShared && Self.sharedTitles.contains { $0.key == key }
+            let requested = imports.contains { $0.mediaKey == key && $0.ready }
+            guard !driveDown, listed || requested else {
+                return try fail(404, "not_found", "There is no saved Drive copy for this title.")
+            }
+            return try reply(200, ["ok": true, "playbackPath": "/api/v1/shared-media/\(key)?v=7", "mimeType": "video/mp4"])
+        }
+        if path.hasPrefix("/api/v1/shared-media/") { return try media(request, url) }
         if path.hasPrefix("/api/v1/import-queue/") {
             let key = String(path.dropFirst("/api/v1/import-queue/".count))
             let imdb = String(key.split(separator: ":").first ?? "")

@@ -160,7 +160,8 @@ struct PlayerView: View {
         }
         .task {
             guard model == nil else { return }
-            let fresh = PlayerModel(item: item, library: deck.library, store: deck.store, simulated: deck.mode == .fixture)
+            let fresh = PlayerModel(item: item, library: deck.library, store: deck.store,
+                                    simulated: deck.mode == .fixture, local: deck.downloads.file(for: item))
             #if DEBUG
             if deck.mode == .fixture {
                 let arguments = ProcessInfo.processInfo.arguments

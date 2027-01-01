@@ -175,6 +175,15 @@ struct LibraryChange: Encodable, Equatable {
     }
 }
 
+// Works out a change from the library as it stands when the change is sent.
+typealias Plan = @MainActor (LibraryData) -> [LibraryChange]
+
+// What a planned removal took, with each record's place, for Undo.
+@MainActor
+final class Taken {
+    var records: [(Int, Record)] = []
+}
+
 struct Account: Decodable, Equatable {
     let id: String
     let username: String
@@ -192,8 +201,9 @@ struct Undo: Equatable {
     static func == (a: Undo, b: Undo) -> Bool {
         a.stack == b.stack && a.records.map(\.1) == b.records.map(\.1)
     }
+    // Several episodes of one show are still one title.
     var label: String {
-        records.count == 1 ? "Removed \(records[0].1.title)" : "Removed \(records.count) titles"
+        Set(records.map(\.1.imdb)).count == 1 ? "Removed \(records[0].1.title)" : "Removed \(records.count) titles"
     }
 }
 
@@ -391,6 +401,9 @@ final class Library {
         data.continueWatching.first { $0.id == item.id }?.resumeSeconds
     }
 
+    // Every record a title has in Continue Watching: a movie's one, or each episode in progress.
+    func watching(_ film: Film) -> [Record] { data.continueWatching.filter { $0.imdb == film.id } }
+
     var guestData: LibraryData { guest }
 
     // MARK: Guest storage
@@ -441,6 +454,27 @@ final class Library {
 
     func dismissUndo() { undo = nil }
 
+    // Takes a title out of Continue Watching, every episode of a show with it.
+    // History, the saved list and Drive are left alone, and watching it again
+    // brings it back. Another device may have moved on meanwhile, so the keys
+    // are read from the newest copy of the library each time the change is sent.
+    @discardableResult
+    func stopWatching(_ film: Film) async -> Bool {
+        let imdb = film.id
+        guard data.continueWatching.contains(where: { $0.imdb == imdb }) else { return true }
+        let taken = Taken()
+        let done = await commit { library in
+            taken.records = library.continueWatching.enumerated()
+                .filter { $0.element.imdb == imdb }
+                .map { ($0.offset, $0.element) }
+            return taken.records.map {
+                LibraryChange(collection: .continueWatching, key: Stack.continueWatching.key($0.1), entry: nil)
+            }
+        }
+        if done, !taken.records.isEmpty { undo = Undo(stack: .continueWatching, records: taken.records) }
+        return done
+    }
+
     // Saves the playhead. Finished titles leave Continue Watching and stay in History.
     func record(_ item: Selection, elapsed: Double, duration: Double, ended: Bool = false) async {
         guard item.valid, elapsed.isFinite, duration.isFinite, duration > 0, ended || elapsed >= 5 else { return }
@@ -465,18 +499,27 @@ final class Library {
     @discardableResult
     func commit(_ changes: [LibraryChange], quiet: Bool = false) async -> Bool {
         guard !changes.isEmpty else { return true }
+        return await commit(quiet: quiet) { _ in changes }
+    }
+
+    // A change that depends on what the library holds is worked out when its
+    // turn comes, and again from the service's copy after a conflict.
+    @discardableResult
+    func commit(quiet: Bool = false, plan: @escaping Plan) async -> Bool {
         let previous = writer
         let task = Task { @MainActor [weak self] () -> Bool in
             _ = await previous?.value
             guard let self else { return false }
-            return await self.write(changes, quiet: quiet)
+            return await self.write(plan, quiet: quiet)
         }
         writer = task
         return await task.value
     }
 
-    private func write(_ changes: [LibraryChange], quiet: Bool) async -> Bool {
+    private func write(_ plan: Plan, quiet: Bool) async -> Bool {
         guard let account else {
+            let changes = plan(guest)
+            guard !changes.isEmpty else { return true }
             var updated = guest
             for change in changes { updated.apply(change) }
             storeGuest(updated)
@@ -484,11 +527,12 @@ final class Library {
         }
         let current = epoch
         let before = data
+        var changes = plan(data)
+        guard !changes.isEmpty else { return true }
         for change in changes { data.apply(change) }
         syncing = true
         defer { if current == epoch { syncing = false } }
         do {
-            let body = try JSONEncoder().encode(["changes": changes])
             for attempt in 0..<3 {
                 let base: Int
                 if let revision {
@@ -497,8 +541,16 @@ final class Library {
                     let snapshot: LibraryResponse = try await api.json(api.request("library", account: account.id))
                     guard current == epoch else { return false }
                     base = snapshot.revision
+                    changes = plan(snapshot.library)
+                    if changes.isEmpty {
+                        // The service already holds what this change asked for.
+                        revision = snapshot.revision
+                        data = snapshot.library
+                        return true
+                    }
                 }
                 do {
+                    let body = try JSONEncoder().encode(["changes": changes])
                     let patch = try await api.request("library", method: "PATCH", body: body, account: account.id,
                                                       extra: ["If-Match": "\"\(base)\""])
                     let result: LibraryResponse = try await api.json(patch)

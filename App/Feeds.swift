@@ -541,7 +541,22 @@ final class Feeds {
         return rows
     }
 
-    // The titles at the top of a tab: the head of its chart, or of its first row.
+    // Everything a tab's lists hold, for choosing what the tab features: its
+    // trending chart, its new releases, and its other lists. Only the tab's own
+    // lists are read, so a pick always belongs to the tab it shows on.
+    func field(_ kind: SectionKind) -> (chart: [Film], fresh: [Film], rest: [Film]) {
+        var fresh: [Film] = []
+        var rest: [Film] = []
+        for key in Lineup.keys(kind) {
+            guard key.list != "top", let films = entries[key.name]?.films else { continue }
+            if key.list == "new" { fresh += films } else { rest += films }
+        }
+        rest += added.filter { kind == .movies ? !$0.isSeries : kind == .tv && $0.isSeries }
+        return (pool(kind), fresh, rest)
+    }
+
+    // The head of a tab's chart, or of its first row: what the tab features
+    // for a library with no history.
     func spotlight(_ kind: SectionKind, catalog: Catalog) -> [Film] {
         let chart = catalog.distinct(pool(kind))
         if !chart.isEmpty { return Array(chart.prefix(6)) }

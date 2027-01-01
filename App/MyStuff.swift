@@ -63,6 +63,77 @@ struct DriveActions: View {
     }
 }
 
+// What a title's copy on this iPhone offers right now: download it, stop a
+// download, try a stopped one again, or remove a finished one. None of it
+// changes the Drive.
+struct DeviceActions: View {
+    @Environment(Deck.self) private var deck
+    let entry: DriveEntry
+
+    var body: some View {
+        let downloads = deck.downloads
+        let heading = deck.selection(entry).heading
+        HStack(spacing: 2) {
+            if let local = downloads.entry(entry.key) {
+                switch local.stage {
+                case .waiting, .loading:
+                    Button { Task { await downloads.remove(entry.key) } } label: { ring(local.fraction) }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Cancel download of \(heading)")
+                        .accessibilityIdentifier("device-cancel-" + entry.key)
+                case .stopped:
+                    Button("Retry") { downloads.retry(entry.key) }
+                        .buttonStyle(PillButtonStyle())
+                        .accessibilityLabel("Retry download of \(heading)")
+                        .accessibilityIdentifier("device-retry-" + entry.key)
+                    Button { Task { await downloads.remove(entry.key) } } label: { glyph("xmark") }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Cancel download of \(heading)")
+                        .accessibilityIdentifier("device-cancel-" + entry.key)
+                case .done:
+                    Menu {
+                        Button("Remove from This Device", systemImage: "trash", role: .destructive) {
+                            Task { await downloads.remove(entry.key) }
+                        }
+                    } label: {
+                        glyph("checkmark.circle.fill")
+                    }
+                    .accessibilityLabel("Downloaded, \(heading)")
+                    .accessibilityIdentifier("device-kept-" + entry.key)
+                }
+            } else if entry.inDrive, downloads.enabled {
+                Button { downloads.start(entry) } label: { glyph("arrow.down.circle") }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Download \(heading) to this iPhone")
+                    .accessibilityIdentifier("device-get-" + entry.key)
+            }
+        }
+    }
+
+    private func glyph(_ name: String) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 20, weight: .medium))
+            .foregroundStyle(Palette.text)
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+    }
+
+    // How much has arrived, around a stop mark.
+    private func ring(_ fraction: Double?) -> some View {
+        ZStack {
+            Circle().stroke(Palette.text.opacity(0.25), lineWidth: 2.5)
+            Circle()
+                .trim(from: 0, to: max(fraction ?? 0, 0.04))
+                .stroke(Palette.text, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+            RoundedRectangle(cornerRadius: 2).fill(Palette.text).frame(width: 8, height: 8)
+        }
+        .frame(width: 24, height: 24)
+        .frame(width: 44, height: 44)
+        .contentShape(Rectangle())
+    }
+}
+
 // Shown once after sign-in when this phone has guest history.
 struct GuestOfferCard: View {
     @Environment(Deck.self) private var deck
@@ -169,7 +240,10 @@ struct LibraryView: View {
                 .padding(.top, 4)
                 .padding(.bottom, 110)
             }
-            .refreshable { await library.refresh() }
+            .refreshable {
+                await library.refresh()
+                await deck.downloads.fetchShared()
+            }
         }
         .background(Palette.canvas)
         .toolbar(.hidden, for: .navigationBar)
@@ -180,29 +254,41 @@ struct LibraryView: View {
             Button("Cancel", role: .cancel) {}
         }
         .task(id: mode) {
-            if mode == .drive { await library.fetchImports() }
+            if mode == .drive { await reloadDrive() }
         }
         .task(id: polling) {
             // Requests in progress are checked again until they settle.
             while !Task.isCancelled, polling {
                 do { try await Task.sleep(for: .seconds(8)) } catch { return }
-                await library.fetchImports()
+                await reloadDrive()
             }
         }
+    }
+
+    // The shared Drive and this phone's own requests, asked for together.
+    private func reloadDrive() async {
+        await deck.downloads.fetchShared()
+        await library.fetchImports()
     }
 
     private var scope: some View {
         let signedIn = library.account != nil
         let working = signedIn && (library.syncing || library.restoring)
         let words: String
-        if let name = library.account?.username {
+        var symbol = signedIn ? "checkmark.icloud" : "iphone"
+        if mode == .drive {
+            // The Drive is the same for everyone. With no way to reach it,
+            // the page holds only what is on this iPhone.
+            let away = deck.downloads.listing == .failed
+            words = away ? "On this iPhone" : "FilmDeck Drive"
+            symbol = away ? "iphone" : "externaldrive"
+        } else if let name = library.account?.username {
             words = working ? "Syncing with \(name)" : "Synced with \(name)"
         } else {
-            // Drive holds requests for cloud copies, not films kept on the phone.
-            words = mode == .drive ? "Drive requests from this iPhone" : "On this iPhone"
+            words = "On this iPhone"
         }
         return HStack(spacing: 8) {
-            Image(systemName: signedIn ? "checkmark.icloud" : "iphone")
+            Image(systemName: symbol)
                 .foregroundStyle(Palette.mute)
                 .accessibilityHidden(true)
             Text(words)
@@ -237,15 +323,38 @@ struct LibraryView: View {
         }
     }
 
+    // What the Drive holds to play, with the copy each has on this iPhone,
+    // and then this phone's own requests that are not ready yet.
     @ViewBuilder private var drive: some View {
-        if library.importsFailed {
-            RetryNotice(text: "Drive is unavailable.") { Task { await library.fetchImports() } }
+        let downloads = deck.downloads
+        let held = downloads.library(imports: library.imports)
+        let requests = library.imports.filter { !$0.ready }
+        let away = library.importsFailed || downloads.listing == .failed
+        if away {
+            RetryNotice(text: "Drive is unavailable.") { Task { await reloadDrive() } }
         }
-        if library.imports.isEmpty && !library.importsFailed {
-            StateNotice(title: mode.empty, symbol: "externaldrive")
+        if held.isEmpty && requests.isEmpty && !away {
+            if downloads.listing == .unknown {
+                ProgressView().tint(Palette.dim).frame(maxWidth: .infinity, minHeight: 160)
+            } else {
+                StateNotice(title: mode.empty, symbol: "externaldrive")
+            }
         }
-        ForEach(library.imports) { item in
-            driveRow(item)
+        ForEach(held) { entry in
+            heldRow(entry)
+        }
+        if !requests.isEmpty {
+            if !held.isEmpty {
+                Text("Requests")
+                    .font(.deck(13, .semibold, relativeTo: .footnote))
+                    .foregroundStyle(Palette.mute)
+                    .accessibilityAddTraits(.isHeader)
+                    .padding(.horizontal, Palette.gutter)
+                    .padding(.top, 8)
+            }
+            ForEach(requests) { item in
+                driveRow(item)
+            }
         }
     }
 
@@ -320,6 +429,60 @@ struct LibraryView: View {
         }
         .padding(.leading, Palette.gutter)
         .padding(.trailing, 8)
+    }
+
+    // One film or episode the Drive holds, or one kept on this iPhone.
+    private func heldRow(_ entry: DriveEntry) -> some View {
+        let selection = deck.selection(entry)
+        let local = deck.downloads.entry(entry.key)
+        let words = local?.label ?? entry.size.map { Bytes.text($0) } ?? "Ready to play"
+        let playable = entry.inDrive || local?.stage == .done
+        return HStack(spacing: 2) {
+            NavigationLink(value: selection) {
+                HStack(spacing: 14) {
+                    Art(url: selection.film.artwork(width: 220), fallback: selection.film.alternatePoster,
+                        label: selection.film.title)
+                        .frame(width: 64, height: 96)
+                        .clipShape(.rect(cornerRadius: Palette.small))
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(selection.heading)
+                            .font(.deck(16, .semibold, relativeTo: .headline))
+                            .foregroundStyle(Palette.text)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        Text(words)
+                            .font(.deck(13, .medium, relativeTo: .footnote))
+                            .foregroundStyle(local?.stage == .stopped ? Palette.alert : Palette.mute)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let fraction = local?.fraction {
+                            DeckProgress(value: fraction).clipShape(Capsule()).padding(.top, 4)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(selection.heading + ", " + words)
+            .accessibilityIdentifier("drive-" + entry.key)
+            if playable {
+                Button { deck.play(selection) } label: {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(Palette.text)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Play \(selection.heading)")
+                .accessibilityIdentifier("drive-play-" + entry.key)
+            }
+            DeviceActions(entry: entry)
+        }
+        .padding(.leading, Palette.gutter)
+        .padding(.trailing, 10)
     }
 
     private func driveRow(_ item: DriveItem) -> some View {

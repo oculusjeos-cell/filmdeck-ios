@@ -29,8 +29,14 @@ final class Deck {
     let mode: Mode
     let catalog: Catalog
     let titles: [String: Film]
+    // The tab each built-in title belongs to.
+    let groups: [String: String]
+    // Genres looked up for watched titles that no list on this phone describes.
+    private(set) var learned: [String: [String]] = [:]
+    @ObservationIgnored private var asked: Set<String> = []
     let feeds: Feeds
     let library: Library
+    let downloads: Downloads
     let store: WKWebsiteDataStore
     var destination: Destination?
     // The control that opened the player, so it shrinks back to it.
@@ -52,6 +58,8 @@ final class Deck {
         let loaded = (try? Catalog.bundled()) ?? Catalog(excluded: [], rows: [])
         catalog = loaded
         titles = Dictionary(loaded.rows.flatMap(\.movies).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        groups = Dictionary(loaded.rows.flatMap { row in row.movies.map { ($0.id, row.group) } },
+                            uniquingKeysWith: { first, _ in first })
         let persistent = chosen == .normal
         // The last lists the service sent stay on the phone. Test runs keep nothing.
         let lists = persistent
@@ -73,6 +81,25 @@ final class Deck {
         let shelf = Library(defaults: persistent ? UserDefaults.standard : nil, api: api)
         library = shelf
         jar.onLateRestore = { [weak shelf] in Task { [weak shelf] in await shelf?.refresh() } }
+        // Downloads live on this iPhone only. Read-only runs keep none.
+        var folder = persistent ? Disk.home("Downloads") : nil
+        #if DEBUG
+        if chosen == .fixture {
+            folder = Disk.home("FixtureDownloads")
+            if let folder, !arguments.contains("--keep-downloads") { Disk.empty(folder) }
+        }
+        #endif
+        let kept = Downloads(folder: folder, api: api)
+        kept.announce = { [weak shelf] notice in shelf?.notice = notice }
+        #if DEBUG
+        if chosen == .fixture {
+            // Test runs see the same room on every machine.
+            let full = arguments.contains("--drive-full")
+            kept.space = { full ? 1_048_576 : 64_000_000_000 }
+            kept.pause = .milliseconds(200)
+        }
+        #endif
+        downloads = kept
         var look = Theme.named(persistent ? UserDefaults.standard.string(forKey: "theme") : nil)
         #if DEBUG
         if chosen == .fixture, arguments.contains("--seed-library") { shelf.storeGuest(Fixtures.guestLibrary(loaded)) }
@@ -87,6 +114,25 @@ final class Deck {
         }
         #endif
         Palette.box.theme = look
+        learned = (preferences?.dictionary(forKey: Self.learnedKey) as? [String: [String]]) ?? [:]
+    }
+
+    private static let learnedKey = "tasteGenres"
+
+    // Asks the service what kind of title each watched one is, when no list
+    // here says. A few at a time, each title once, and the answers are kept.
+    func learnTastes() async {
+        let wanted = Taste.unknown(library.data, known: described, learned: learned)
+            .filter { !asked.contains($0.imdb) }.prefix(8)
+        guard !wanted.isEmpty else { return }
+        for record in wanted {
+            asked.insert(record.imdb)
+            guard let details = try? await Site.info(record.film),
+                  let genres = details.genre, !genres.isEmpty else { continue }
+            learned[record.imdb] = Array(genres.prefix(8))
+        }
+        if learned.count > 400 { learned = [:] }
+        preferences?.set(learned, forKey: Self.learnedKey)
     }
 
     func choose(_ theme: Theme) {
@@ -110,8 +156,40 @@ final class Deck {
 
     func film(_ film: Film) -> Film { titles[film.id] ?? film }
 
+    // A title in the Drive, with what this phone knows about it.
+    func selection(_ entry: DriveEntry) -> Selection {
+        entry.selection(known: titles[entry.imdb] ?? feeds.known.first { $0.id == entry.imdb })
+    }
+
+    // The Drive copy of a title, when the shared Drive or a finished request has one.
+    func driveEntry(for item: Selection) -> DriveEntry? {
+        guard let key = item.importKey, let parts = DriveKey.parts(key) else { return nil }
+        if let found = downloads.listed(key) {
+            return DriveEntry(key: key, imdb: found.imdb, season: found.season, episode: found.episode,
+                              title: item.film.title, year: item.film.year ?? found.year, size: found.size)
+        }
+        if library.driveItem(for: item)?.ready == true {
+            return DriveEntry(key: key, imdb: parts.imdb, season: parts.season, episode: parts.episode,
+                              title: item.film.title, year: item.film.year)
+        }
+        return nil
+    }
+
+    // Clears pictures, pages and temporary files. Sign-in, the library and
+    // downloads are not cache and stay.
+    func clearCache() async {
+        let pages = store
+        await downloads.clearCache {
+            pages.removeData(ofTypes: [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache,
+                                       WKWebsiteDataTypeFetchCache, WKWebsiteDataTypeOfflineWebApplicationCache],
+                             modifiedSince: .distantPast, completionHandler: {})
+        }
+    }
+
     // Restores the saved session. Fixture runs can start signed in instead.
     func prepare() async {
+        downloads.wake()
+        Task { await downloads.fetchShared() }
         #if DEBUG
         if mode == .fixture, ProcessInfo.processInfo.arguments.contains("--signed-in") {
             do {
@@ -163,6 +241,7 @@ struct ContentView: View {
         }
         .onChange(of: phase) { _, new in
             if new == .active && deck.destination == nil { Task { await deck.library.refresh() } }
+            if new == .active { deck.downloads.wake() }
         }
     }
 }
@@ -501,37 +580,38 @@ struct ShelfPage: View {
     }
 }
 
-// A wide card with a progress line, for titles in progress.
+// A wide card with a progress line, for a title in progress. It opens the
+// title's page at the episode it stopped on, where Resume picks up the spot.
+// Holding it offers the same two choices without leaving the row.
 struct ContinueCard: View {
     @Environment(Deck.self) private var deck
-    @Namespace private var space
     let record: Record
     var body: some View {
         let item = deck.selection(record)
-        Button { deck.play(item, from: Origin(id: "card", space: space)) } label: {
+        let caption = Self.caption(record, label: item.label)
+        NavigationLink(value: item) {
             VStack(alignment: .leading, spacing: 6) {
                 Art(url: item.film.backdrop, fallback: item.film.artwork(width: 720), label: item.film.title)
                     .aspectRatio(16 / 9, contentMode: .fit)
-                    .overlay {
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 18, weight: .bold))
-                            .foregroundStyle(Palette.onArt)
-                            .frame(width: 48, height: 48)
-                            .background(Palette.scrim, in: Circle())
-                    }
                     .overlay(alignment: .bottom) { DeckProgress(value: record.progress ?? 0, onArt: true) }
                     .clipShape(.rect(cornerRadius: Palette.corner))
-                    .matchedTransitionSource(id: "card", in: space)
                 Text(item.film.title)
                     .font(.deck(14, .semibold, relativeTo: .subheadline))
                     .foregroundStyle(Palette.text).lineLimit(1)
-                Text(Self.caption(record, label: item.label))
+                Text(caption)
                     .font(.deck(12, .medium, relativeTo: .caption))
                     .foregroundStyle(Palette.mute).lineLimit(1)
             }
+            .contentShape(.contextMenuPreview, .rect(cornerRadius: Palette.corner))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Resume \(item.heading)")
+        .contextMenu {
+            Button("Resume", systemImage: "play.fill") { deck.play(item) }
+            Button("Remove from Continue Watching", systemImage: "minus.circle", role: .destructive) {
+                Task { await deck.library.stopWatching(item.film) }
+            }
+        }
+        .accessibilityLabel([item.film.title, caption].filter { !$0.isEmpty }.joined(separator: ", "))
         .accessibilityIdentifier("continue-" + item.film.id)
     }
 
