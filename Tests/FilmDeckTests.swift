@@ -3055,6 +3055,8 @@ final class FilmDeckSyncTests: XCTestCase {
     // MARK: Watch time against the service
 
     private let viewer = Account(id: "account-one", username: "mara")
+    // Another title, for a second player.
+    private let another = Film(imdb: "tt1160419", title: "Dune", year: 2021, kind: "movie")
 
     @MainActor
     private func watching(ahead lead: Int = 0) -> (WatchTime, WatchDesk, WatchHand, StubTransport) {
@@ -3096,7 +3098,7 @@ final class FilmDeckSyncTests: XCTestCase {
     @MainActor
     func testAPlayerOpenedBeforeTheAccountIsKnownStillCounts() async {
         let (watch, desk, hand, stub) = watching()
-        let meter = watch.meter(WatchMedia(Selection(inception), group: "movies"))
+        let meter = watch.meter(WatchMedia(Selection(movie), group: "movies"))
         await look(meter, watch, hand, 3)
         XCTAssertEqual(watch.starts, 0, "A guest opened a watch session.")
         XCTAssertTrue(stub.log.isEmpty, "A guest's watching reached the service.")
@@ -3134,7 +3136,7 @@ final class FilmDeckSyncTests: XCTestCase {
             }
         }
         watch.follow(viewer)
-        let meter = watch.meter(WatchMedia(Selection(inception), group: "movies"))
+        let meter = watch.meter(WatchMedia(Selection(movie), group: "movies"))
         await look(meter, watch, hand, 17)
         XCTAssertEqual(asked.count, 1)
         XCTAssertEqual(watch.pending, 15_000, "A receipt the service had not finished reading was dropped.")
@@ -3159,7 +3161,7 @@ final class FilmDeckSyncTests: XCTestCase {
     func testAStuckSessionNeverHoldsBackTheOnePlaying() async throws {
         let (watch, desk, hand, _) = watching()
         watch.follow(viewer)
-        let one = watch.meter(WatchMedia(Selection(inception), group: "movies"))
+        let one = watch.meter(WatchMedia(Selection(movie), group: "movies"))
         await look(one, watch, hand, 1)
         let old = try XCTUnwrap(desk.sessions.first)
         desk.rule { call in
@@ -3172,7 +3174,7 @@ final class FilmDeckSyncTests: XCTestCase {
         XCTAssertEqual(watch.pending, 15_000)
         XCTAssertEqual(desk.total, 0)
 
-        let two = watch.meter(WatchMedia(Selection(dune), group: "movies"))
+        let two = watch.meter(WatchMedia(Selection(another), group: "movies"))
         await look(two, watch, hand, 20)
         two.finish()
         await quiet(watch)
@@ -3195,7 +3197,7 @@ final class FilmDeckSyncTests: XCTestCase {
     func testTimeMeasuredBeforeAnotherDeviceTookTheCountIsStillSent() async {
         let (watch, desk, hand, stub) = watching()
         watch.follow(viewer)
-        let meter = watch.meter(WatchMedia(Selection(inception), group: "movies"))
+        let meter = watch.meter(WatchMedia(Selection(movie), group: "movies"))
         await look(meter, watch, hand, 1)
         // Out of reach for a while: receipts wait on this iPhone.
         desk.rule { $0.method == "PUT" ? .unreachable : .usual }
@@ -3239,7 +3241,7 @@ final class FilmDeckSyncTests: XCTestCase {
         let (watch, desk, hand, stub) = watching()
         desk.length(60_000)
         watch.follow(viewer)
-        let meter = watch.meter(WatchMedia(Selection(series, season: 2, episode: 3), group: "shows"))
+        let meter = watch.meter(WatchMedia(Selection(show, season: 2, episode: 3), group: "shows"))
         await look(meter, watch, hand, 59)
         let first = try XCTUnwrap(desk.sessions.first)
         XCTAssertEqual(desk.sessions.count, 1)
@@ -3282,7 +3284,7 @@ final class FilmDeckSyncTests: XCTestCase {
     func testAnIPhoneWithTheWrongTimeStillStartsCounting() async throws {
         let (watch, desk, hand, stub) = watching(ahead: -1_800_000)
         watch.follow(viewer)
-        let meter = watch.meter(WatchMedia(Selection(inception), group: "movies"))
+        let meter = watch.meter(WatchMedia(Selection(movie), group: "movies"))
         await look(meter, watch, hand, 1)
         XCTAssertTrue(desk.sessions.isEmpty)
         XCTAssertEqual(stub.sent("POST", WatchDesk.starts).count, 1)
@@ -3312,7 +3314,7 @@ final class FilmDeckSyncTests: XCTestCase {
             return .answer(WatchDesk.refusal(408, "watch_request_timeout"))
         }
         watch.follow(viewer)
-        let meter = watch.meter(WatchMedia(Selection(inception), group: "movies"))
+        let meter = watch.meter(WatchMedia(Selection(movie), group: "movies"))
         await look(meter, watch, hand, 1)
         XCTAssertEqual(watch.standing, .waiting)
         XCTAssertNil(watch.trouble)
@@ -3337,8 +3339,8 @@ final class FilmDeckSyncTests: XCTestCase {
     func testAPlayerThatIsNotPlayingNeverTakesTheCount() async {
         let (watch, desk, hand, _) = watching()
         watch.follow(viewer)
-        let one = watch.meter(WatchMedia(Selection(inception), group: "movies"))
-        let two = watch.meter(WatchMedia(Selection(dune), group: "movies"))
+        let one = watch.meter(WatchMedia(Selection(movie), group: "movies"))
+        let two = watch.meter(WatchMedia(Selection(another), group: "movies"))
         await look(one, watch, hand, 5)
         two.sample(playing: false)
         await quiet(watch)
