@@ -69,6 +69,29 @@ final class FilmDeckBoardTests: DeckCase {
         shot("Loserboard end of list")
     }
 
+    // A look at a shared history that fails takes its titles down at once.
+    // The next look that works puts the list back, with nothing reopened.
+    func testSharedHistoryIsTakenDownWhenALookFailsAndComesBackByItself() {
+        launch(["--board-blink"])
+        openBoard()
+        press("board-row-cinephile_kay")
+        shows(el("board-total"), "Total watch time")
+        let stopped = saying("Stopped at")
+        reach(stopped, tries: 14)
+        XCTAssertTrue(wait(6) { self.historyRows.count > 0 }, "No shared history rows.")
+
+        let held = el("board-history-held")
+        XCTAssertTrue(wait(40) { held.exists }, "A look that failed left the shared history showing.")
+        XCTAssertEqual(historyRows.count, 0, "Titles stayed up after a look that failed.")
+        shot("Shared history taken down")
+
+        XCTAssertTrue(wait(30) { self.historyRows.count > 0 }, "The shared history did not come back by itself.")
+        XCTAssertFalse(held.exists, "The history still reads as held back.")
+        XCTAssertFalse(el("board-problem").exists, "The trouble note stayed after the profile was read again.")
+        shows(el("board-total"), "Total watch time after the profile came back")
+        shot("Shared history back by itself")
+    }
+
     func testLoserboardSaysWhenItIsDownOrEmpty() {
         launch(["--board-down"])
         openProfile()
@@ -177,6 +200,36 @@ final class FilmDeckBoardTests: DeckCase {
         reach(el("watch-trouble"))
         says("watch-trouble", "Watch time is active on another device.")
         shot("Watch time on another device")
+    }
+
+    // A few seconds of watching show on the account's own row. The total
+    // reads to the second, so time that was just counted is seen to be there.
+    func testWatchedSecondsShowOnTheLoserboard() {
+        launch(["--signed-in"])
+        openBoard()
+        let row = el("board-row-mara")
+        reach(row, tries: 14)
+        shows(row, "Own row")
+        let before = row.label
+        XCTAssertTrue(before.contains("12h 30m") && before.hasSuffix("s"), "The own row reads \(before).")
+        press("profile-done")
+        leaves(row, "Loserboard")
+        Thread.sleep(forTimeInterval: 0.6)
+
+        press("feature-play")
+        says("player-state", "simulated playing")
+        XCTAssertTrue(wait(30) { self.figure("credited", in: "watch-state") >= 2_000 },
+                      "Nothing was credited: \(words("watch-state")).")
+        press("player-close")
+        leaves(el("player-state"), "The player")
+        Thread.sleep(forTimeInterval: 0.6)
+
+        openBoard()
+        reach(row, tries: 14)
+        XCTAssertTrue(wait(20) { row.exists && row.label != before },
+                      "The own row still reads \(before) after watching.")
+        XCTAssertTrue(row.label.contains("You"), "The own row reads \(row.label).")
+        shot("Own row after watching")
     }
 
     // MARK: Title sheet

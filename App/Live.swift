@@ -485,7 +485,6 @@ struct LiveView: View {
 struct LivePlayer: View {
     @Environment(Deck.self) private var deck
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.scenePhase) private var scene
     let channel: Channel
     @State private var player: AVPlayer?
     // Live channels count toward watch time while they are really playing.
@@ -561,7 +560,10 @@ struct LivePlayer: View {
                 if live.status == .failed || live.currentItem?.status == .failed {
                     throw URLError(.cannotDecodeContentData)
                 }
-                meter?.sample(playing: live.timeControlStatus == .playing && scene == .active)
+                // Asked each time: what this view read when the channel opened would be out of date.
+                let front = UIApplication.shared.applicationState == .active
+                meter?.sample(playing: live.timeControlStatus == .playing && front,
+                              held: started && front && live.timeControlStatus == .paused)
                 if live.timeControlStatus == .playing {
                     started = true
                 } else if !started {

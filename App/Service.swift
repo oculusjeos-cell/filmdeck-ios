@@ -15,18 +15,31 @@ struct APIError: Error, Equatable {
     var message = ""
     var retryAfter: Int?
     var failure: String?
+    // When the service answered, by its own clock.
+    var date: Date?
 
     // A signed-in request that the service no longer accepts for this account.
     var sessionEnded: Bool { status == 401 || (status == 409 && code == "account_changed") }
     // The account is signed in on as many devices as it can be. Nothing was signed out.
     var sessionLimit: Bool { status == 409 && code == "session_limit" }
 
-    init(status: Int, code: String = "", message: String = "", retryAfter: Int? = nil, failure: String? = nil) {
+    init(status: Int, code: String = "", message: String = "", retryAfter: Int? = nil, failure: String? = nil,
+         date: Date? = nil) {
         self.status = status
         self.code = code
         self.message = message
         self.retryAfter = retryAfter
         self.failure = failure
+        self.date = date
+    }
+
+    // Reads the Date an answer carries, such as Tue, 29 Dec 2026 18:00:00 GMT.
+    static func stamp(_ text: String) -> Date? {
+        let reader = DateFormatter()
+        reader.locale = Locale(identifier: "en_US_POSIX")
+        reader.timeZone = TimeZone(secondsFromGMT: 0)
+        reader.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return reader.date(from: text)
     }
 
     init(data: Data, response: HTTPURLResponse) {
@@ -39,7 +52,8 @@ struct APIError: Error, Equatable {
                   code: detail?.code ?? "",
                   message: detail?.message ?? "",
                   retryAfter: response.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init),
-                  failure: response.value(forHTTPHeaderField: "X-FilmDeck-Direct-Failure"))
+                  failure: response.value(forHTTPHeaderField: "X-FilmDeck-Direct-Failure"),
+                  date: response.value(forHTTPHeaderField: "Date").flatMap(Self.stamp))
     }
 
     // Plain words for a person. Server wording is used when it has some.

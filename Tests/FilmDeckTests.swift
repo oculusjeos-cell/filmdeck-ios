@@ -96,6 +96,195 @@ private final class Hands: @unchecked Sendable {
     var now = Date(timeIntervalSince1970: 1_798_640_000)
 }
 
+// The clocks the watch-time tests move by hand: this iPhone's, and the
+// service's beside it.
+private final class WatchHand: @unchecked Sendable {
+    private let lock = NSLock()
+    private var wall = 1_798_640_000_000
+    private var tick = ContinuousClock.now
+    // How far the service's clock is ahead of this iPhone's.
+    private let lead: Int
+
+    init(lead: Int = 0) { self.lead = lead }
+
+    var phone: Int { lock.withLock { wall } }
+    var service: Int { lock.withLock { wall + lead } }
+    var instant: ContinuousClock.Instant { lock.withLock { tick } }
+    func pass(_ seconds: Int) {
+        lock.withLock {
+            wall += seconds * 1_000
+            tick = tick + .seconds(seconds)
+        }
+    }
+}
+
+// A stand-in for the watch service. One session has the count at a time,
+// receipts are taken in order and once, and each is credited only up to the
+// service's own clock and the moment another start took the count.
+private final class WatchDesk: @unchecked Sendable {
+    enum Say {
+        case usual
+        case unreachable
+        case answer(StubTransport.Answer)
+    }
+
+    private struct Held {
+        let issued: Int
+        var last = 0
+        var end = 0
+        var closed = false
+        var cutAt: Int?
+        var credited = 0
+        var receipts: [Int: String] = [:]
+        var credits: [Int: Int] = [:]
+    }
+
+    static let starts = "/api/v1/watch/sessions"
+
+    private let lock = NSLock()
+    private let hand: WatchHand
+    private var held: [String: Held] = [:]
+    private var opened: [String] = []
+    private var counting: String?
+    private var sum = 0
+    private var span = 14_400_000
+    private var first: ((StubTransport.Call) -> Say)?
+
+    init(_ hand: WatchHand) { self.hand = hand }
+
+    var sessions: [String] { lock.withLock { opened } }
+    var total: Int { lock.withLock { sum } }
+    func credited(_ id: String) -> Int { lock.withLock { held[id]?.credited ?? 0 } }
+    // How long a session runs before it has to be carried on in another.
+    func length(_ milliseconds: Int) { lock.withLock { span = milliseconds } }
+    // What a call is answered with before the service's own rules are asked.
+    func rule(_ rule: ((StubTransport.Call) -> Say)?) { lock.withLock { first = rule } }
+    // Another device starts watching. It has the count from now on.
+    func takeOver() {
+        let now = hand.service
+        lock.withLock {
+            if let id = counting { held[id]?.cutAt = now }
+            counting = "another-device"
+        }
+    }
+
+    // The Date an answer carries, to the second, as the service writes it.
+    static func date(_ milliseconds: Int) -> String {
+        let writer = DateFormatter()
+        writer.locale = Locale(identifier: "en_US_POSIX")
+        writer.timeZone = TimeZone(secondsFromGMT: 0)
+        writer.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        return writer.string(from: Date(timeIntervalSince1970: Double(milliseconds) / 1_000))
+    }
+
+    static func refusal(_ status: Int, _ code: String, headers: [String: String] = [:]) -> StubTransport.Answer {
+        StubTransport.Answer(status: status,
+                             json: #"{"ok":false,"error":{"code":"\#(code)","message":"Refused."}}"#,
+                             headers: headers)
+    }
+
+    func answer(_ call: StubTransport.Call) -> StubTransport.Answer? {
+        let now = hand.service
+        return lock.withLock { () -> StubTransport.Answer? in
+            if let first {
+                switch first(call) {
+                case .usual: break
+                case .unreachable: return nil
+                case .answer(let given): return given
+                }
+            }
+            if call.method == "POST", call.path == Self.starts { return start(call.json, now: now) }
+            let prefix = Self.starts + "/"
+            if call.method == "PUT", call.path.hasPrefix(prefix), call.path.hasSuffix("/chunks") {
+                let id = String(call.path.dropFirst(prefix.count).dropLast("/chunks".count))
+                return receipt(id, call.json, now: now)
+            }
+            return Self.refusal(404, "not_found")
+        }
+    }
+
+    private func start(_ body: [String: Any], now: Int) -> StubTransport.Answer {
+        let needed: Set<String> = ["schema", "sessionId", "startedAt", "media"]
+        let taken: Set<String> = needed.union(["previousSessionId"])
+        let given = Set(body.keys)
+        guard given.isSuperset(of: needed), given.isSubset(of: taken),
+              let id = body["sessionId"] as? String, let started = body["startedAt"] as? Int, held[id] == nil else {
+            return Self.refusal(400, "invalid_watch")
+        }
+        guard abs(started - now) <= 300_000 else {
+            return Self.refusal(410, "watch_start_expired", headers: ["Date": Self.date(now)])
+        }
+        if body["previousSessionId"] != nil {
+            // A session that carries on by itself never takes the count from a newer start.
+            guard let previous = body["previousSessionId"] as? String, counting == previous,
+                  let old = held[previous], old.cutAt == nil else {
+                return Self.refusal(409, "watch_session_superseded")
+            }
+        }
+        if let old = counting, held[old]?.cutAt == nil { held[old]?.cutAt = now }
+        held[id] = Held(issued: now)
+        opened.append(id)
+        counting = id
+        let until = now + span
+        let parts: [String] = [
+            #"{"ok":true,"schema":1,"session":{"id":"\#(id)","mediaKey":"title","issuedAt":\#(now),"#,
+            #""expiresAt":\#(until),"submitUntil":\#(until + 172_800_000),"serverNow":\#(now),"#,
+            #""lastSequence":0,"lastEndMs":0,"active":true,"closed":false}}"#
+        ]
+        return StubTransport.Answer(status: 201, json: parts.joined())
+    }
+
+    private func receipt(_ id: String, _ body: [String: Any], now: Int) -> StubTransport.Answer {
+        guard var session = held[id] else { return Self.refusal(410, "watch_session_unavailable") }
+        let needed: Set<String> = ["schema", "sequence", "intervals", "ended"]
+        guard Set(body.keys) == needed, let sequence = body["sequence"] as? Int,
+              let spans = body["intervals"] as? [[Int]], let ended = body["ended"] as? Bool,
+              spans.count <= 32, !spans.isEmpty || ended else {
+            return Self.refusal(400, "invalid_watch")
+        }
+        func acknowledgement(_ amount: Int, replay: Bool) -> StubTransport.Answer {
+            let active = counting == id && !session.closed && session.cutAt == nil
+            let parts: [String] = [
+                #"{"ok":true,"schema":1,"sessionId":"\#(id)","sequence":\#(sequence),"acknowledged":true,"#,
+                #""replay":\#(replay),"creditedMs":\#(amount),"partial":false,"active":\#(active),"#,
+                #""closed":\#(session.closed),"nextSequence":\#(session.last + 1),"totalMs":\#(sum)}"#
+            ]
+            return StubTransport.Answer(json: parts.joined())
+        }
+        let mark = "\(spans)|\(ended)"
+        // The same receipt again is answered the same way and counts once.
+        if let sent = session.receipts[sequence] {
+            guard sent == mark else { return Self.refusal(409, "watch_chunk_conflict") }
+            return acknowledgement(session.credits[sequence] ?? 0, replay: true)
+        }
+        guard !session.closed else { return Self.refusal(410, "watch_session_closed") }
+        guard sequence == session.last + 1 else { return Self.refusal(409, "watch_sequence") }
+        let ceiling = max(min(session.issued + span, session.cutAt ?? Int.max, now) - session.issued, 0)
+        var end = session.end
+        var measured = 0
+        var earned = 0
+        for pair in spans {
+            guard pair.count == 2, pair[1] > pair[0], pair[1] - pair[0] <= 30_000 else {
+                return Self.refusal(400, "invalid_watch")
+            }
+            guard pair[0] >= end else { return Self.refusal(409, "watch_interval_overlap") }
+            end = pair[1]
+            measured += pair[1] - pair[0]
+            earned += max(min(pair[1], ceiling) - min(pair[0], ceiling), 0)
+        }
+        guard measured <= 30_000 else { return Self.refusal(400, "invalid_watch") }
+        session.last = sequence
+        session.end = end
+        session.closed = ended
+        session.receipts[sequence] = mark
+        session.credits[sequence] = earned
+        session.credited += earned
+        held[id] = session
+        sum += earned
+        return acknowledgement(earned, replay: false)
+    }
+}
+
 // A small stand-in for the account service, with switches for each denial.
 private final class FakeService: @unchecked Sendable {
     typealias Answer = StubTransport.Answer
@@ -2863,6 +3052,304 @@ final class FilmDeckSyncTests: XCTestCase {
         XCTAssertNil(live["imdb"])
     }
 
+    // MARK: Watch time against the service
+
+    private let viewer = Account(id: "account-one", username: "mara")
+
+    @MainActor
+    private func watching(ahead lead: Int = 0) -> (WatchTime, WatchDesk, WatchHand, StubTransport) {
+        let hand = WatchHand(lead: lead)
+        let desk = WatchDesk(hand)
+        let stub = StubTransport { desk.answer($0) }
+        let watch = WatchTime(api: API(transport: stub, jar: MemoryJar()))
+        watch.now = { hand.phone }
+        watch.clock = { hand.instant }
+        return (watch, desk, hand, stub)
+    }
+
+    // Lets everything the last look set off finish: a start, a send, and
+    // whatever either of them led to.
+    @MainActor
+    private func quiet(_ watch: WatchTime, file: StaticString = #filePath, line: UInt = #line) async {
+        var calm = 0
+        for _ in 0..<5_000 {
+            calm = watch.busy ? 0 : calm + 1
+            if calm >= 3 { return }
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+        XCTFail("Watch time never came to rest: \(watch.words).", file: file, line: line)
+    }
+
+    // One look a second, the way a player looks at its picture.
+    @MainActor
+    private func look(_ meter: WatchMeter, _ watch: WatchTime, _ hand: WatchHand, _ seconds: Int,
+                      playing: Bool = true, held: Bool = false) async {
+        for _ in 0..<seconds {
+            hand.pass(1)
+            meter.sample(playing: playing, held: held)
+            await quiet(watch)
+        }
+    }
+
+    // The sign-in can arrive after a player has opened. The time played from
+    // then on is counted, for that account and no other, and nothing before it.
+    @MainActor
+    func testAPlayerOpenedBeforeTheAccountIsKnownStillCounts() async {
+        let (watch, desk, hand, stub) = watching()
+        let meter = watch.meter(WatchMedia(Selection(inception), group: "movies"))
+        await look(meter, watch, hand, 3)
+        XCTAssertEqual(watch.starts, 0, "A guest opened a watch session.")
+        XCTAssertTrue(stub.log.isEmpty, "A guest's watching reached the service.")
+
+        watch.follow(viewer)
+        await look(meter, watch, hand, 20)
+        meter.finish()
+        await quiet(watch)
+        XCTAssertEqual(desk.sessions.count, 1)
+        XCTAssertEqual(desk.total, 18_000, "Time played after the account arrived was lost or made up.")
+        XCTAssertEqual(watch.credited, 18_000)
+        XCTAssertEqual(watch.total, 18_000)
+        XCTAssertEqual(watch.pending, 0)
+        XCTAssertTrue(stub.log.allSatisfy { $0.header("X-FilmDeck-Account") == "account-one" })
+
+        // The same player never counts for a second account.
+        watch.follow(Account(id: "account-two", username: "kay"))
+        await look(meter, watch, hand, 5)
+        XCTAssertEqual(watch.starts, 1, "A player counted for an account it was not opened under.")
+        XCTAssertFalse(stub.log.contains { $0.header("X-FilmDeck-Account") == "account-two" })
+    }
+
+    // The service can ask for the same receipt again. It is sent again, in
+    // order, and nothing it measured is thrown away.
+    @MainActor
+    func testAReceiptTheServiceAsksForAgainIsSentAgainAndNotDropped() async {
+        let (watch, desk, hand, _) = watching()
+        let asked = Tally()
+        desk.rule { call in
+            guard call.method == "PUT" else { return .usual }
+            switch asked.add() {
+            case 1: return .answer(WatchDesk.refusal(408, "watch_request_timeout"))
+            case 2: return .answer(WatchDesk.refusal(409, "watch_sequence"))
+            default: return .usual
+            }
+        }
+        watch.follow(viewer)
+        let meter = watch.meter(WatchMedia(Selection(inception), group: "movies"))
+        await look(meter, watch, hand, 17)
+        XCTAssertEqual(asked.count, 1)
+        XCTAssertEqual(watch.pending, 15_000, "A receipt the service had not finished reading was dropped.")
+        XCTAssertEqual(desk.total, 0)
+
+        await look(meter, watch, hand, 3)
+        meter.finish()
+        await quiet(watch)
+        XCTAssertEqual(asked.count, 2)
+        XCTAssertEqual(watch.pending, 18_000, "A receipt the service asked for again was dropped.")
+
+        await watch.flush()
+        XCTAssertEqual(desk.total, 18_000, "Watched time was lost or made up on the way.")
+        XCTAssertEqual(watch.credited, 18_000)
+        XCTAssertEqual(watch.pending, 0)
+        XCTAssertEqual(desk.sessions.count, 1)
+    }
+
+    // An older session whose receipt cannot go through waits its turn. What
+    // is playing now is sent past it, and the older time arrives when it can.
+    @MainActor
+    func testAStuckSessionNeverHoldsBackTheOnePlaying() async throws {
+        let (watch, desk, hand, _) = watching()
+        watch.follow(viewer)
+        let one = watch.meter(WatchMedia(Selection(inception), group: "movies"))
+        await look(one, watch, hand, 1)
+        let old = try XCTUnwrap(desk.sessions.first)
+        desk.rule { call in
+            call.method == "PUT" && call.path.contains(old) ? .answer(WatchDesk.refusal(408, "watch_request_timeout"))
+                                                           : .usual
+        }
+        await look(one, watch, hand, 16)
+        one.finish()
+        await quiet(watch)
+        XCTAssertEqual(watch.pending, 15_000)
+        XCTAssertEqual(desk.total, 0)
+
+        let two = watch.meter(WatchMedia(Selection(dune), group: "movies"))
+        await look(two, watch, hand, 20)
+        two.finish()
+        await quiet(watch)
+        XCTAssertEqual(desk.sessions.count, 2)
+        XCTAssertEqual(desk.total, 18_000, "A session that could not be sent held back the one playing.")
+        XCTAssertEqual(watch.credited, 18_000)
+        XCTAssertEqual(watch.pending, 15_000, "The stuck session's time was thrown away.")
+
+        desk.rule(nil)
+        await watch.flush()
+        XCTAssertEqual(desk.credited(old), 15_000)
+        XCTAssertEqual(desk.total, 33_000)
+        XCTAssertEqual(watch.pending, 0)
+    }
+
+    // When the account starts watching on another device, what this iPhone
+    // measured until then is still sent. After that the other device has the
+    // count until the viewer pauses and plays here.
+    @MainActor
+    func testTimeMeasuredBeforeAnotherDeviceTookTheCountIsStillSent() async {
+        let (watch, desk, hand, stub) = watching()
+        watch.follow(viewer)
+        let meter = watch.meter(WatchMedia(Selection(inception), group: "movies"))
+        await look(meter, watch, hand, 1)
+        // Out of reach for a while: receipts wait on this iPhone.
+        desk.rule { $0.method == "PUT" ? .unreachable : .usual }
+        await look(meter, watch, hand, 34)
+        XCTAssertEqual(watch.pending, 30_000)
+        XCTAssertEqual(desk.total, 0)
+
+        desk.takeOver()
+        desk.rule(nil)
+        await watch.flush()
+        await quiet(watch)
+        XCTAssertEqual(watch.standing, .elsewhere)
+        XCTAssertEqual(watch.trouble, "Watch time is active on another device.")
+        XCTAssertEqual(desk.total, 33_000, "Time measured before the other device started was thrown away.")
+        XCTAssertEqual(watch.credited, 33_000)
+        XCTAssertEqual(watch.pending, 0)
+
+        // It goes on playing here, and the other device keeps the count.
+        await look(meter, watch, hand, 10)
+        XCTAssertEqual(watch.starts, 1, "Playing on took the count from the other device without being asked.")
+        XCTAssertEqual(desk.total, 33_000)
+
+        // The viewer pauses and plays here.
+        await look(meter, watch, hand, 1, playing: false, held: true)
+        await look(meter, watch, hand, 5)
+        XCTAssertEqual(watch.starts, 2)
+        XCTAssertEqual(watch.standing, .counting)
+        let starts = stub.sent("POST", WatchDesk.starts)
+        XCTAssertEqual(starts.count, 2)
+        XCTAssertNil(starts.last?.json["previousSessionId"], "A start the viewer made named an earlier session.")
+        meter.finish()
+        await quiet(watch)
+        XCTAssertEqual(desk.total, 36_000)
+    }
+
+    // A session that runs its whole length while playing carries on in a new
+    // one that names it. If another device started meanwhile, the service
+    // refuses that, and this iPhone waits for the viewer to play here.
+    @MainActor
+    func testASessionThatRunsItsLengthCarriesOnAndNeverTakesTheCountBack() async throws {
+        let (watch, desk, hand, stub) = watching()
+        desk.length(60_000)
+        watch.follow(viewer)
+        let meter = watch.meter(WatchMedia(Selection(series, season: 2, episode: 3), group: "shows"))
+        await look(meter, watch, hand, 59)
+        let first = try XCTUnwrap(desk.sessions.first)
+        XCTAssertEqual(desk.sessions.count, 1)
+        XCTAssertEqual(desk.credited(first), 56_000, "Time at the end of a session was lost or made up.")
+
+        await look(meter, watch, hand, 1)
+        var starts = stub.sent("POST", WatchDesk.starts)
+        XCTAssertEqual(starts.count, 2)
+        XCTAssertNil(starts[0].json["previousSessionId"], "A start the viewer made named an earlier session.")
+        XCTAssertEqual(starts[1].json["previousSessionId"] as? String, first)
+        XCTAssertEqual(watch.standing, .counting)
+        let second = try XCTUnwrap(desk.sessions.last)
+
+        // Receipts cannot get out, so nothing tells this iPhone that another
+        // device started. Its session still runs out.
+        desk.rule { $0.method == "PUT" ? .unreachable : .usual }
+        await look(meter, watch, hand, 30)
+        desk.takeOver()
+        await look(meter, watch, hand, 29)
+        starts = stub.sent("POST", WatchDesk.starts)
+        XCTAssertEqual(starts.count, 3)
+        XCTAssertEqual(starts[2].json["previousSessionId"] as? String, second)
+        XCTAssertEqual(desk.sessions.count, 2, "A session carried on over a newer start on another device.")
+        XCTAssertEqual(watch.standing, .elsewhere)
+
+        await look(meter, watch, hand, 10)
+        XCTAssertEqual(stub.sent("POST", WatchDesk.starts).count, 3, "The count was asked for again without the viewer.")
+
+        await look(meter, watch, hand, 1, playing: false, held: true)
+        await look(meter, watch, hand, 2)
+        starts = stub.sent("POST", WatchDesk.starts)
+        XCTAssertEqual(starts.count, 4)
+        XCTAssertNil(starts[3].json["previousSessionId"], "A start the viewer made named an earlier session.")
+        XCTAssertEqual(watch.standing, .counting)
+    }
+
+    // The service takes a start only near its own time. An iPhone whose clock
+    // is wrong learns the service's from the refusal and starts again by it.
+    @MainActor
+    func testAnIPhoneWithTheWrongTimeStillStartsCounting() async throws {
+        let (watch, desk, hand, stub) = watching(ahead: -1_800_000)
+        watch.follow(viewer)
+        let meter = watch.meter(WatchMedia(Selection(inception), group: "movies"))
+        await look(meter, watch, hand, 1)
+        XCTAssertTrue(desk.sessions.isEmpty)
+        XCTAssertEqual(stub.sent("POST", WatchDesk.starts).count, 1)
+
+        await look(meter, watch, hand, 2)
+        let starts = stub.sent("POST", WatchDesk.starts)
+        XCTAssertEqual(starts.count, 2)
+        let sent = try XCTUnwrap(starts[1].json["startedAt"] as? Int)
+        XCTAssertLessThanOrEqual(abs(sent - hand.service), 1_000, "The second start did not go by the service's clock.")
+        XCTAssertEqual(watch.standing, .counting)
+
+        await look(meter, watch, hand, 18)
+        meter.finish()
+        await quiet(watch)
+        XCTAssertEqual(desk.total, 17_000)
+        XCTAssertEqual(watch.pending, 0)
+    }
+
+    // A start the service could not take for a reason that is not the title
+    // is asked for again later. The player is not written off.
+    @MainActor
+    func testAStartTheServiceCouldNotTakeIsAskedForAgain() async {
+        let (watch, desk, hand, _) = watching()
+        let asked = Tally()
+        desk.rule { call in
+            guard call.method == "POST", asked.add() == 1 else { return .usual }
+            return .answer(WatchDesk.refusal(408, "watch_request_timeout"))
+        }
+        watch.follow(viewer)
+        let meter = watch.meter(WatchMedia(Selection(inception), group: "movies"))
+        await look(meter, watch, hand, 1)
+        XCTAssertEqual(watch.standing, .waiting)
+        XCTAssertNil(watch.trouble)
+
+        await look(meter, watch, hand, 19)
+        XCTAssertEqual(watch.starts, 1, "A start was asked for again too soon.")
+        await look(meter, watch, hand, 1)
+        XCTAssertEqual(watch.starts, 2)
+        XCTAssertEqual(watch.standing, .counting)
+
+        await look(meter, watch, hand, 5)
+        meter.finish()
+        await quiet(watch)
+        // Only what played after the service opened the session is counted.
+        XCTAssertEqual(desk.total, 4_000)
+        XCTAssertEqual(watch.pending, 0)
+    }
+
+    // A second player that is not playing, such as one still loading, never
+    // ends the session of the one that is.
+    @MainActor
+    func testAPlayerThatIsNotPlayingNeverTakesTheCount() async {
+        let (watch, desk, hand, _) = watching()
+        watch.follow(viewer)
+        let one = watch.meter(WatchMedia(Selection(inception), group: "movies"))
+        let two = watch.meter(WatchMedia(Selection(dune), group: "movies"))
+        await look(one, watch, hand, 5)
+        two.sample(playing: false)
+        await quiet(watch)
+        await look(one, watch, hand, 5)
+        one.finish()
+        await quiet(watch)
+        XCTAssertEqual(watch.starts, 1, "A player that was not playing took the count.")
+        XCTAssertEqual(desk.sessions.count, 1)
+        XCTAssertEqual(desk.total, 8_000)
+    }
+
     // MARK: Loserboard
 
     func testSharedHistorySaysWhereATitleWasLeftAndNeverMakesItUp() throws {
@@ -2883,6 +3370,112 @@ final class FilmDeckSyncTests: XCTestCase {
         XCTAssertEqual(mark.mediaKey, "tt0903747|tv|S2E3")
         let odd = try read(#"{"imdb":"tt0903747","kind":"tv","title":"Breaking Bad","ts":5,"status":"surprise","elapsedSec":-4}"#)
         XCTAssertEqual(odd.position, "Watched", "An unknown state was read as finished.")
+    }
+
+    // Watch time reads down to the second, in the same words as the site, so
+    // a count that has grown is seen to have grown.
+    func testWatchTimeIsShownToTheSecond() {
+        XCTAssertEqual(BoardWords.time(0), "0s")
+        XCTAssertEqual(BoardWords.time(42_999), "42s")
+        XCTAssertEqual(BoardWords.time(1_062_000), "17m 42s")
+        XCTAssertEqual(BoardWords.time(3_600_000), "1h 0m 0s")
+        XCTAssertEqual(BoardWords.time(11_142_000), "3h 5m 42s")
+        XCTAssertEqual(BoardWords.time(-5_000), "0s")
+        XCTAssertNotEqual(BoardWords.time(1_062_000), BoardWords.time(1_063_000))
+    }
+
+    // A later look at a shared history keeps rows read further down only
+    // while its first page is exactly what it was. A title whose place or
+    // progress changed, a list that changed, and a history made private all
+    // leave nothing of the older list showing.
+    func testALaterLookNeverKeepsOlderHistoryBesideANewerList() throws {
+        func record(_ imdb: String, elapsed: Int) -> String {
+            #"{"mediaKey":"\#(imdb)|movie","imdb":"\#(imdb)","kind":"movie","title":"Title \#(imdb)","ts":5,"#
+                + #""status":"in_progress","elapsedSec":\#(elapsed),"durationSec":6000,"progress":0.5}"#
+        }
+        func profile(_ rows: [String]?, next: String?) throws -> BoardProfile {
+            let history = rows.map { #","history":["# + $0.joined(separator: ",") + "]" } ?? ""
+            let cursor = next.map { #","nextHistoryCursor":""# + $0 + "\"" } ?? ""
+            let json = #"{"ok":true,"username":"kay","totalMs":9000,"groups":[],"categories":[],"#
+                + #""historyShared":\#(rows != nil)\#(history)\#(cursor)}"#
+            return try JSONDecoder().decode(BoardProfile.self, from: Data(json.utf8))
+        }
+        let first = try profile([record("tt0000001", elapsed: 600), record("tt0000002", elapsed: 900)], next: "50")
+        let head = try XCTUnwrap(first.history)
+        let deeper = try XCTUnwrap(try profile([record("tt0000003", elapsed: 30)], next: nil).history)
+        let was = Board.Shown(history: head + deeper, cursor: nil, head: head, first: "50")
+
+        // Nothing changed: what was read further down still belongs to the list.
+        XCTAssertEqual(Board.shown(after: first, was: was), was)
+
+        // The first page ends where it did, but one title on it moved on.
+        let moved = try profile([record("tt0000001", elapsed: 1_200), record("tt0000002", elapsed: 900)], next: "50")
+        let after = Board.shown(after: moved, was: was)
+        XCTAssertEqual(after.history, moved.history, "An older first page was kept.")
+        XCTAssertEqual(after.history.first?.elapsedSec, 1_200)
+        XCTAssertFalse(after.history.contains { $0.imdb == "tt0000003" }, "Older rows stayed beside a newer list.")
+        XCTAssertEqual(after.cursor, "50")
+        XCTAssertEqual(after.head, moved.history)
+
+        // The list changed, so its first page ends somewhere else.
+        let other = try profile([record("tt0000002", elapsed: 900)], next: "51")
+        XCTAssertEqual(Board.shown(after: other, was: was).history, other.history)
+        XCTAssertEqual(Board.shown(after: other, was: was).first, "51")
+
+        // A history with one page is always the service's newest.
+        let short = try profile([record("tt0000002", elapsed: 950)], next: nil)
+        XCTAssertEqual(Board.shown(after: short, was: was).history, short.history)
+        XCTAssertNil(Board.shown(after: short, was: was).cursor)
+
+        // Made private: nothing of it stays, whatever was showing.
+        let hidden = try profile(nil, next: nil)
+        XCTAssertEqual(Board.shown(after: hidden, was: was), Board.Shown())
+
+        // After a look that failed nothing is showing, and the next look
+        // that works shows the current first page.
+        XCTAssertEqual(Board.shown(after: first, was: Board.Shown()).history, head)
+        XCTAssertEqual(Board.shown(after: first, was: Board.Shown()).cursor, "50")
+    }
+
+    // A look at the list while it is showing reads every page that was
+    // showing again. Each row is the service's newest, and the request still
+    // carries no session.
+    @MainActor
+    func testALookAtTheLoserboardTakesEveryRowFromTheService() async throws {
+        func page(_ rows: [(String, Int)], next: String?) -> String {
+            let users = rows.map { #"{"username":"\#($0.0)","totalMs":\#($0.1)}"# }.joined(separator: ",")
+            let cursor = next.map { "\"" + $0 + "\"" } ?? "null"
+            return #"{"ok":true,"users":[\#(users)],"nextCursor":\#(cursor)}"#
+        }
+        let top = (1...25).map { (String(format: "viewer%02d", $0), 9_000_000 - $0 * 1_000) }
+        // The second page meets one account again, with a newer total.
+        let rest = [("mara", 61_000), ("late_one", 59_000), ("viewer03", 58_000)]
+        let head = page(top, next: "next-1")
+        let tail = page(rest, next: nil)
+        let stub = StubTransport { call in
+            guard call.method == "GET", call.path == "/api/v1/loserboard" else { return nil }
+            switch call.query {
+            case "limit=25": return StubTransport.Answer(json: head)
+            case "limit=25&cursor=next-1": return StubTransport.Answer(json: tail)
+            default: return StubTransport.Answer(status: 400, json: "{}")
+            }
+        }
+        let api = API(transport: stub, jar: MemoryJar())
+
+        let board = try await Board.standings(api, showing: 27)
+        XCTAssertEqual(stub.log.map(\.query), ["limit=25", "limit=25&cursor=next-1"])
+        XCTAssertEqual(board.users.count, 27)
+        XCTAssertEqual(board.users.first { $0.id == "mara" }?.totalMs, 61_000)
+        XCTAssertEqual(board.users.first { $0.id == "viewer03" }?.totalMs, 58_000, "An older total was kept.")
+        XCTAssertNil(board.nextCursor)
+        XCTAssertTrue(stub.log.allSatisfy { $0.header("Cookie") == nil && $0.header("X-FilmDeck-Account") == nil },
+                      "A public request carried the session.")
+
+        // A shorter list reads only what was showing, and says there is more.
+        let short = try await Board.standings(api, showing: 10)
+        XCTAssertEqual(stub.log.count, 3)
+        XCTAssertEqual(short.users.count, 25)
+        XCTAssertEqual(short.nextCursor, "next-1")
     }
 
     @MainActor

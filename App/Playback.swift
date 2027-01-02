@@ -756,7 +756,8 @@ final class PlayerModel {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self, !Task.isCancelled, !self.closed else { return }
-                meter.sample(playing: self.phase == .playing && !self.buffering && !self.away)
+                meter.sample(playing: self.phase == .playing && !self.buffering && !self.away,
+                             held: self.phase == .paused && !self.away)
             }
         }
     }

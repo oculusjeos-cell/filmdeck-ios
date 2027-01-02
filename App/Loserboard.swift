@@ -131,12 +131,14 @@ enum BoardWords {
     static let signedIn = "Imported history adds no minutes."
     static let guest = "Sign in to track watch time. Watching as a guest still works."
 
-    // 42s, 17m, 3h 5m.
+    // 42s, 17m 42s, 3h 5m 42s: down to the second, in the words the site uses.
     static func time(_ milliseconds: Int) -> String {
         let seconds = max(milliseconds, 0) / 1000
-        if seconds < 60 { return "\(seconds)s" }
-        if seconds < 3_600 { return "\(seconds / 60)m" }
-        return "\(seconds / 3_600)h \((seconds % 3_600) / 60)m"
+        let minutes = seconds / 60
+        var words = ""
+        if minutes >= 60 { words += "\(minutes / 60)h " }
+        if minutes > 0 { words += "\(minutes % 60)m " }
+        return words + "\(seconds % 60)s"
     }
 
     // 51:48, or 2:28:00 past an hour.
@@ -151,6 +153,33 @@ enum BoardWords {
 
 enum Board {
     static let pageSize = 25
+    // How often a page that is showing looks again, and how soon after this
+    // iPhone's own watch time has been acknowledged.
+    static let every = Duration.seconds(12)
+    static let soon = Duration.milliseconds(300)
+    // The most pages one look reads again.
+    static let most = 8
+
+    // What a profile page shows of a shared history: the rows, where more of
+    // them starts, and the first page as the service last gave it.
+    struct Shown: Equatable {
+        var history: [BoardRecord] = []
+        var cursor: String?
+        var head: [BoardRecord] = []
+        var first: String?
+    }
+
+    // What a later look leaves showing. Rows read further down stay only
+    // while the first page is exactly what it was and ends where it did.
+    // Anything else shows the new first page alone, so a title that was
+    // removed or moved on is never kept beside the newer list, and a history
+    // made private shows nothing.
+    static func shown(after answer: BoardProfile, was: Shown) -> Shown {
+        guard answer.historyShared else { return Shown() }
+        let fresh = answer.history ?? []
+        if let mark = answer.nextHistoryCursor, mark == was.first, fresh == was.head { return was }
+        return Shown(history: fresh, cursor: answer.nextHistoryCursor, head: fresh, first: answer.nextHistoryCursor)
+    }
 
     static func validName(_ name: String) -> Bool {
         name.range(of: #"^[A-Za-z0-9_.-]{1,32}\z"#, options: .regularExpression) != nil
@@ -188,6 +217,29 @@ enum Board {
         return page
     }
 
+    // The list as the service has it now, as far down as was showing. Every
+    // row is the service's own: a total is never carried over from the last
+    // look, and an account the service no longer lists is not kept.
+    @MainActor static func standings(_ api: API, showing count: Int) async throws -> BoardPage {
+        var users: [BoardUser] = []
+        var cursor: String?
+        var pages = 0
+        repeat {
+            let next = try await Self.page(api, after: cursor)
+            try Task.checkCancellation()
+            for user in next.users {
+                if let index = users.firstIndex(where: { $0.id == user.id }) {
+                    users[index] = user
+                } else {
+                    users.append(user)
+                }
+            }
+            cursor = next.nextCursor
+            pages += 1
+        } while cursor != nil && users.count < count && pages < most
+        return BoardPage(users: users, nextCursor: cursor)
+    }
+
     @MainActor static func profile(_ api: API, name: String, after cursor: String?) async throws -> BoardProfile {
         guard validName(name) else { throw URLError(.badURL) }
         var path = "loserboard/users/" + (try encoded(name))
@@ -211,6 +263,35 @@ enum Board {
     }
 }
 
+// Keeps a Loserboard page current while it is showing: soon after this
+// iPhone's own watch time has been acknowledged, every few seconds, and on
+// coming back to the app.
+private struct BoardPulse: ViewModifier {
+    @Environment(Deck.self) private var deck
+    @Environment(\.scenePhase) private var scene
+    @State private var due = 0
+    let again: @MainActor () async -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: deck.watchTime.acknowledged) { due += 1 }
+            .task(id: due) {
+                guard due > 0 else { return }
+                try? await Task.sleep(for: Board.soon)
+                if Task.isCancelled { return }
+                await again()
+            }
+            .task(id: scene) {
+                guard scene == .active else { return }
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: Board.every)
+                    if Task.isCancelled { return }
+                    await again()
+                }
+            }
+    }
+}
+
 // MARK: The list
 
 struct LoserboardView: View {
@@ -220,6 +301,9 @@ struct LoserboardView: View {
     @State private var loading = true
     @State private var failed = false
     @State private var turn = 0
+    // Moves with every load the viewer asked for, so a quiet look that
+    // started before one never lands on top of it.
+    @State private var stamp = 0
 
     var body: some View {
         let me = deck.library.account?.username.lowercased()
@@ -279,6 +363,7 @@ struct LoserboardView: View {
         .navigationBarTitleDisplayMode(.inline)
         .modifier(DoneButton())
         .task(id: turn) { await load(fresh: turn == 0) }
+        .modifier(BoardPulse { await renew() })
     }
 
     private var header: some View {
@@ -316,6 +401,7 @@ struct LoserboardView: View {
                         .font(.deck(16, .bold, relativeTo: .headline).monospacedDigit())
                         .foregroundStyle(Palette.text)
                         .lineLimit(1)
+                        .layoutPriority(1)
                 }
                 // How this account stands against the top of the list.
                 DeckProgress(value: Double(user.totalMs) / Double(lead)).clipShape(Capsule())
@@ -349,8 +435,21 @@ struct LoserboardView: View {
         .background(Palette.tile, in: .rect(cornerRadius: Palette.corner))
     }
 
+    // Looks again with no spinner. What is showing stays when the service
+    // cannot be read, and is replaced whole when it can.
+    private func renew() async {
+        guard !loading else { return }
+        let ticket = stamp
+        guard let fresh = try? await Board.standings(deck.library.api, showing: users.count) else { return }
+        guard ticket == stamp, !loading, !Task.isCancelled else { return }
+        if users != fresh.users { users = fresh.users }
+        if cursor != fresh.nextCursor { cursor = fresh.nextCursor }
+        if failed { failed = false }
+    }
+
     private func load(fresh: Bool) async {
         let next = fresh || users.isEmpty ? nil : cursor
+        stamp += 1
         loading = true
         failed = false
         do {
@@ -388,6 +487,13 @@ struct BoardProfileView: View {
     @State private var more = false
     @State private var open = false
     @State private var turn = 0
+    // The first page of the shared history as the service last gave it, and
+    // where it ended. A later look is held against both.
+    @State private var head: [BoardRecord] = []
+    @State private var first: String?
+    // A look failed, so no title is showing until one works again.
+    @State private var lost = false
+    @State private var stamp = 0
 
     var body: some View {
         ScrollView {
@@ -429,6 +535,7 @@ struct BoardProfileView: View {
         .navigationBarTitleDisplayMode(.inline)
         .modifier(DoneButton())
         .task(id: turn) { await load(more: false) }
+        .modifier(BoardPulse { await renew() })
     }
 
     private func heading(_ text: String) -> some View {
@@ -562,6 +669,8 @@ struct BoardProfileView: View {
                 .padding(.horizontal, 14)
                 .frame(minHeight: 52)
                 .background(Palette.tile, in: .rect(cornerRadius: Palette.corner))
+            } else if lost {
+                note("Watch history is not showing right now.", id: "board-history-held")
             } else if history.isEmpty {
                 note("No watch history yet.", id: "board-history-empty")
             } else {
@@ -624,9 +733,48 @@ struct BoardProfileView: View {
         .accessibilityIdentifier("board-history-" + record.mediaKey)
     }
 
+    // A look that failed says nothing about what is still shared, so no
+    // title stays up after one.
+    private func withhold() {
+        history = []
+        cursor = nil
+        head = []
+        first = nil
+        lost = true
+    }
+
+    // Looks again with no spinner. The totals are the service's newest, a
+    // history made private is gone at once, and a look that fails takes the
+    // titles down. The next look that works puts the current list back by
+    // itself, whatever went wrong before it.
+    private func renew() async {
+        guard !loading, !more else { return }
+        let ticket = stamp
+        do {
+            let answer = try await Board.profile(deck.library.api, name: name, after: nil)
+            guard ticket == stamp, !loading, !more, !Task.isCancelled else { return }
+            let was = Board.Shown(history: history, cursor: cursor, head: head, first: first)
+            let next = Board.shown(after: answer, was: was)
+            if next != was {
+                history = next.history
+                cursor = next.cursor
+                head = next.head
+                first = next.first
+            }
+            if profile != answer { profile = answer }
+            if lost { lost = false }
+            if problem != nil { problem = nil }
+        } catch {
+            guard ticket == stamp, !loading, !more, !Task.isCancelled else { return }
+            withhold()
+            problem = BoardWords.profileFailed
+        }
+    }
+
     // The first page replaces what is showing. A later page adds to the
-    // history, and if the list changed or was made private meanwhile, what
-    // was showing is thrown away, never kept beside the new answer.
+    // history, and if the list changed, was made private or could not be
+    // read meanwhile, what was showing is thrown away, never kept beside the
+    // new answer.
     private func load(more wanted: Bool) async {
         let next = wanted ? cursor : nil
         if wanted {
@@ -635,6 +783,7 @@ struct BoardProfileView: View {
         } else {
             loading = true
         }
+        stamp += 1
         problem = nil
         defer {
             loading = false
@@ -653,19 +802,20 @@ struct BoardProfileView: View {
                 history = fresh
             }
             cursor = answer.historyShared ? answer.nextHistoryCursor : nil
+            if !wanted {
+                head = history
+                first = cursor
+            }
+            lost = false
             profile = answer
         } catch let error as APIError where error.status == 409 {
             // The history changed under the page being read.
-            history = []
-            cursor = nil
+            withhold()
             problem = BoardWords.changed
         } catch {
             if Task.isCancelled { return }
-            if !wanted {
-                profile = nil
-                history = []
-                cursor = nil
-            }
+            if !wanted { profile = nil }
+            withhold()
             problem = BoardWords.profileFailed
         }
     }

@@ -259,6 +259,9 @@ final class FixtureTransport: Transport, @unchecked Sendable {
     private let boardDown: Bool
     // A shared history changes while its second page is being read.
     private let boardChanged: Bool
+    // The third read of a profile fails, and the ones after it work again.
+    private let boardBlink: Bool
+    private var profileReads = 0
     // Watch sessions cannot be opened, or another device has the count.
     private let watchDown: Bool
     private let watchElsewhere: Bool
@@ -300,6 +303,7 @@ final class FixtureTransport: Transport, @unchecked Sendable {
         boardEmpty = arguments.contains("--board-empty")
         boardDown = arguments.contains("--board-down")
         boardChanged = arguments.contains("--board-changed")
+        boardBlink = arguments.contains("--board-blink")
         watchDown = arguments.contains("--watch-down")
         watchElsewhere = arguments.contains("--watch-elsewhere")
         findDown = arguments.contains("--find-down")
@@ -1005,22 +1009,35 @@ final class FixtureTransport: Transport, @unchecked Sendable {
             }
             if watchDown { return try fail(503, "watch_unavailable", "Watch time is unavailable right now.") }
             let now = Int(Date().timeIntervalSince1970 * 1000)
-            guard Set(body.keys) == ["schema", "sessionId", "startedAt", "media"], body["schema"] as? Int == 1,
+            let needed: Set<String> = ["schema", "sessionId", "startedAt", "media"]
+            let taken: Set<String> = needed.union(["previousSessionId"])
+            let given = Set(body.keys)
+            guard given.isSuperset(of: needed), given.isSubset(of: taken), body["schema"] as? Int == 1,
                   let id = (body["sessionId"] as? String)?.lowercased(),
                   id.range(of: #"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\z"#, options: .regularExpression) != nil,
                   let started = body["startedAt"] as? Int, abs(started - now) <= 300_000 else {
                 return try fail(400, "invalid_watch", "Invalid watch request.")
             }
-            guard let media = body["media"] as? [String: Any], let named = watchGroup(media) else {
+            guard let media = body["media"] as? [String: Any], let title = watchGroup(media) else {
                 return try fail(400, "invalid_watch_media", "Invalid title identity.")
             }
             if let held = leases[id] {
-                guard held.mediaKey == named.key else { return try fail(409, "watch_session_conflict", "Session in use.") }
+                guard held.mediaKey == title.key else { return try fail(409, "watch_session_conflict", "Session in use.") }
                 return try reply(200, ["ok": true, "session": lease(id, held, now: now)])
+            }
+            // A session that carries on by itself never takes the count from a newer start.
+            if body["previousSessionId"] != nil {
+                guard let previous = (body["previousSessionId"] as? String)?.lowercased(), previous != id else {
+                    return try fail(400, "invalid_watch", "Invalid watch request.")
+                }
+                guard holder == previous, let old = leases[previous], old.cutoff == nil, old.mediaKey == title.key else {
+                    return try fail(409, "watch_session_superseded",
+                                    "Watch time is active on another device. Pause and play here to resume tracking.")
+                }
             }
             // One session counts at a time. The newer one takes it from the older.
             if let old = holder, leases[old]?.closed == false { leases[old]?.cutoff = now }
-            let fresh = Lease(mediaKey: named.key, group: named.group, issuedAt: now)
+            let fresh = Lease(mediaKey: title.key, group: title.group, issuedAt: now)
             leases[id] = fresh
             holder = id
             return try reply(201, ["ok": true, "session": lease(id, fresh, now: now)])
@@ -1041,6 +1058,12 @@ final class FixtureTransport: Transport, @unchecked Sendable {
                 return try fail(400, "cookie_sent", "A public request carried the session.")
             }
             if boardDown { return try fail(503, "watch_unavailable", "Watch time is unavailable right now.") }
+            if boardBlink {
+                profileReads += 1
+                if profileReads == 3 {
+                    return try fail(503, "watch_unavailable", "Watch time is unavailable right now.")
+                }
+            }
             let name = String(path.dropFirst("/api/v1/loserboard/users/".count))
             let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
             guard let (status, object) = boardProfile(name, cursor: query.first { $0.name == "historyCursor" }?.value) else {

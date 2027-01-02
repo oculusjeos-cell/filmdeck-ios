@@ -149,16 +149,19 @@ struct Tally: Equatable {
 final class WatchMeter {
     let id = UUID()
     let media: WatchMedia
-    fileprivate let epoch: Int
+    // The account this player counts for. A player opened before the account
+    // was known counts for the first one it plays under, and never for another.
+    fileprivate var account: String?
     private weak var owner: WatchTime?
 
-    fileprivate init(media: WatchMedia, epoch: Int, owner: WatchTime) {
+    fileprivate init(media: WatchMedia, account: String?, owner: WatchTime) {
         self.media = media
-        self.epoch = epoch
+        self.account = account
         self.owner = owner
     }
 
-    func sample(playing: Bool) { owner?.sample(self, playing: playing) }
+    // `held` says the viewer paused it themselves, which a stall is not.
+    func sample(playing: Bool, held: Bool = false) { owner?.sample(self, playing: playing, held: held) }
     func finish() { owner?.finish(self) }
 }
 
@@ -188,6 +191,9 @@ final class WatchTime {
         let sessionId: String
         let startedAt: Int
         let media: WatchMedia
+        // Named only by a session that carries on from the last one by itself.
+        // A start the viewer made never sends it.
+        let previousSessionId: String?
     }
 
     private struct Receipt: Encodable {
@@ -230,6 +236,9 @@ final class WatchTime {
     private(set) var standing = Standing.idle
     // The account's whole count, as the service last gave it.
     private(set) var total: Int?
+    // Receipts the service has acknowledged since launch. A Loserboard that
+    // is showing looks again when it moves.
+    private(set) var acknowledged = 0
 
     @ObservationIgnored private let api: API
     @ObservationIgnored private let file: URL?
@@ -239,22 +248,42 @@ final class WatchTime {
     @ObservationIgnored private var stored: [String: [WatchSession]] = [:]
     @ObservationIgnored private var run: Run?
     @ObservationIgnored private var holder: UUID?
+    // The start this player is waiting on, and how many starts are on their way at all.
     @ObservationIgnored private var opening: String?
+    @ObservationIgnored private var starting = 0
+    // The service does not count this title for this player.
     @ObservationIgnored private var refused = false
+    // The count is not this player's until the viewer pauses and plays here.
+    @ObservationIgnored private var blocked = false
+    @ObservationIgnored private var armed = false
+    // The session the next start carries on from, when one ran its length while playing.
+    @ObservationIgnored private var renew: String?
     @ObservationIgnored private var tries = 0
     @ObservationIgnored private var nextTry: ContinuousClock.Instant?
     @ObservationIgnored private var holdUntil: ContinuousClock.Instant?
+    // How far the service's clock is ahead of this iPhone's.
+    @ObservationIgnored private var skew = 0
+    // Times the service asked for a session's receipt again.
+    @ObservationIgnored private var strikes: [String: Int] = [:]
     @ObservationIgnored private var flushing = false
     @ObservationIgnored private var again = false
+    @ObservationIgnored private var sending = 0
+    @ObservationIgnored private var chasing = false
     @ObservationIgnored private var loop: Task<Void, Never>?
     // How much playing one receipt holds, and how often waiting ones are sent.
     @ObservationIgnored var cut = 15_000
     @ObservationIgnored var pace = Duration.seconds(15)
+    // How soon the rest goes when one pass could not carry everything.
+    @ObservationIgnored var chase = Duration.seconds(5)
     @ObservationIgnored var now: () -> Int = { Int(Date().timeIntervalSince1970 * 1000) }
+    @ObservationIgnored var clock: () -> ContinuousClock.Instant = { ContinuousClock.now }
 
     static let sessionLimit = 64
     static let chunkLimit = 512
     static let sequenceLimit = 1_000
+    // Receipts sent in one pass, and how often one is sent again before its session is given up.
+    static let burst = 16
+    static let patience = 3
 
     init(api: API, file: URL? = nil) {
         self.api = api
@@ -273,6 +302,9 @@ final class WatchTime {
     var words: String {
         "state=\(standing.rawValue) credited=\(credited) pending=\(pending) starts=\(starts) total=\(total.map(String.init) ?? "none")"
     }
+
+    // A start or a send is on its way. Test runs wait on it.
+    var busy: Bool { starting > 0 || sending > 0 || flushing }
 
     // What the account page says when watch time is not simply counting.
     var trouble: String? {
@@ -295,9 +327,13 @@ final class WatchTime {
         holder = nil
         opening = nil
         refused = false
+        blocked = false
+        armed = false
+        renew = nil
         tries = 0
         nextTry = nil
         holdUntil = nil
+        strikes = [:]
         account = next
         credited = 0
         total = nil
@@ -317,7 +353,7 @@ final class WatchTime {
     // A session from an earlier launch cannot be measured again. Its last
     // receipt is cut so the service can close it, and one too old to send is dropped.
     private func restore(_ kept: [WatchSession]) -> [WatchSession] {
-        let moment = now()
+        let moment = now() + skew
         return kept.compactMap { session -> WatchSession? in
             guard moment <= session.submitUntil else { return nil }
             var session = session
@@ -342,34 +378,56 @@ final class WatchTime {
     // MARK: Measuring
 
     func meter(_ media: WatchMedia) -> WatchMeter {
-        WatchMeter(media: media, epoch: epoch, owner: self)
+        WatchMeter(media: media, account: account?.id, owner: self)
     }
 
-    fileprivate func sample(_ meter: WatchMeter, playing: Bool) {
+    fileprivate func sample(_ meter: WatchMeter, playing: Bool, held: Bool) {
         // A guest is never counted, and a read-only run changes nothing.
-        guard let account, meter.epoch == epoch, !api.readOnly else { return }
+        guard let account, !api.readOnly else { return }
+        if meter.account == nil { meter.account = account.id }
+        guard meter.account == account.id else { return }
         if holder != meter.id {
+            // A player that is not playing never takes the count from one that is.
+            guard playing else { return }
             // A new player. What the last one measured is closed first.
             endRun()
             holder = meter.id
             opening = nil
             refused = false
+            blocked = false
+            armed = false
+            renew = nil
             tries = 0
             nextTry = nil
             standing = .idle
         }
         guard !refused else { return }
+        if blocked {
+            // Another device has the count. Only the viewer pausing and
+            // playing here takes it back.
+            if held { armed = true }
+            guard playing, armed else { return }
+            blocked = false
+            armed = false
+            tries = 0
+            nextTry = nil
+        }
         guard var live = run else {
-            if playing, opening == nil, nextTry.map({ ContinuousClock.now >= $0 }) ?? true {
+            // After a pause the next start is the viewer's own, not a carrying on.
+            if held { renew = nil }
+            if playing, opening == nil, starting == 0, nextTry.map({ clock() >= $0 }) ?? true {
                 begin(meter, account)
             }
             return
         }
-        let moment = live.base + Self.milliseconds(ContinuousClock.now - live.anchor)
-        let sequence = sessions.first { $0.id == live.session }?.sequence ?? Self.sequenceLimit
-        if moment >= live.limit - 2_000 || sequence >= Self.sequenceLimit {
-            // The session has run its length. The next look starts another.
+        let moment = live.base + Self.milliseconds(clock() - live.anchor)
+        let known = sessions.first { $0.id == live.session }
+        if moment >= live.limit - 2_000 || (known?.sequence ?? Self.sequenceLimit) >= Self.sequenceLimit {
+            // The session has run its length. One that played right up to its
+            // end carries on in the next, which the next look asks for.
+            let carried = playing && live.playing && known != nil
             endRun()
+            renew = carried ? live.session : nil
             return
         }
         let was = live.playing
@@ -384,6 +442,8 @@ final class WatchTime {
         endRun()
         holder = nil
         opening = nil
+        renew = nil
+        nextTry = nil
         // That another device has the count stays on the account page until the next title plays.
         if standing != .waiting && standing != .elsewhere { standing = .idle }
     }
@@ -406,32 +466,45 @@ final class WatchTime {
     }
 
     private func begin(_ meter: WatchMeter, _ account: Account) {
-        let session = WatchSession(id: UUID().uuidString.lowercased(), media: meter.media, startedAt: now(),
+        // The service takes a start only near its own time, so its clock is used.
+        let session = WatchSession(id: UUID().uuidString.lowercased(), media: meter.media, startedAt: now() + skew,
                                    issuedAt: 0, submitUntil: 0)
         opening = session.id
+        starting += 1
         starts += 1
+        nextTry = nil
         standing = .opening
         let mark = epoch
         let owner = meter.id
-        Task { [weak self] in await self?.open(session, meter: owner, account: account, mark: mark) }
+        let previous = renew
+        Task { [weak self] in
+            await self?.open(session, after: previous, meter: owner, account: account, mark: mark)
+        }
     }
 
-    private func open(_ session: WatchSession, meter: UUID, account: Account, mark: Int) async {
+    private func open(_ session: WatchSession, after previous: String?, meter: UUID, account: Account,
+                      mark: Int) async {
+        // The next start waits for this one, so an older one can never land after a newer.
+        defer { starting -= 1 }
         do {
             let body = try JSONEncoder().encode(Start(sessionId: session.id, startedAt: session.startedAt,
-                                                      media: session.media))
+                                                      media: session.media, previousSessionId: previous))
             let request = try await api.request("watch/sessions", method: "POST", body: body, account: account.id)
             let answer: Lease = try await api.json(request, accept: [200, 201])
             guard mark == epoch else { return }
             let lease = answer.session
+            guard lease.id.lowercased() == session.id else { throw URLError(.cannotParseResponse) }
+            skew = lease.serverNow - now()
             var kept = session
             kept.issuedAt = lease.issuedAt
             kept.submitUntil = lease.submitUntil
             kept.sequence = lease.lastSequence
-            guard holder == meter, opening == session.id, lease.active, !lease.closed else {
-                // The player closed while the session was on its way. It is
-                // closed with nothing measured.
-                if holder == meter, opening == session.id { opening = nil }
+            let mine = holder == meter && opening == session.id
+            if mine { opening = nil }
+            guard mine, lease.active, !lease.closed else {
+                // The player closed while the session was on its way, or another
+                // device started after it. It is closed with nothing measured.
+                if mine { block(.elsewhere) }
                 if !lease.closed {
                     kept.sequence += 1
                     kept.chunks = [WatchChunk(sequence: kept.sequence, intervals: [], ended: true)]
@@ -442,12 +515,12 @@ final class WatchTime {
                 }
                 return
             }
-            opening = nil
             tries = 0
+            renew = nil
             sessions.append(kept)
             trim()
             let base = max(lease.serverNow - lease.issuedAt, 0)
-            run = Run(session: kept.id, anchor: ContinuousClock.now, base: base,
+            run = Run(session: kept.id, anchor: clock(), base: base,
                       limit: max(lease.expiresAt - lease.issuedAt, 0),
                       tally: Tally(floor: max(base, lease.lastEndMs), cut: cut))
             persist()
@@ -456,19 +529,38 @@ final class WatchTime {
         } catch let error as APIError {
             guard mark == epoch, holder == meter, opening == session.id else { return }
             opening = nil
-            tries += 1
-            switch error.status {
-            case 409, 410:
-                // Another start got there first, or this one came too late. A new one is asked for.
-                if tries >= 3 { refuse() } else { nextTry = ContinuousClock.now + .seconds(2) }
-            case 429:
-                nextTry = ContinuousClock.now + .seconds(min(max(error.retryAfter ?? 60, 15), 3_600))
+            let late = error.code == "watch_start_expired"
+            if late, let date = error.date {
+                // This iPhone's clock is off. The next start goes by the service's.
+                skew = Int(date.timeIntervalSince1970 * 1_000) - now()
+            }
+            if error.code == "watch_session_superseded" {
+                // Another device started since. It keeps the count until the viewer plays here.
+                block(.elsewhere)
+            } else if error.status == 429 {
+                nextTry = clock() + .seconds(min(max(error.retryAfter ?? 60, 15), 3_600))
                 standing = .waiting
-            case 500...599:
-                nextTry = ContinuousClock.now + .seconds(20)
+            } else if error.status == 0 || error.status == 401 || error.status == 408
+                        || (500...599).contains(error.status) || error.code == "account_changed" {
+                // Nothing about the title: the service or the sign-in was not
+                // ready. Time it never saw start is never credited, so a new
+                // session is asked for later.
+                nextTry = clock() + .seconds(20)
                 standing = .waiting
-            default:
-                // Not signed in any more, a title the service does not count, or a read-only run.
+            } else if error.status == 409 || error.status == 410 {
+                tries += 1
+                if previous != nil, !late, error.code != "watch_start_conflict" {
+                    // The session this one was to carry on from is gone. The
+                    // next start is the viewer's to make.
+                    block(.refused)
+                } else if tries >= 3 {
+                    refuse()
+                } else {
+                    // Another start got there first, or this one came too late. A new one is asked for.
+                    nextTry = clock() + .seconds(2)
+                }
+            } else {
+                // A title the service does not count.
                 refuse()
             }
         } catch {
@@ -476,7 +568,7 @@ final class WatchTime {
             // never credited, so a new session is asked for once it answers.
             guard mark == epoch, holder == meter, opening == session.id else { return }
             opening = nil
-            nextTry = ContinuousClock.now + .seconds(10)
+            nextTry = clock() + .seconds(10)
             standing = .waiting
             schedule()
         }
@@ -485,6 +577,14 @@ final class WatchTime {
     private func refuse() {
         refused = true
         standing = .refused
+    }
+
+    // The count is not this player's until the viewer pauses and plays here.
+    private func block(_ state: Standing) {
+        blocked = true
+        armed = false
+        renew = nil
+        standing = state
     }
 
     // Cuts what has been measured into receipts. The last one closes the session.
@@ -526,7 +626,11 @@ final class WatchTime {
     private func kick() {
         guard account != nil, sessions.contains(where: { !$0.chunks.isEmpty }) else { return }
         schedule()
-        Task { [weak self] in await self?.flush() }
+        sending += 1
+        Task { [weak self] in
+            await self?.flush()
+            self?.sending -= 1
+        }
     }
 
     // Sends waiting receipts again until none are left and nothing is being measured.
@@ -547,23 +651,28 @@ final class WatchTime {
         }
     }
 
-    // Sends receipts oldest first, one session at a time and in order.
+    // Sends receipts in order within each session. What is playing now goes
+    // first, so an older session that is slow or stuck never holds it back.
     func flush() async {
         guard let account, !api.readOnly else { return }
         if flushing {
             again = true
             return
         }
-        if let holdUntil, ContinuousClock.now < holdUntil { return }
+        if let holdUntil, clock() < holdUntil { return }
         flushing = true
         defer { flushing = false }
         let mark = epoch
         var writes = 0
+        // Sessions the service asked to hear from again. They wait for the next pass.
+        var later: Set<String> = []
         repeat {
             again = false
-            while writes < 16 {
-                guard let session = sessions.first(where: { !$0.chunks.isEmpty }), let chunk = session.chunks.first else { break }
-                if now() > session.submitUntil {
+            while writes < Self.burst {
+                let ready = sessions.filter { !$0.chunks.isEmpty && !later.contains($0.id) }
+                guard let session = ready.first(where: { $0.id == run?.session }) ?? ready.first,
+                      let chunk = session.chunks.first else { break }
+                if now() + skew > session.submitUntil {
                     drop(session.id)
                     continue
                 }
@@ -578,26 +687,29 @@ final class WatchTime {
                     acknowledge(session.id, chunk, answer)
                 } catch let error as APIError {
                     guard mark == epoch else { return }
-                    switch error.status {
-                    case 401 where error.code != "watch_session_revoked":
+                    if error.sessionEnded, error.code != "watch_session_revoked" {
                         // Signed out somewhere. The receipts wait for the next sign-in.
                         standing = .waiting
                         return
+                    }
+                    switch error.status {
                     case 429:
-                        holdUntil = ContinuousClock.now + .seconds(min(max(error.retryAfter ?? 30, 5), 600))
+                        holdUntil = clock() + .seconds(min(max(error.retryAfter ?? 30, 5), 600))
                         return
                     case 500...599, 0:
                         if run == nil { standing = .waiting }
                         return
+                    case 408:
+                        // The service did not finish reading it. The same receipt goes again.
+                        later.insert(session.id)
+                    case 409 where error.code == "watch_sequence":
+                        // The service is still settling an earlier receipt. The same
+                        // one goes again, and a session that never settles is given up.
+                        let count = (strikes[session.id] ?? 0) + 1
+                        strikes[session.id] = count
+                        if count < Self.patience { later.insert(session.id) } else { abandon(session.id) }
                     default:
-                        // The service will not take this session's receipts: it was
-                        // closed, revoked, or continued somewhere else.
-                        if run?.session == session.id {
-                            run = nil
-                            refused = true
-                            standing = .elsewhere
-                        }
-                        drop(session.id)
+                        abandon(session.id)
                     }
                 } catch {
                     guard mark == epoch else { return }
@@ -605,28 +717,51 @@ final class WatchTime {
                     return
                 }
             }
-        } while again && writes < 16
-        if mark == epoch, run == nil, opening == nil, standing == .waiting,
-           !sessions.contains(where: { !$0.chunks.isEmpty }) {
-            standing = .idle
+        } while again && writes < Self.burst
+        guard mark == epoch else { return }
+        let waiting = sessions.contains { !$0.chunks.isEmpty }
+        if writes >= Self.burst, waiting, !chasing {
+            // More is waiting than one pass carries. The rest follows soon.
+            chasing = true
+            let wait = chase
+            Task { [weak self] in
+                try? await Task.sleep(for: wait)
+                guard let self else { return }
+                self.chasing = false
+                await self.flush()
+            }
         }
+        if run == nil, opening == nil, standing == .waiting, !waiting { standing = .idle }
     }
 
     private func acknowledge(_ id: String, _ chunk: WatchChunk, _ answer: Credit) {
+        strikes[id] = nil
         guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
         sessions[index].chunks.removeAll { $0.sequence == chunk.sequence }
         if answer.replay != true { credited += max(answer.creditedMs ?? 0, 0) }
         if let whole = answer.totalMs, whole >= 0 { total = whole }
+        acknowledged += 1
         if answer.active == false, !chunk.ended, run?.session == id {
-            // The account started watching somewhere else, and that device has the count now.
-            run = nil
-            refused = true
-            standing = .elsewhere
-            sessions.remove(at: index)
+            // The account started watching somewhere else, and that device has
+            // the count now. What was measured here until then is still sent:
+            // the service credits it up to the moment the other one started.
+            endRun()
+            block(.elsewhere)
         } else if sessions[index].chunks.isEmpty, sessions[index].closed {
             sessions.remove(at: index)
         }
         persist()
+    }
+
+    // The service will not take this session's receipts: it was closed,
+    // revoked, or its receipts no longer fit what the service holds.
+    private func abandon(_ id: String) {
+        if run?.session == id {
+            run = nil
+            block(.elsewhere)
+        }
+        strikes[id] = nil
+        drop(id)
     }
 
     private func drop(_ id: String) {
